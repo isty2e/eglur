@@ -13,6 +13,9 @@ use eglur_sema::{
 #[path = "body_types/application.rs"]
 mod application;
 
+#[path = "body_types/branch_results.rs"]
+mod branch_results;
+
 #[path = "body_types/branch_traversal.rs"]
 mod branch_traversal;
 
