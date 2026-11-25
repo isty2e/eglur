@@ -549,10 +549,17 @@ struct ConstructorTarget {
 }
 
 struct PatternCheck {
-    coverage: PatternCoverage,
-    irrefutable: bool,
-    partial_variant: Option<CanonicalTarget>,
+    constructor: Option<CanonicalTarget>,
+    extent: PatternExtent,
     binding: Option<RootPatternBinding>,
+}
+
+/// Values covered within the resolved constructor, or within the scrutinee for a bare pattern.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PatternExtent {
+    All,
+    Integer(IntegerValue),
+    Partial,
 }
 
 #[derive(Clone, Copy)]
@@ -562,28 +569,24 @@ enum RootPatternBinding {
 }
 
 impl PatternCheck {
-    fn irrefutable() -> Self {
+    fn leaf(extent: PatternExtent) -> Self {
         Self {
-            coverage: PatternCoverage {
-                total: true,
-                variants: BTreeSet::new(),
-            },
-            irrefutable: true,
-            partial_variant: None,
+            constructor: None,
+            extent,
             binding: None,
         }
     }
 
+    fn irrefutable() -> Self {
+        Self::leaf(PatternExtent::All)
+    }
+
     fn partial() -> Self {
-        Self {
-            coverage: PatternCoverage {
-                total: false,
-                variants: BTreeSet::new(),
-            },
-            irrefutable: false,
-            partial_variant: None,
-            binding: None,
-        }
+        Self::leaf(PatternExtent::Partial)
+    }
+
+    fn is_irrefutable(&self) -> bool {
+        self.constructor.is_none() && self.extent == PatternExtent::All
     }
 
     fn bind_whole(mut self, binding: LocalBindingId) -> Self {
@@ -595,21 +598,26 @@ impl PatternCheck {
         #[cfg(test)]
         pattern_check_tests::observe_merge();
 
-        self.irrefutable &= other.irrefutable;
-        self.coverage.total = self.irrefutable;
-        self.coverage.variants.clear();
-        self.partial_variant = None;
-        self.binding = None;
+        *self = if self.is_irrefutable() && other.is_irrefutable() {
+            Self::irrefutable()
+        } else {
+            Self::partial()
+        };
     }
 
     fn variant(declaration: CanonicalTarget, payload: Self) -> Self {
-        let mut check = Self::partial();
-        if payload.irrefutable {
-            check.coverage.variants.insert(declaration);
-        } else {
-            check.partial_variant = Some(declaration);
+        Self {
+            constructor: Some(declaration),
+            extent: if payload.constructor.is_none() {
+                payload.extent
+            } else {
+                PatternExtent::Partial
+            },
+            binding: match payload.binding {
+                Some(RootPatternBinding::Whole(id)) => Some(RootPatternBinding::Payload(id)),
+                _ => None,
+            },
         }
-        check
     }
 
     fn carrier_arm(
@@ -617,16 +625,12 @@ impl PatternCheck {
         [present, absent]: [&CanonicalTarget; 2],
         covered: &BTreeSet<CanonicalTarget>,
     ) -> Option<CarrierArm> {
-        let target = self
-            .coverage
-            .variants
-            .first()
-            .or(self.partial_variant.as_ref());
-        if !self.coverage.total && target != Some(present) && target != Some(absent) {
+        let target = self.constructor.as_ref();
+        if !self.is_irrefutable() && target != Some(present) && target != Some(absent) {
             return None;
         }
         let may_select_present =
-            !covered.contains(present) && (self.coverage.total || target == Some(present));
+            !covered.contains(present) && (self.is_irrefutable() || target == Some(present));
         let binding = match self.binding {
             Some(RootPatternBinding::Whole(id)) => Some(id),
             Some(RootPatternBinding::Payload(id)) if target == Some(present) => Some(id),
@@ -637,12 +641,6 @@ impl PatternCheck {
             binding,
         })
     }
-}
-
-#[derive(Clone)]
-struct PatternCoverage {
-    total: bool,
-    variants: BTreeSet<CanonicalTarget>,
 }
 
 #[derive(Clone)]

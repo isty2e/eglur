@@ -29,22 +29,14 @@ fn coverage_merge_and_variant_wrapping_preserve_irrefutability() {
                 }
             };
             let wrapped = PatternCheck::variant(variant.clone(), make(left));
-            assert!(!wrapped.irrefutable);
-            assert!(!wrapped.coverage.total);
-            assert_eq!(
-                wrapped.coverage.variants,
-                if left {
-                    BTreeSet::from([variant.clone()])
-                } else {
-                    BTreeSet::new()
-                }
-            );
+            assert!(!wrapped.is_irrefutable());
+            assert_eq!(wrapped.constructor.as_ref(), Some(&variant));
+            assert_eq!(wrapped.extent == PatternExtent::All, left);
             let mut first = make(left);
             WORK.set(Work::default());
             first.merge(make(right));
-            assert_eq!(first.irrefutable, left && right);
-            assert_eq!(first.coverage.total, left && right);
-            assert!(first.coverage.variants.is_empty());
+            assert_eq!(first.is_irrefutable(), left && right);
+            assert!(first.constructor.is_none());
             assert_eq!(WORK.get().merges, 1);
         }
     }

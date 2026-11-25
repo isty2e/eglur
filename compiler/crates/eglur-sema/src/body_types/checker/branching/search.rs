@@ -33,20 +33,21 @@ impl MatchDomain {
             }
         }
 
+        let mut covered_integers = BTreeSet::new();
         let mut first_unreachable = None;
         for (arm, pattern) in arms.iter().zip(patterns) {
-            let coverage = &pattern.coverage;
-            let unreachable = total
-                || pattern
-                    .partial_variant
-                    .as_ref()
-                    .is_some_and(|variant| variants.contains(variant))
-                || (!coverage.variants.is_empty()
-                    && coverage
-                        .variants
-                        .iter()
-                        .all(|variant| variants.contains(variant)));
-            if unreachable {
+            let constructor = pattern.constructor.as_ref();
+            let repeated_integer = if let PatternExtent::Integer(integer) = pattern.extent {
+                let key = (constructor, integer.primitive(), integer.value());
+                if arm.guard.is_none() {
+                    !covered_integers.insert(key)
+                } else {
+                    covered_integers.contains(&key)
+                }
+            } else {
+                false
+            };
+            if total || constructor.is_some_and(|v| variants.contains(v)) || repeated_integer {
                 first_unreachable.get_or_insert(arm.pattern);
             }
             if let (Some(roles), Some(facts)) = (universe, &mut carrier_arms) {
@@ -57,8 +58,12 @@ impl MatchDomain {
                 }
             }
             if arm.guard.is_none() {
-                variants.extend(coverage.variants.iter().cloned());
-                total |= coverage.total
+                if let Some(variant) = constructor
+                    && pattern.extent == PatternExtent::All
+                {
+                    variants.insert(variant.clone());
+                }
+                total |= pattern.is_irrefutable()
                     || universe
                         .is_some_and(|roles| roles.into_iter().all(|v| variants.contains(v)));
             }
@@ -117,20 +122,16 @@ impl ArmSearch {
             if self.remaining[i] == Portion::None {
                 return Portion::None;
             }
-            if pattern.coverage.total {
+            if pattern.is_irrefutable() {
                 return Portion::All;
             }
             let Some(roles) = &self.domain.constructors else {
                 return Portion::Part;
             };
-            if pattern.coverage.variants.contains(&roles[i]) {
-                Portion::All
-            } else if pattern.partial_variant.as_ref() == Some(&roles[i])
-                || (pattern.partial_variant.is_none() && pattern.coverage.variants.is_empty())
-            {
-                Portion::Part
-            } else {
-                Portion::None
+            match &pattern.constructor {
+                Some(v) if *v != roles[i] => Portion::None,
+                Some(_) if pattern.extent == PatternExtent::All => Portion::All,
+                _ => Portion::Part,
             }
         });
         self.uncertain_entry = self

@@ -35,6 +35,7 @@ enum PatternContinuation<'hir> {
         enclosing: Option<OriginId>,
     },
     Group,
+    UnaryVariant(CanonicalTarget),
     Tuple {
         cursor: PatternElementCursor<'hir>,
         types: Vec<TypeId>,
@@ -246,9 +247,11 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     Outcome::Known(actual)
                         if self.signatures.types().is_assignable(actual.ty, expected)? =>
                     {
-                        Ok(PatternPlan::Complete(Outcome::Known(
-                            PatternCheck::partial(),
-                        )))
+                        Ok(PatternPlan::Complete(Outcome::Known(PatternCheck::leaf(
+                            actual
+                                .integer_constant
+                                .map_or(PatternExtent::Partial, PatternExtent::Integer),
+                        ))))
                     }
                     Outcome::Known(actual) => self
                         .pattern_type_mismatch(
@@ -523,12 +526,16 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 Ok(PatternPlan::Child {
                     pattern,
                     expected: child_type,
-                    continuation: PatternContinuation::Variant {
-                        cursor,
-                        templates: types,
-                        replacements,
-                        declaration: contract.declaration,
-                        check: PatternCheck::irrefutable(),
+                    continuation: if arity == 1 {
+                        PatternContinuation::UnaryVariant(contract.declaration)
+                    } else {
+                        PatternContinuation::Variant {
+                            cursor,
+                            templates: types,
+                            replacements,
+                            declaration: contract.declaration,
+                            check: PatternCheck::irrefutable(),
+                        }
                     },
                 })
             }
@@ -571,6 +578,11 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 ))
             }
             PatternContinuation::Group => Ok(PatternPlan::Complete(outcome)),
+            PatternContinuation::UnaryVariant(declaration) => {
+                Ok(PatternPlan::Complete(outcome.map(|payload| {
+                    PatternCheck::variant(declaration, payload)
+                })))
+            }
             PatternContinuation::Tuple {
                 mut cursor,
                 types,
@@ -604,18 +616,12 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 let Outcome::Known(child) = outcome else {
                     return Ok(PatternPlan::Complete(outcome));
                 };
-                let payload_binding = match child.binding {
-                    Some(RootPatternBinding::Whole(id)) if templates.len() == 1 => {
-                        Some(RootPatternBinding::Payload(id))
-                    }
-                    _ => None,
-                };
                 check.merge(child);
 
                 let Some((pattern, type_index)) = cursor.next(templates.len()) else {
-                    let mut variant = PatternCheck::variant(declaration, check);
-                    variant.binding = payload_binding;
-                    return Ok(PatternPlan::Complete(Outcome::Known(variant)));
+                    return Ok(PatternPlan::Complete(Outcome::Known(
+                        PatternCheck::variant(declaration, check),
+                    )));
                 };
                 let expected = self
                     .signatures
