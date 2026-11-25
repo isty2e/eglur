@@ -250,7 +250,10 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                         Ok(PatternPlan::Complete(Outcome::Known(PatternCheck::leaf(
                             actual
                                 .integer_constant
-                                .map_or(PatternExtent::Partial, PatternExtent::Integer),
+                                .map_or(PatternExtent::Partial, |value| PatternExtent::Integer {
+                                    value,
+                                    exact_domain: actual.ty == expected,
+                                }),
                         ))))
                     }
                     Outcome::Known(actual) => self

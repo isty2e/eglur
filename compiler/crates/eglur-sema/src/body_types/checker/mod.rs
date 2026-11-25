@@ -558,7 +558,10 @@ struct PatternCheck {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum PatternExtent {
     All,
-    Integer(IntegerValue),
+    Integer {
+        value: IntegerValue,
+        exact_domain: bool,
+    },
     Partial,
 }
 

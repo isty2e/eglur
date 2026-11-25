@@ -25,6 +25,29 @@ fn a_constructor_miss_bypasses_even_a_guard_that_would_return_from_the_function(
 }
 
 #[test]
+fn a_stopping_integer_guard_exits_for_its_value_only() {
+    for (input, expected) in [
+        ("Some(0)", "7"),
+        ("Some(1)", "11"),
+        ("Some(2)", "12"),
+        ("None", "9"),
+    ] {
+        let source = format!(
+            "fn test(n: i64) -> Bool = true\n\
+             fn choose(x: Opt[i64]) -> i64 = match x {{\n\
+               None => 9, Some(0) if test({{ return 7 }}) => 8, Some(0) => false,\n\
+               Some(1) => 11, Some(_) => 12 }}\n\
+             fn main!() -> Res[Str, Str] = Ok(to_str(choose({input})))\n"
+        );
+        let (program, catalog, profile) = compile_single(&source);
+        assert_eq!(
+            ok_str(completed(&program, &catalog, &profile).value()),
+            expected
+        );
+    }
+}
+
+#[test]
 fn guarded_match_evaluates_the_scrutinee_once_and_only_the_selected_arm() {
     for (guard, expected, event) in [("true", "7", "one"), ("false", "9", "fallback")] {
         let source = format!(

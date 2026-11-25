@@ -566,6 +566,11 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             NormalContinuation::Present
         };
         let mut constructors = None;
+        if !matches!(pattern, Outcome::Known(_))
+            && let Some(search) = &mut frame.search
+        {
+            search.skip_unchecked_pattern();
+        }
         match pattern {
             Outcome::Known(pattern) => {
                 self.install_match_bindings(module, arm.pattern)?;

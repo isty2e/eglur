@@ -37,8 +37,8 @@ impl MatchDomain {
         let mut first_unreachable = None;
         for (arm, pattern) in arms.iter().zip(patterns) {
             let constructor = pattern.constructor.as_ref();
-            let repeated_integer = if let PatternExtent::Integer(integer) = pattern.extent {
-                let key = (constructor, integer.primitive(), integer.value());
+            let repeated_integer = if let PatternExtent::Integer { value, .. } = pattern.extent {
+                let key = (constructor, value.primitive(), value.value());
                 if arm.guard.is_none() {
                     !covered_integers.insert(key)
                 } else {
@@ -92,81 +92,140 @@ pub(in super::super) struct MatchDomain {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum Portion {
-    None,
-    Part,
+enum HeadMatch {
+    Miss,
+    Opaque,
+    Integer(IntegerValue),
     All,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Remainder {
+    Empty,
+    Open,
+    Uncertain,
+}
+
+struct RemainingInputs {
+    state: Remainder,
+    excluded_integers: BTreeSet<i128>,
+}
+
+impl RemainingInputs {
+    fn new(empty: bool) -> Self {
+        Self {
+            state: if empty {
+                Remainder::Empty
+            } else {
+                Remainder::Open
+            },
+            excluded_integers: BTreeSet::new(),
+        }
+    }
+
+    fn intersect(&self, head: HeadMatch) -> HeadMatch {
+        if self.state == Remainder::Empty
+            || matches!(head, HeadMatch::Integer(n) if self.excluded_integers.contains(&n.value()))
+        {
+            HeadMatch::Miss
+        } else {
+            head
+        }
+    }
+
+    fn remove(&mut self, matched: HeadMatch) {
+        match matched {
+            HeadMatch::All => self.state = Remainder::Empty,
+            HeadMatch::Integer(n) => {
+                // Each tracked partition has one contextual integer type.
+                self.excluded_integers.insert(n.value());
+                let (min, max) = n.primitive().integer_bounds().expect("validated integer");
+                if self.excluded_integers.len() as i128 == max - min + 1 {
+                    self.state = Remainder::Empty;
+                }
+            }
+            HeadMatch::Miss | HeadMatch::Opaque => {}
+        }
+    }
 }
 
 pub(super) struct ArmSearch {
     pub(super) domain: MatchDomain,
-    remaining: [Portion; 2],
-    matched: [Portion; 2],
+    remaining: [RemainingInputs; 2],
+    matched: [HeadMatch; 2],
     uncertain_entry: bool,
 }
 
 impl ArmSearch {
     pub(super) fn new(domain: MatchDomain) -> Self {
+        let [first, second] = domain.impossible;
         Self {
-            remaining: domain
-                .impossible
-                .map(|absent| if absent { Portion::None } else { Portion::All }),
+            remaining: [
+                RemainingInputs::new(first),
+                RemainingInputs::new(second || domain.constructors.is_none()),
+            ],
             domain,
-            matched: [Portion::None; 2],
+            matched: [HeadMatch::Miss; 2],
             uncertain_entry: false,
         }
     }
 
+    pub(super) fn skip_unchecked_pattern(&mut self) {
+        self.matched = [HeadMatch::Miss; 2];
+        self.uncertain_entry = false;
+    }
+
     pub(super) fn enter(&mut self, pattern: &PatternCheck) -> NormalContinuation {
         self.matched = std::array::from_fn(|i| {
-            if self.remaining[i] == Portion::None {
-                return Portion::None;
-            }
-            if pattern.is_irrefutable() {
-                return Portion::All;
-            }
-            let Some(roles) = &self.domain.constructors else {
-                return Portion::Part;
+            let head = match (&self.domain.constructors, &pattern.constructor) {
+                (Some(roles), Some(v)) if *v != roles[i] => HeadMatch::Miss,
+                (None, Some(_)) => HeadMatch::Opaque,
+                _ => match pattern.extent {
+                    PatternExtent::All => HeadMatch::All,
+                    PatternExtent::Integer {
+                        value,
+                        exact_domain: true,
+                    } => HeadMatch::Integer(value),
+                    PatternExtent::Integer { .. } | PatternExtent::Partial => HeadMatch::Opaque,
+                },
             };
-            match &pattern.constructor {
-                Some(v) if *v != roles[i] => Portion::None,
-                Some(_) if pattern.extent == PatternExtent::All => Portion::All,
-                _ => Portion::Part,
-            }
+            self.remaining[i].intersect(head)
         });
-        self.uncertain_entry = self
-            .matched
-            .iter()
-            .zip(self.remaining)
-            .all(|(part, remaining)| *part == Portion::None || remaining == Portion::Part)
-            && self.matched != [Portion::None; 2];
-        if self.matched == [Portion::None; 2] {
-            NormalContinuation::Absent
-        } else {
+        let can_enter = self.matched != [HeadMatch::Miss; 2];
+        self.uncertain_entry = can_enter
+            && self
+                .matched
+                .iter()
+                .zip(&self.remaining)
+                .all(|(matched, rest)| {
+                    *matched == HeadMatch::Miss || rest.state == Remainder::Uncertain
+                });
+        if can_enter {
             NormalContinuation::Present
+        } else {
+            NormalContinuation::Absent
         }
     }
 
     pub(super) fn whole_constructors(&self) -> Option<ConstructorSet> {
         self.domain.constructors.as_ref()?;
-        (!self.matched.contains(&Portion::Part))
-            .then(|| ConstructorSet(self.matched.map(|part| part == Portion::All)))
+        self.matched
+            .iter()
+            .all(|head| matches!(head, HeadMatch::Miss | HeadMatch::All))
+            .then(|| ConstructorSet(self.matched.map(|head| head == HeadMatch::All)))
     }
 
-    /// Only misses continue. A partial head retains an unknown subset of its constructor.
     pub(super) fn keep_misses(&mut self) {
-        for (remaining, portion) in self.remaining.iter_mut().zip(self.matched) {
-            if portion == Portion::All {
-                *remaining = Portion::None;
-            }
+        for (remaining, matched) in self.remaining.iter_mut().zip(self.matched) {
+            remaining.remove(matched);
         }
     }
 
     pub(super) fn stop_matched(&mut self) {
         self.keep_misses();
-        for (remaining, portion) in self.remaining.iter_mut().zip(self.matched) {
-            if portion == Portion::Part {
-                *remaining = Portion::Part;
+        for (remaining, matched) in self.remaining.iter_mut().zip(self.matched) {
+            if matched == HeadMatch::Opaque {
+                remaining.state = Remainder::Uncertain;
             }
         }
     }

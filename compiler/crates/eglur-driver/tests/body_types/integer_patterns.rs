@@ -131,3 +131,120 @@ fn invalid_literal_precedes_shadowed_arm_diagnostics() {
         Some(("INT_OVERFLOW", "128")),
     );
 }
+
+fn ordered(ty: &str, input: &str, arms: &str) -> String {
+    format!(
+        "fn test(n: i64) -> Bool = true\nfn n() -> i64 = 2\n\
+         fn choose(x: {ty}) -> i64 = match x {{ {arms} }}\n\
+         fn main!() -> Unit {{ _ = choose({input}) }}\n"
+    )
+}
+
+#[test]
+fn stopped_integer_guards_remove_only_the_equal_head_from_result_typing() {
+    for (ty, input, first, stopped, same, other) in [
+        ("u64", "10", "2", "1_0", "10", "11"),
+        (
+            "Opt[i64]",
+            "Some(10)",
+            "None",
+            "Some(1_0)",
+            "Some(10)",
+            "Some(11)",
+        ),
+        (
+            "Res[i64, i64]",
+            "Ok(10)",
+            "Err(2)",
+            "Ok(1_0)",
+            "Ok(10)",
+            "Err(10)",
+        ),
+    ] {
+        for (later, expected) in [
+            (same, None),
+            (other, Some(("MATCH_ARM_TYPE_MISMATCH", "false"))),
+        ] {
+            let arms = format!(
+                "{first} => n(), {stopped} if test({{ return 7 }}) => n(), {later} => false, _ => n()"
+            );
+            check(&ordered(ty, input, &arms), expected);
+        }
+    }
+
+    let arms = "Some(2) => n(), Some(0) if test({ return 7 }) => n(), None => false, _ => n()";
+    check(
+        &ordered("Opt[i64]", "None", arms),
+        Some(("MATCH_ARM_TYPE_MISMATCH", "false")),
+    );
+}
+
+#[test]
+fn stopped_integer_guards_preserve_written_validation_and_unconditional_coverage() {
+    for (arms, code, site) in [
+        (
+            "None => n(), Some(0) if test({ return 7 }) => n()",
+            "MATCH_NON_EXHAUSTIVE",
+            "None",
+        ),
+        (
+            "None => n(), Some(0) if test({ return 7 }) => n(), Some(0) if 123 => n(), _ => n()",
+            "MATCH_GUARD_TYPE_MISMATCH",
+            "123",
+        ),
+        (
+            "None => n(), Some(0) if test({ return 7 }) => n(), Some(0) => n().0, _ => n()",
+            "TUPLE_PROJECTION_NON_TUPLE",
+            "n().0",
+        ),
+        (
+            "None => n(), Some(0) if test(7) => n(), Some(0) => false, _ => n()",
+            "MATCH_ARM_TYPE_MISMATCH",
+            "false",
+        ),
+    ] {
+        check(&ordered("Opt[i64]", "Some(0)", arms), Some((code, site)));
+    }
+}
+
+#[test]
+fn wildcard_result_changes_only_when_the_last_integer_can_no_longer_reach_it() {
+    use std::fmt::Write;
+
+    for (count, expected) in [
+        (255, Some(("MATCH_ARM_TYPE_MISMATCH", "false"))),
+        (256, None),
+    ] {
+        let mut arms = String::from("None => n(), ");
+        for value in 0..count {
+            let guard = if value % 2 == 0 {
+                " if test({ return 7 })"
+            } else {
+                ""
+            };
+            write!(arms, "Some({value}){guard} => n(), ").unwrap();
+        }
+        arms.push_str("Some(0) if test({ return 7 }) => n(), Some(_) => false");
+        check(&ordered("Opt[u8]", "Some(0)", &arms), expected);
+    }
+}
+
+#[test]
+fn an_invalid_head_does_not_apply_its_guard_exit_to_the_previous_head() {
+    let source = ordered(
+        "Opt[i64]",
+        "Some(0)",
+        "None => n(), Some(0) if test(7) => n(), Some(true) if test({ return 7 }) => n(), Some(0) => false, _ => n()",
+    );
+    let mut session = session(&source);
+    session
+        .resolve(
+            &SupportProfile::semantic_core_v1(),
+            Some(&TrustedCatalog::first_slice().unwrap()),
+        )
+        .unwrap();
+    assert_eq!(
+        super::diagnostic_codes(&session.into_diagnostics(None)),
+        ["PATTERN_TYPE_MISMATCH", "MATCH_ARM_TYPE_MISMATCH"]
+    );
+}
