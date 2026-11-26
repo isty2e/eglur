@@ -8175,7 +8175,7 @@
       "public_examples": [],
       "source": {
         "kind": "utf8",
-        "text": "fn main!() -> Res[Str, Str] {\n  let x = Some(1)\n  let y = match x {\n    Some(v) => v,\n    None => \"none\",\n  }\n  yield Ok(to_str(y))\n}\n"
+        "text": "fn main!() -> Res[Str, Str] {\n  let x = Some(1)\n  let y = match x {\n    Some(v) => v,\n    None => \"none\", // @primary match-arm-result\n  }\n  yield Ok(to_str(y))\n}\n"
       }
     },
     {
@@ -29190,7 +29190,7 @@
       "public_examples": [],
       "source": {
         "kind": "utf8",
-        "text": "extern \"C\" fn c_i64_values() -> *mut i64\nextern \"C\" fn c_f64_values() -> *mut f64\n\nfn bad!(choose: Bool) -> i64 {\n  yield unsafe {\n    let values = match choose { // @primary pointer-match-arm-mismatch\n      true => c_i64_values(),\n      false => c_f64_values(),\n    }\n    _ = values\n    yield 0\n  }\n}\n\nfn main!() -> Res[Str, Str] {\n  yield Ok(\"x\")\n}\n"
+        "text": "extern \"C\" fn c_i64_values() -> *mut i64\nextern \"C\" fn c_f64_values() -> *mut f64\n\nfn bad!(choose: Bool) -> i64 {\n  yield unsafe {\n    let values = match choose {\n      true => c_i64_values(),\n      false => c_f64_values(), // @primary pointer-match-arm-mismatch\n    }\n    _ = values\n    yield 0\n  }\n}\n\nfn main!() -> Res[Str, Str] {\n  yield Ok(\"x\")\n}\n"
       }
     },
     {
@@ -40127,6 +40127,6 @@
       }
     }
   ],
-  "input_digest": "sha256:6c6c105412ba5ccbff2d71ef05b44087d0e3c46dd5c79e56f398f6ac32719622",
+  "input_digest": "sha256:3b268b7f8f36a58f15623ce95b469828a2a56355947c2c486fdddb0799c46bf7",
   "schema_version": "0.1"
 }

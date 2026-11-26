@@ -924,7 +924,7 @@ tests:
       let x = Some(1)
       let y = match x {
         Some(v) => v,
-        None => "none",
+        None => "none", // @primary match-arm-result
       }
       yield Ok(to_str(y))
     }
@@ -941,6 +941,8 @@ tests:
       data_equals:
         left_type: i64
         right_type: Str
+      primary_span:
+        marker: match-arm-result
 - id: CFL-tri-true-selects-then-branch-when-unknown-arm-is-present
   category: control_flow
   title: Tri::True selects then branch when unknown arm is present
