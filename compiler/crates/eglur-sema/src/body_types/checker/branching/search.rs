@@ -3,13 +3,64 @@ use super::*;
 pub(in super::super) enum Coverage {
     Exhaustive,
     Unreachable(PatternId),
-    MissingVariant,
+    NonExhaustive,
     Unknown,
 }
 
 pub(super) struct CheckedMatchPatterns {
     pub(super) carriers: Option<Vec<CarrierArm>>,
     pub(super) coverage: Coverage,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum HeadCoverage {
+    Repeated,
+    Whole,
+    Partial,
+    Opaque,
+}
+
+#[derive(Default)]
+struct UnconditionalHeads<'a> {
+    integers: BTreeMap<(Option<&'a CanonicalTarget>, PrimitiveType), BTreeSet<i128>>,
+}
+
+impl<'a> UnconditionalHeads<'a> {
+    fn observe(&mut self, pattern: &'a PatternCheck, guarded: bool) -> HeadCoverage {
+        match pattern.extent {
+            PatternExtent::Integer {
+                value,
+                exact_domain,
+            } => {
+                let key = (pattern.constructor.as_ref(), value.primitive());
+                if guarded {
+                    return if self
+                        .integers
+                        .get(&key)
+                        .is_some_and(|values| values.contains(&value.value()))
+                    {
+                        HeadCoverage::Repeated
+                    } else {
+                        HeadCoverage::Partial
+                    };
+                }
+
+                let values = self.integers.entry(key).or_default();
+                if !values.insert(value.value()) {
+                    HeadCoverage::Repeated
+                } else if !exact_domain {
+                    HeadCoverage::Opaque
+                } else if covers_integer_domain(values, value) {
+                    HeadCoverage::Whole
+                } else {
+                    HeadCoverage::Partial
+                }
+            }
+            _ if guarded => HeadCoverage::Partial,
+            PatternExtent::All => HeadCoverage::Whole,
+            PatternExtent::Partial => HeadCoverage::Opaque,
+        }
+    }
 }
 
 impl MatchDomain {
@@ -33,21 +84,16 @@ impl MatchDomain {
             }
         }
 
-        let mut covered_integers = BTreeSet::new();
+        let mut heads = UnconditionalHeads::default();
+        let mut known_scalar_remainder = self.scalar_integer;
         let mut first_unreachable = None;
         for (arm, pattern) in arms.iter().zip(patterns) {
             let constructor = pattern.constructor.as_ref();
-            let repeated_integer = if let PatternExtent::Integer { value, .. } = pattern.extent {
-                let key = (constructor, value.primitive(), value.value());
-                if arm.guard.is_none() {
-                    !covered_integers.insert(key)
-                } else {
-                    covered_integers.contains(&key)
-                }
-            } else {
-                false
-            };
-            if total || constructor.is_some_and(|v| variants.contains(v)) || repeated_integer {
+            let head = heads.observe(pattern, arm.guard.is_some());
+            if total
+                || constructor.is_some_and(|v| variants.contains(v))
+                || head == HeadCoverage::Repeated
+            {
                 first_unreachable.get_or_insert(arm.pattern);
             }
             if let (Some(roles), Some(facts)) = (universe, &mut carrier_arms) {
@@ -57,23 +103,26 @@ impl MatchDomain {
                     carrier_arms = None;
                 }
             }
-            if arm.guard.is_none() {
-                if let Some(variant) = constructor
-                    && pattern.extent == PatternExtent::All
-                {
-                    variants.insert(variant.clone());
+            match head {
+                HeadCoverage::Whole => {
+                    if let Some(variant) = constructor {
+                        variants.insert(variant.clone());
+                        total |= universe
+                            .is_some_and(|roles| roles.into_iter().all(|v| variants.contains(v)));
+                    } else {
+                        total = true;
+                    }
                 }
-                total |= pattern.is_irrefutable()
-                    || universe
-                        .is_some_and(|roles| roles.into_iter().all(|v| variants.contains(v)));
+                HeadCoverage::Opaque => known_scalar_remainder = false,
+                HeadCoverage::Repeated | HeadCoverage::Partial => {}
             }
         }
         let coverage = if let Some(pattern) = first_unreachable {
             Coverage::Unreachable(pattern)
         } else if total {
             Coverage::Exhaustive
-        } else if universe.is_some() {
-            Coverage::MissingVariant
+        } else if universe.is_some() || known_scalar_remainder {
+            Coverage::NonExhaustive
         } else {
             Coverage::Unknown
         };
@@ -87,8 +136,18 @@ impl MatchDomain {
 /// Coverage ignores guards. Ordered evaluation also removes matched inputs when a guard cannot return.
 pub(in super::super) struct MatchDomain {
     pub(in super::super) constructors: Option<[CanonicalTarget; 2]>,
+    pub(in super::super) scalar_integer: bool,
     pub(in super::super) impossible: [bool; 2],
     pub(in super::super) carrier: bool,
+}
+
+// Callers group validated, distinct values by primitive and constructor.
+fn covers_integer_domain(values: &BTreeSet<i128>, value: IntegerValue) -> bool {
+    let (min, max) = value
+        .primitive()
+        .integer_bounds()
+        .expect("validated integer");
+    values.len() as i128 == max - min + 1
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -137,10 +196,8 @@ impl RemainingInputs {
         match matched {
             HeadMatch::All => self.state = Remainder::Empty,
             HeadMatch::Integer(n) => {
-                // Each tracked partition has one contextual integer type.
                 self.excluded_integers.insert(n.value());
-                let (min, max) = n.primitive().integer_bounds().expect("validated integer");
-                if self.excluded_integers.len() as i128 == max - min + 1 {
+                if covers_integer_domain(&self.excluded_integers, n) {
                     self.state = Remainder::Empty;
                 }
             }
@@ -232,5 +289,27 @@ impl ArmSearch {
 
     pub(super) fn uncertain_entry(&self) -> bool {
         self.uncertain_entry
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_value_of_a_narrower_integer_type_cannot_close_the_scrutinee_domain() {
+        let patterns: Vec<_> = (u8::MIN..=u8::MAX)
+            .map(|n| {
+                PatternCheck::leaf(PatternExtent::Integer {
+                    value: IntegerValue::new(PrimitiveType::U8, n.into()).unwrap(),
+                    exact_domain: false,
+                })
+            })
+            .collect();
+        let mut heads = UnconditionalHeads::default();
+        for pattern in &patterns {
+            assert!(heads.observe(pattern, false) == HeadCoverage::Opaque);
+        }
+        assert!(heads.observe(&patterns[0], true) == HeadCoverage::Repeated);
     }
 }

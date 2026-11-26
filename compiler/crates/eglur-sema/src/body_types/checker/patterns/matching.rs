@@ -717,6 +717,8 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             constructors: self
                 .match_variant_universe(scrutinee)?
                 .map(|roles| roles.map(Clone::clone)),
+            scalar_integer: matches!(self.signatures.types().kind(scrutinee)?,
+                TypeKind::Primitive(p) if p.integer_bounds().is_some()),
             impossible,
             carrier: payloads.is_some(),
         }))
@@ -734,7 +736,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             Coverage::Unreachable(pattern) => {
                 (pattern, "MATCH_UNREACHABLE_ARM", "match arm is unreachable")
             }
-            Coverage::MissingVariant => (first, "MATCH_NON_EXHAUSTIVE", "match is non-exhaustive"),
+            Coverage::NonExhaustive => (first, "MATCH_NON_EXHAUSTIVE", "match is non-exhaustive"),
             Coverage::Unknown => {
                 self.demand_unimplemented(
                     TypecheckCapability::AnalyzePatternCoverage,
