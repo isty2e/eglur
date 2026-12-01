@@ -1186,6 +1186,9 @@ impl From<TrustedLanguageItemError> for TrustedCatalogError {
 mod inherent_tests;
 
 #[cfg(test)]
+mod payload_tests;
+
+#[cfg(test)]
 mod primitive_tests;
 
 #[cfg(test)]

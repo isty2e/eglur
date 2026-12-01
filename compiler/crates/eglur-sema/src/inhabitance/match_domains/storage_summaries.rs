@@ -56,6 +56,7 @@ enum Term {
     Argument(TypeId),
     Declaration(DefId),
     Variant(DefId),
+    CatalogVariant(TypeId, usize),
 }
 
 #[derive(Clone, Copy)]
@@ -97,6 +98,13 @@ enum Formula {
 }
 
 impl Formula {
+    fn fields(fields: Option<Vec<TypeId>>, child: fn(TypeId) -> Term) -> Self {
+        match fields {
+            Some(fields) => Self::Fold(Fold::Product, fields.into_iter().map(child).collect()),
+            None => Self::Leaf(Transfer::constant(Unclassified)),
+        }
+    }
+
     fn inputs(&self) -> &[Term] {
         match self {
             Self::Leaf(_) => &[],
@@ -194,10 +202,7 @@ impl Term {
                         .iter()
                         .map(|f| field_type(signatures, f))
                         .collect::<Result<Option<Vec<_>>, _>>()?;
-                    Ok(fields.map_or_else(
-                        || constant(Unclassified),
-                        |fields| aggregate(Fold::Product, &fields, Self::Storage),
-                    ))
+                    Ok(Formula::fields(fields, Self::Storage))
                 }
                 FactState::Known(DeclarationSignature::Enum { variants, .. }) => {
                     let variants = variants
@@ -216,9 +221,14 @@ impl Term {
             },
             Self::Variant(id) => {
                 let fields = variant_members(signatures, &CanonicalTarget::Source(id))?;
-                Ok(fields.map_or_else(
-                    || constant(Unclassified),
-                    |fields| aggregate(Fold::Product, &fields, Self::Storage),
+                Ok(Formula::fields(fields, Self::Storage))
+            }
+            Self::CatalogVariant(ty, index) => {
+                let variants = closed_catalog_variants(signatures, signatures.types().kind(ty)?)?
+                    .expect("catalog variant terms come from an immutable closed enum signature");
+                Ok(Formula::fields(
+                    variant_members(signatures, &variants[index])?,
+                    Self::Argument,
                 ))
             }
             Self::Storage(ty) | Self::Argument(ty) => {
@@ -267,6 +277,18 @@ impl Term {
                             .collect();
                         Formula::Apply { owner: *id, inputs }
                     }
+                    TypeKind::Nominal {
+                        head: NominalHead::Declaration(CanonicalTarget::External(_)),
+                        ..
+                    } => match closed_catalog_variants(signatures, kind)? {
+                        Some(variants) => Formula::Fold(
+                            Fold::Sum,
+                            (0..variants.len())
+                                .map(|i| Self::CatalogVariant(ty, i))
+                                .collect(),
+                        ),
+                        None => constant(Unclassified),
+                    },
                     // Opening a source nominal in an actual argument could
                     // re-enter a head hidden by an intervening declaration.
                     _ => constant(Unclassified),
@@ -274,4 +296,29 @@ impl Term {
             }
         }
     }
+}
+
+// With no formal or actual parameters, a trusted enum's fields do not depend
+// on the source path that reached it. Recursive members still take the cycle cut.
+fn closed_catalog_variants<'a>(
+    signatures: &'a DeclarationSignatures,
+    kind: &TypeKind,
+) -> Result<Option<&'a [CanonicalTarget]>, InhabitanceError> {
+    let TypeKind::Nominal {
+        head: NominalHead::Declaration(owner @ CanonicalTarget::External(_)),
+        substitution,
+    } = kind
+    else {
+        return Ok(None);
+    };
+    if signatures.types().substitution(*substitution)?.is_empty()
+        && let FactState::Known(DeclarationSignature::Enum {
+            generic_parameters,
+            variants,
+        }) = signatures.declaration(owner)
+        && generic_parameters.is_empty()
+    {
+        return Ok(Some(variants));
+    }
+    Ok(None)
 }

@@ -7,6 +7,30 @@ pub(super) const NESTED_FIELDS: &str =
     "struct Inner[T] { field value: T }\nstruct Outer[T] { field value: Inner[T] }";
 
 #[test]
+fn catalog_payload_in_nested_generic_fields_preserves_match_diagnostics() {
+    let declarations = format!(
+        "import std::io::TextError\n{NESTED_FIELDS}\nstruct Hold[T] {{ field error: TextError\nfield value: Inner[T] }}\nstruct Further[T] {{ field value: Hold[T] }}"
+    );
+    for (ty, arms, error) in [
+        ("Opt[Hold[i64]]", "None => 0, Some(_) => 1", None),
+        (
+            "Opt[Further[i64]]",
+            "None => 0",
+            Some(("MATCH_NON_EXHAUSTIVE", "None")),
+        ),
+        ("Opt[Outer[TextError]]", "None => 0, Some(_) => 1", None),
+        ("Res[Never, Outer[TextError]]", "Err(_) => 0", None),
+        (
+            "Res[i64, Hold[Never]]",
+            "Ok(_) => 0, Err(_) => 1",
+            Some(("MATCH_UNREACHABLE_ARM", "Err(_)")),
+        ),
+    ] {
+        check(&format!("{declarations}\n{}", pick(ty, arms)), error);
+    }
+}
+
+#[test]
 fn nested_generic_fields_preserve_and_exclude_residual_heads() {
     for (ty, arms, error) in [
         ("Opt[Outer[i64]]", "None => 0, Some(_) => 1", None),
