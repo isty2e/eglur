@@ -8782,6 +8782,24 @@
       "origin": {
         "kind": "inline_conformance",
         "suite_id": "core-conditionals",
+        "test_id": "CFL-shadowed-enum-payload-does-not-select-result-type"
+      },
+      "public_examples": [],
+      "source": {
+        "kind": "utf8",
+        "text": "enum Tag {\n  Byte(u8)\n  End\n}\nfn label(x: Tag) -> i64 = match x {\n  Tag::Byte(0) => 42,\n  Tag::Byte(0) => false, // @primary repeated-byte\n  _ => 7,\n}\nfn main!() -> Res[Str, Str] = Ok(to_str(label(Tag::End)))\n"
+      }
+    },
+    {
+      "entrypoint": "compilation_unit",
+      "expectation": {
+        "diagnostic_code": null,
+        "kind": "success",
+        "primary_span": null
+      },
+      "origin": {
+        "kind": "inline_conformance",
+        "suite_id": "core-conditionals",
         "test_id": "CFL-shadowed-variant-match-arm-is-compile-error"
       },
       "public_examples": [],
@@ -40253,6 +40271,6 @@
       }
     }
   ],
-  "input_digest": "sha256:b1ee7174b38a7b7d738ff11136374959d9161fc45c25358a5a1dd3b0d8e4f1d3",
+  "input_digest": "sha256:711fc286ba41bffe33706e62a4f5579afb792170f418cb16118018794a37651f",
   "schema_version": "0.1"
 }

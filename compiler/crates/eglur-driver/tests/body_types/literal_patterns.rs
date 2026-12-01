@@ -325,6 +325,66 @@ fn finite_match(ty: &str, prefix: &str, heads: impl Iterator<Item = String>, tai
     source
 }
 
+const TAG: &str = "enum Tag { Byte(u8)\nOther(u8)\nEnd }\n";
+
+#[test]
+fn nominal_literal_coverage_excludes_only_the_shadowed_result() {
+    let source = |arms: &str| format!("{TAG}{}", pick("Tag", arms));
+    for value in ["42", "false"] {
+        let arms = format!("Tag::Byte(0) => 42, Tag::Byte(0) => {value}, _ => 42");
+        check(&source(&arms), Some((UNREACHABLE, "Tag::Byte(0)")));
+    }
+    check(
+        &source("Tag::Byte(0) if flag => 42, Tag::Byte(0) => 7, _ => 42"),
+        None,
+    );
+    for arms in [
+        "Tag::Byte(0) if flag => 42, Tag::Byte(0) => false, _ => 42",
+        "Tag::Byte(0) => 42, Tag::Other(0) => false, _ => 42",
+    ] {
+        check(&source(arms), Some(("MATCH_ARM_TYPE_MISMATCH", "false")));
+    }
+}
+
+#[test]
+fn nominal_payload_coverage_excludes_only_a_fully_covered_tail() {
+    for (count, value, expected) in [
+        (256, "42", Some((UNREACHABLE, "Tag::Byte(_)"))),
+        (256, "false", Some((UNREACHABLE, "Tag::Byte(_)"))),
+        (255, "false", Some(("MATCH_ARM_TYPE_MISMATCH", "false"))),
+        (255, "42", None),
+    ] {
+        let heads = (0..count).map(|i| format!("Tag::Byte({i})"));
+        let tail = format!("Tag::Byte(_) => {value}, _ => 42");
+        let source = finite_match("Tag", "", heads, &tail);
+        check(&format!("{TAG}{source}"), expected);
+    }
+}
+
+#[test]
+fn shadowed_nominal_arm_still_validates_but_its_guard_cannot_stop_later_arms() {
+    let source = |arms: &str| format!("{TAG}{}", ordered("Tag", "Tag::End", arms));
+    for (arms, code, site) in [
+        (
+            "Tag::Byte(0) => n(), Tag::Byte(0) if 123 => n(), _ => n()",
+            "MATCH_GUARD_TYPE_MISMATCH",
+            "123",
+        ),
+        (
+            "Tag::Byte(0) => n(), Tag::Byte(0) => n().0, _ => n()",
+            "TUPLE_PROJECTION_NON_TUPLE",
+            "n().0",
+        ),
+        (
+            "Tag::Byte(0) => n(), Tag::Byte(0) if test({ return 7 }) => n(), _ => false",
+            "MATCH_ARM_TYPE_MISMATCH",
+            "false",
+        ),
+    ] {
+        check(&source(arms), Some((code, site)));
+    }
+}
+
 #[test]
 fn all_distinct_unguarded_values_cover_an_integer_or_constructor_payload() {
     for (ty, prefix, constructor, fallback) in [

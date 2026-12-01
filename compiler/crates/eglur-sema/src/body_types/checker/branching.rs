@@ -104,7 +104,6 @@ pub(super) struct MatchFrame {
     scrutinee_continuation: NormalContinuation,
     results: BranchResults,
     any_normal_arm: bool,
-    patterns: Vec<PatternCheck>,
     strings: MatchStrings,
     search: Option<ArmSearch>,
     entries: Vec<MatchArmControl>,
@@ -411,7 +410,6 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
     ) -> Result<BranchPlan, BodyFlow> {
         let mut frame = Box::new(MatchFrame {
             owner,
-            patterns: Vec::with_capacity(expression.arms.len()),
             strings: MatchStrings::default(),
             entries: Vec::with_capacity(expression.arms.len()),
             search: None,
@@ -468,12 +466,8 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         if (validate || recovering)
             && !frame.unperformed
             && !frame.deferred
-            && frame.patterns.len() == frame.expression.arms.len()
-            && let Some(search) = &frame.search
+            && let Some(checked) = frame.search.take().and_then(ArmSearch::finish)
         {
-            let checked = search
-                .domain
-                .check_patterns(&frame.expression.arms, &frame.patterns);
             if validate {
                 match self.validate_match_coverage(
                     source,
@@ -568,7 +562,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 let pattern = pattern.for_search(&mut frame.strings, context.source.file())?;
                 self.install_match_bindings(module, arm.pattern)?;
                 if let Some(search) = &mut frame.search {
-                    entry = entry.strict(search.enter(&pattern));
+                    entry = entry.strict(search.enter(arm, pattern));
                     constructors = search.whole_constructors();
                     if entry.is_present() && search.uncertain_entry() {
                         self.demand_unimplemented(
@@ -582,7 +576,6 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                         search.keep_misses();
                     }
                 }
-                frame.patterns.push(pattern);
             }
             Outcome::Poisoned(found) => {
                 self.bind_pattern_poison(module, body, arm.pattern, found.clone())?;

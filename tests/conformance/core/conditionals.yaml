@@ -1080,6 +1080,27 @@ tests:
     value:
       kind: Ok
       repr: '"pair"'
+- id: CFL-shadowed-enum-payload-does-not-select-result-type
+  category: control_flow
+  title: a shadowed enum payload does not select the match result type
+  code: |
+    enum Tag {
+      Byte(u8)
+      End
+    }
+    fn label(x: Tag) -> i64 = match x {
+      Tag::Byte(0) => 42,
+      Tag::Byte(0) => false, // @primary repeated-byte
+      _ => 7,
+    }
+    fn main!() -> Res[Str, Str] = Ok(to_str(label(Tag::End)))
+  expect:
+    compile_error:
+      code: MATCH_UNREACHABLE_ARM
+      message_contains: [match, unreachable, arm]
+      data_keys: []
+      primary_span:
+        marker: repeated-byte
 - id: CFL-shadowed-variant-match-arm-is-compile-error
   category: control_flow
   title: shadowed variant match arm is compile error
