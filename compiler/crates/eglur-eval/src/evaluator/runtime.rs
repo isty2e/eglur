@@ -462,9 +462,12 @@ impl<'a> Evaluator<'a> {
 
     fn eval_literal(&self, module: ModuleId, expression: ExprId, literal: &Literal) -> Flow {
         let value = match literal.kind() {
-            LiteralKind::Bool => Value::Bool(literal.spelling() == "true"),
-            LiteralKind::String => match decode_string_literal(literal.spelling()) {
-                Some(value) => Value::Str(value.into_boxed_str()),
+            LiteralKind::Bool => match literal.bool_value() {
+                Some(value) => Value::Bool(value),
+                None => return invalid_flow(),
+            },
+            LiteralKind::String => match literal.string_value() {
+                Some(value) => Value::Str(value.into()),
                 None => return invalid_flow(),
             },
             LiteralKind::Integer => {
@@ -1206,53 +1209,15 @@ fn invalid_flow() -> Flow {
     Flow::InvalidCheckedProgram
 }
 
-fn decode_string_literal(spelling: &str) -> Option<String> {
-    let body = spelling.strip_prefix('"')?.strip_suffix('"')?;
-    let mut decoded = String::with_capacity(body.len());
-    let mut characters = body.chars();
-    while let Some(character) = characters.next() {
-        if character != '\\' {
-            decoded.push(character);
-            continue;
-        }
-        match characters.next()? {
-            '\\' => decoded.push('\\'),
-            '"' => decoded.push('"'),
-            'n' => decoded.push('\n'),
-            'r' => decoded.push('\r'),
-            't' => decoded.push('\t'),
-            'u' => {
-                if characters.next()? != '{' {
-                    return None;
-                }
-                let mut digits = String::new();
-                loop {
-                    let digit = characters.next()?;
-                    if digit == '}' {
-                        break;
-                    }
-                    digits.push(digit);
-                }
-                if digits.is_empty() || digits.len() > 6 {
-                    return None;
-                }
-                decoded.push(char::from_u32(u32::from_str_radix(&digits, 16).ok()?)?);
-            }
-            _ => return None,
-        }
-    }
-    Some(decoded)
-}
-
 fn parse_integer(spelling: &str) -> Option<i128> {
     spelling.replace('_', "").parse().ok()
 }
 
 fn literal_matches(literal: &Literal, value: &Value) -> bool {
     match (literal.kind(), value) {
-        (LiteralKind::Bool, Value::Bool(value)) => (literal.spelling() == "true") == *value,
+        (LiteralKind::Bool, Value::Bool(value)) => literal.bool_value() == Some(*value),
         (LiteralKind::String, Value::Str(value)) => {
-            decode_string_literal(literal.spelling()).as_deref() == Some(value)
+            literal.string_value().as_deref() == Some(value)
         }
         (LiteralKind::Integer, Value::Integer(value)) => {
             parse_integer(literal.spelling()) == Some(value.value())

@@ -601,9 +601,7 @@ impl<'input, 'hir> SignatureResolver<'input, 'hir> {
                     origin: declaration.abi.origin(),
                 })?;
             merge_poison(&mut poison, &found)?;
-        } else if declaration.abi.kind() != LiteralKind::String
-            || decode_string_literal(declaration.abi.spelling()).as_deref() != Some("C")
-        {
+        } else if declaration.abi.string_value().as_deref() != Some("C") {
             let found = self.source_error(
                 source,
                 declaration.abi.origin(),
