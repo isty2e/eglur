@@ -548,21 +548,48 @@ struct ConstructorTarget {
     kind: ResolvedTargetKind,
 }
 
-struct PatternCheck {
+struct PatternCheck<L = LiteralHead> {
     constructor: Option<CanonicalTarget>,
-    extent: PatternExtent,
+    extent: PatternExtent<L>,
     binding: Option<RootPatternBinding>,
 }
 
 /// Values covered within the resolved constructor, or within the scrutinee for a bare pattern.
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum PatternExtent {
+enum PatternExtent<L> {
     All,
-    Integer {
-        value: IntegerValue,
-        exact_domain: bool,
-    },
+    Literal(L),
     Partial,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct LiteralHead {
+    value: PatternValue,
+    exact_domain: bool,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PatternValue {
+    Bool(bool),
+    Integer(IntegerValue),
+    String(PatternStringId),
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct PatternStringId(usize);
+
+#[derive(Default)]
+struct MatchStrings(BTreeMap<Box<str>, PatternStringId>);
+
+impl MatchStrings {
+    fn intern(&mut self, value: std::borrow::Cow<'_, str>) -> PatternStringId {
+        if let Some(&id) = self.0.get(value.as_ref()) {
+            return id;
+        }
+        let id = PatternStringId(self.0.len());
+        self.0.insert(value.into(), id);
+        id
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -571,8 +598,8 @@ enum RootPatternBinding {
     Payload(LocalBindingId),
 }
 
-impl PatternCheck {
-    fn leaf(extent: PatternExtent) -> Self {
+impl<L> PatternCheck<L> {
+    fn leaf(extent: PatternExtent<L>) -> Self {
         Self {
             constructor: None,
             extent,
@@ -589,7 +616,7 @@ impl PatternCheck {
     }
 
     fn is_irrefutable(&self) -> bool {
-        self.constructor.is_none() && self.extent == PatternExtent::All
+        self.constructor.is_none() && matches!(self.extent, PatternExtent::All)
     }
 
     fn bind_whole(mut self, binding: LocalBindingId) -> Self {

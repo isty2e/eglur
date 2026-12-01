@@ -1004,6 +1004,82 @@ tests:
       - unreachable
       - arm
       data_keys: []
+- id: CFL-both-boolean-values-cover-bool
+  category: control_flow
+  title: both Boolean values cover Bool
+  code: |
+    fn label(flag: Bool) -> Str = match flag { true => "on", false => "off" }
+    fn main!() -> Res[Str, Str] = Ok(label(false))
+  expect:
+    value:
+      kind: Ok
+      repr: '"off"'
+- id: CFL-string-literals-alone-leave-values-uncovered
+  category: control_flow
+  title: string literals alone leave values uncovered
+  code: |
+    fn code(s: Str) -> i64 = match s {
+      "a" => 1, // @primary first-literal
+      "b" => 2,
+    }
+    fn main!() -> Res[Str, Str] = Ok(to_str(code("a")))
+  expect:
+    compile_error:
+      code: MATCH_NON_EXHAUSTIVE
+      message_contains: [match, non-exhaustive]
+      data_keys: []
+      primary_span:
+        marker: first-literal
+- id: CFL-equal-decoded-strings-shadow-later-arms
+  category: control_flow
+  title: equal decoded strings shadow later arms
+  code: |
+    fn code(s: Str) -> i64 = match s {
+      "a" => 1,
+      "\u{61}" => false, // @primary repeated-string
+      _ => 2,
+    }
+    fn main!() -> Res[Str, Str] = Ok(to_str(code("a")))
+  expect:
+    compile_error:
+      code: MATCH_UNREACHABLE_ARM
+      message_contains: [match, unreachable, arm]
+      data_keys: []
+      primary_span:
+        marker: repeated-string
+- id: CFL-repeated-boolean-payload-is-unreachable-in-a-wider-error-type
+  category: control_flow
+  title: repeated Boolean payload is unreachable in a wider error type
+  code: |
+    fn code(value: Res[i64, Union[Bool, Str]]) -> i64 = match value {
+      Ok(n) => n,
+      Err(true) => 1,
+      Err(true) => false, // @primary repeated-error
+      Err(_) => 2,
+    }
+    fn main!() -> Res[Str, Str] = Ok(to_str(code(Err(true))))
+  expect:
+    compile_error:
+      code: MATCH_UNREACHABLE_ARM
+      message_contains: [match, unreachable, arm]
+      data_keys: []
+      primary_span:
+        marker: repeated-error
+- id: CFL-string-patterns-distinguish-scalar-sequences-after-decoding
+  category: control_flow
+  title: string patterns distinguish scalar sequences after decoding
+  code: |
+    fn label(s: Str, flag: Bool) -> Str = match s {
+      "\u{e9}" if flag => "guarded",
+      "\u{00e9}" => "single",
+      "e\u{301}" => "pair",
+      _ => "other",
+    }
+    fn main!() -> Res[Str, Str] = Ok(label("\u{65}\u{301}", false))
+  expect:
+    value:
+      kind: Ok
+      repr: '"pair"'
 - id: CFL-shadowed-variant-match-arm-is-compile-error
   category: control_flow
   title: shadowed variant match arm is compile error

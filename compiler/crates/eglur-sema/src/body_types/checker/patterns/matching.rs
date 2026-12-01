@@ -19,8 +19,56 @@ impl CarrierBindings {
     }
 }
 
+pub(in super::super) struct ValidatedLiteral<'hir> {
+    literal: &'hir Literal,
+    integer: Option<IntegerValue>,
+    exact_domain: bool,
+}
+
+impl PatternCheck<ValidatedLiteral<'_>> {
+    /// Index only the literal that survives structural validation of the whole arm.
+    pub(in super::super) fn for_search(
+        self,
+        strings: &mut MatchStrings,
+        file: FileId,
+    ) -> Result<PatternCheck, BodyTypingError> {
+        let extent = match self.extent {
+            PatternExtent::All => PatternExtent::All,
+            PatternExtent::Partial => PatternExtent::Partial,
+            PatternExtent::Literal(head) => {
+                let literal = head.literal;
+                let invalid = || BodyTypingError::InvalidPatternLiteral {
+                    file,
+                    origin: literal.origin(),
+                };
+                let value = match literal.kind() {
+                    LiteralKind::Integer => head.integer.map(PatternValue::Integer),
+                    LiteralKind::Bool => Some(PatternValue::Bool(
+                        literal.bool_value().ok_or_else(invalid)?,
+                    )),
+                    LiteralKind::String => Some(PatternValue::String(
+                        strings.intern(literal.string_value().ok_or_else(invalid)?),
+                    )),
+                    _ => None,
+                };
+                value.map_or(PatternExtent::Partial, |value| {
+                    PatternExtent::Literal(LiteralHead {
+                        value,
+                        exact_domain: head.exact_domain,
+                    })
+                })
+            }
+        };
+        Ok(PatternCheck {
+            constructor: self.constructor,
+            extent,
+            binding: self.binding,
+        })
+    }
+}
+
 enum PatternPlan<'hir> {
-    Complete(Outcome<PatternCheck>),
+    Complete(Outcome<PatternCheck<ValidatedLiteral<'hir>>>),
     Child {
         pattern: PatternId,
         expected: TypeId,
@@ -39,14 +87,14 @@ enum PatternContinuation<'hir> {
     Tuple {
         cursor: PatternElementCursor<'hir>,
         types: Vec<TypeId>,
-        check: PatternCheck,
+        check: PatternCheck<ValidatedLiteral<'hir>>,
     },
     Variant {
         cursor: PatternElementCursor<'hir>,
         templates: Vec<TypeId>,
         replacements: BTreeMap<GenericParameterId, TypeId>,
         declaration: CanonicalTarget,
-        check: PatternCheck,
+        check: PatternCheck<ValidatedLiteral<'hir>>,
     },
 }
 
@@ -87,7 +135,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         context: BodyContext<'_, 'body>,
         pattern_id: PatternId,
         expected: TypeId,
-    ) -> Result<Outcome<PatternCheck>, BodyFlow> {
+    ) -> Result<Outcome<PatternCheck<ValidatedLiteral<'body>>>, BodyFlow> {
         context
             .body
             .pattern(pattern_id)
@@ -247,13 +295,13 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     Outcome::Known(actual)
                         if self.signatures.types().is_assignable(actual.ty, expected)? =>
                     {
+                        let extent = PatternExtent::Literal(ValidatedLiteral {
+                            literal,
+                            integer: actual.integer_constant,
+                            exact_domain: actual.ty == expected,
+                        });
                         Ok(PatternPlan::Complete(Outcome::Known(PatternCheck::leaf(
-                            actual
-                                .integer_constant
-                                .map_or(PatternExtent::Partial, |value| PatternExtent::Integer {
-                                    value,
-                                    exact_domain: actual.ty == expected,
-                                }),
+                            extent,
                         ))))
                     }
                     Outcome::Known(actual) => self
@@ -561,7 +609,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
     fn resume_match_pattern<'body>(
         &mut self,
         continuation: PatternContinuation<'body>,
-        outcome: Outcome<PatternCheck>,
+        outcome: Outcome<PatternCheck<ValidatedLiteral<'body>>>,
         owners: Option<&mut CarrierBindings>,
     ) -> Result<PatternPlan<'body>, BodyFlow> {
         match continuation {
@@ -717,8 +765,8 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             constructors: self
                 .match_variant_universe(scrutinee)?
                 .map(|roles| roles.map(Clone::clone)),
-            scalar_integer: matches!(self.signatures.types().kind(scrutinee)?,
-                TypeKind::Primitive(p) if p.integer_bounds().is_some()),
+            known_literal_domain: matches!(self.signatures.types().kind(scrutinee)?,
+                TypeKind::Primitive(p) if p.integer_bounds().is_some() || matches!(p, PrimitiveType::Bool | PrimitiveType::Str)),
             impossible,
             carrier: payloads.is_some(),
         }))

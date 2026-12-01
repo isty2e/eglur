@@ -1343,7 +1343,7 @@ coverage:
     asserted_in:
       - id: core-conditionals
         file: core/conditionals.yaml
-        test_ids: [CFL-empty-container-field-keeps-recursive-struct-inhabited, CFL-empty-match-rejects-inhabited-scrutinee, CFL-empty-match-rejects-recursive-sum-with-base-variant, CFL-empty-match-rejects-unknown-generic-inhabitance, CFL-guarded-arm-does-not-count-as-exhaustive-coverage, CFL-match-non-exhaustive-arms-are-rejected]
+        test_ids: [CFL-empty-container-field-keeps-recursive-struct-inhabited, CFL-empty-match-rejects-inhabited-scrutinee, CFL-empty-match-rejects-recursive-sum-with-base-variant, CFL-empty-match-rejects-unknown-generic-inhabitance, CFL-guarded-arm-does-not-count-as-exhaustive-coverage, CFL-match-non-exhaustive-arms-are-rejected, CFL-string-literals-alone-leave-values-uncovered]
     mentioned_only_in: []
   - code: MATCH_UNREACHABLE_ARM
     severity: error
@@ -1352,7 +1352,7 @@ coverage:
     asserted_in:
       - id: core-conditionals
         file: core/conditionals.yaml
-        test_ids: [CFL-all-some-payload-values-make-a-later-some-arm-unreachable, CFL-duplicate-literal-match-arm-is-compile-error, CFL-explicit-impossible-payload-arm-is-unreachable, CFL-shadowed-variant-match-arm-is-compile-error, CFL-unreachable-match-arm-is-compile-error]
+        test_ids: [CFL-all-some-payload-values-make-a-later-some-arm-unreachable, CFL-duplicate-literal-match-arm-is-compile-error, CFL-equal-decoded-strings-shadow-later-arms, CFL-explicit-impossible-payload-arm-is-unreachable, CFL-repeated-boolean-payload-is-unreachable-in-a-wider-error-type, CFL-shadowed-variant-match-arm-is-compile-error, CFL-unreachable-match-arm-is-compile-error]
     mentioned_only_in: []
   - code: MEMBER_NOT_FOUND
     severity: error

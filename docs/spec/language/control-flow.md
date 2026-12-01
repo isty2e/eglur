@@ -78,9 +78,10 @@ Rules:
    `MATCH_NON_EXHAUSTIVE` if any possible scrutinee value is left uncovered.
    For a fixed-width integer, `Nat`, or `PositiveNat`, unguarded integer
    literal patterns MUST be recognized as exhaustive if they match every value
-   of the scrutinee type. Different spellings of the same value count once.
-   For a variant with a single payload of one of these types, the same rule
-   covers only that variant. For example, in a match on `Opt[u8]`, unguarded
+   of the scrutinee type. For `Bool`, the two unguarded literals `true` and
+   `false` cover the type. No finite list of string literals covers `Str`.
+   For a variant with a single payload, covering its payload type covers
+   only that variant. For example, in a match on `Opt[u8]`, unguarded
    `Some(0)` through `Some(255)` make a later `Some(_)` unreachable; they
    leave `None` uncovered.
 5. All arm result expressions with a normal continuation MUST type-check to a
@@ -95,6 +96,12 @@ Rules:
    1. for v0.1 coverage analysis, an arm with `if <guard>` MUST be treated as partial coverage only,
    2. implementations MUST NOT consider guard truth as statically guaranteed, even for literal guards.
 9. An arm proven unreachable because one or more earlier arms already cover all remaining cases MUST fail with `MATCH_UNREACHABLE_ARM`.
+   An unguarded Boolean, integer, or string literal covers a later literal of
+   the same type and value, whether the literals match the scrutinee itself or
+   the sole payload of the same variant. The payload type may also admit other
+   values. Compare string literals by their decoded Unicode scalar values:
+   `"a"` and `"\u{61}"` match the same value, but `"\u{e9}"` and
+   `"e\u{301}"` match different values.
 10. For an or-pattern `p1 | p2 | ...`, every alternative MUST introduce the same binding-name set, and each same-named binding MUST have the same inferred binding type (`MATCH_BINDING_MISMATCH` otherwise).
     Diagnostic selection compares each later alternative with the first in
     source order. For the first failing alternative, a binding-set difference

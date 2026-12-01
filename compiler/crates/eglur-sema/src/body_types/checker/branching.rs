@@ -105,6 +105,7 @@ pub(super) struct MatchFrame {
     results: BranchResults,
     any_normal_arm: bool,
     patterns: Vec<PatternCheck>,
+    strings: MatchStrings,
     search: Option<ArmSearch>,
     entries: Vec<MatchArmControl>,
     poison: PendingPoison,
@@ -411,6 +412,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         let mut frame = Box::new(MatchFrame {
             owner,
             patterns: Vec::with_capacity(expression.arms.len()),
+            strings: MatchStrings::default(),
             entries: Vec::with_capacity(expression.arms.len()),
             search: None,
             expression,
@@ -563,6 +565,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         }
         match pattern {
             Outcome::Known(pattern) => {
+                let pattern = pattern.for_search(&mut frame.strings, context.source.file())?;
                 self.install_match_bindings(module, arm.pattern)?;
                 if let Some(search) = &mut frame.search {
                     entry = entry.strict(search.enter(&pattern));

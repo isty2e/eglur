@@ -37,6 +37,28 @@ pub(super) fn checked(source: &str, expected: &[&str]) -> DiagnosticSnapshot {
 }
 
 #[test]
+fn boolean_arms_discharge_on_reachable_paths_only() {
+    let prefix = "fn f(flag: Bool, root: Own[i64]) -> Unit = match flag";
+    checked(
+        &format!(
+            "{prefix} {{ true => {{ drop_own move root }}, false => {{ drop_own move root }} }}"
+        ),
+        &[],
+    );
+    checked(
+        &format!("{prefix} {{ true => {{ drop_own move root }}, false => () }}"),
+        &["OWNERSHIP_PATH_UNBALANCED"],
+    );
+    checked(
+        "fn test(n: i64) -> Bool = true\n\
+         fn f(flag: Bool, root: Own[i64]) -> i64 = match flag {\n\
+           true if test({ drop_own move root\nreturn 7 }) => 10,\n\
+           true => 0, false => { drop_own move root\nyield 2 } }",
+        &[],
+    );
+}
+
+#[test]
 fn arms_discharge_independently_and_missing_discharge_is_reported() {
     let good = concat!(
         "fn inspect(input: Opt[i64], root: Own[i64]) -> i64 = match input {\n",

@@ -21,7 +21,7 @@ fn coverage_merge_and_variant_wrapping_preserve_irrefutability() {
     let variant = CanonicalTarget::External(crate::ExternalDefId::new("fixture::Variant").unwrap());
     for left in [false, true] {
         for right in [false, true] {
-            let make = |total| {
+            let make = |total| -> PatternCheck {
                 if total {
                     PatternCheck::irrefutable()
                 } else {
