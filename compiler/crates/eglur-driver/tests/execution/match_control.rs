@@ -70,6 +70,31 @@ fn a_stopping_integer_guard_exits_for_its_value_only() {
 }
 
 #[test]
+fn a_stopping_string_guard_exits_only_for_its_decoded_value() {
+    let source = r#"
+import std::test::emit!
+fn test(n: i64) -> Bool = true
+fn pick(s: Str) -> i64 = match s {
+  "\u{e9}" if test({ return 7 }) => 1,
+  "\u{00e9}" => false,
+  "e\u{301}" => 8,
+  _ => 9,
+}
+fn main!() -> Unit {
+  emit!(to_str(pick("\u{0000e9}")))
+  emit!(to_str(pick("\u{65}\u{301}")))
+  emit!(to_str(pick("")))
+}
+"#;
+    let (program, catalog, profile) = compile_single(source);
+    let result = completed(&program, &catalog, &profile);
+    assert_eq!(
+        result.events(),
+        ["7", "8", "9"].map(|s| eglur_driver::RuntimeEvent::Emitted(s.into()))
+    );
+}
+
+#[test]
 fn guarded_match_evaluates_the_scrutinee_once_and_only_the_selected_arm() {
     for (guard, expected, event) in [("true", "7", "one"), ("false", "9", "fallback")] {
         let source = format!(

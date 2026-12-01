@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::OriginId;
 
 /// Reserved value-constructor spellings, not a restriction on binding names.
@@ -156,6 +158,57 @@ impl Literal {
     }
 
     #[must_use]
+    pub fn bool_value(&self) -> Option<bool> {
+        match (self.kind, self.spelling()) {
+            (LiteralKind::Bool, "true") => Some(true),
+            (LiteralKind::Bool, "false") => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Decodes an ordinary string literal, borrowing its contents if there are no escapes.
+    #[must_use]
+    pub fn string_value(&self) -> Option<Cow<'_, str>> {
+        if self.kind != LiteralKind::String {
+            return None;
+        }
+        let body = self.spelling.strip_prefix('"')?.strip_suffix('"')?;
+        let Some(first_escape) = body.find('\\') else {
+            return Some(Cow::Borrowed(body));
+        };
+
+        let mut value = String::with_capacity(body.len());
+        value.push_str(&body[..first_escape]);
+        let mut chars = body[first_escape..].chars();
+        while let Some(ch) = chars.next() {
+            if ch != '\\' {
+                value.push(ch);
+                continue;
+            }
+            let escaped = match chars.next()? {
+                '\\' => '\\',
+                '"' => '"',
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                'u' => {
+                    let (digits, rest) = chars.as_str().strip_prefix('{')?.split_once('}')?;
+                    if !(1..=6).contains(&digits.len())
+                        || !digits.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        return None;
+                    }
+                    chars = rest.chars();
+                    char::from_u32(u32::from_str_radix(digits, 16).ok()?)?
+                }
+                _ => return None,
+            };
+            value.push(escaped);
+        }
+        Some(Cow::Owned(value))
+    }
+
+    #[must_use]
     pub const fn origin(&self) -> OriginId {
         self.origin
     }
@@ -175,8 +228,21 @@ pub enum Mutability {
 
 #[cfg(test)]
 mod tests {
-    use super::{Name, Path};
+    use super::{Literal, LiteralKind, Name, Path};
     use crate::OriginId;
+
+    #[test]
+    fn plain_string_values_decode_escapes_without_reinterpreting_the_result() {
+        let origin = OriginId::from_index(0);
+        for (source, value) in [
+            (r#""""#, ""),
+            (r#""\\n\"\n\r\t""#, "\\n\"\n\r\t"),
+            (r#""\u{0}\u{10ffff}""#, "\0\u{10ffff}"),
+        ] {
+            let literal = Literal::new(LiteralKind::String, source.into(), origin);
+            assert_eq!(literal.string_value().as_deref(), Some(value));
+        }
+    }
 
     #[test]
     fn path_text_requires_every_segment_to_be_valid() {

@@ -40,8 +40,8 @@ mod invocation_traversal;
 #[path = "body_types/inference_inputs.rs"]
 mod inference_inputs;
 
-#[path = "body_types/integer_patterns.rs"]
-mod integer_patterns;
+#[path = "body_types/literal_patterns.rs"]
+mod literal_patterns;
 
 #[path = "body_types/numeric_traversal.rs"]
 mod numeric_traversal;
@@ -1029,9 +1029,9 @@ fn opt_match_types_payload_bindings_and_requires_complete_coverage() {
 fn unsupported_match_coverage_is_a_capability_gap_not_a_known_fact() {
     let catalog = TrustedCatalog::first_slice().unwrap();
     let mut session = session(concat!(
-        "fn value(input: Bool) -> i64 = match input {\n",
-        "  true => 1,\n",
-        "  false => 0,\n",
+        "fn value(input: (Bool, Bool)) -> i64 = match input {\n",
+        "  (true, _) => 1,\n",
+        "  (false, _) => 0,\n",
         "}\n",
     ));
 

@@ -88,9 +88,12 @@ fn invalid_written_guards_do_not_request_missing_carrier_coverage() {
 }
 
 #[test]
-fn a_stopped_literal_guard_does_not_establish_a_later_result_type() {
+fn a_stopped_string_guard_excludes_its_value_but_not_other_strings() {
     let catalog = TrustedCatalog::first_slice().unwrap();
-    for literal in ["retry", "denied"] {
+    for (literal, expected) in [
+        (r"\u{72}etry", &[][..]),
+        ("denied", &["MATCH_ARM_TYPE_MISMATCH"][..]),
+    ] {
         let source = format!(
             "fn test(n: i64) -> Bool = true\nfn n() -> i64 = 1\n\
             fn choose(x: Res[i64, Str]) -> i64 = match x {{\n\
@@ -101,12 +104,8 @@ fn a_stopped_literal_guard_does_not_establish_a_later_result_type() {
         let analysis = session
             .resolve(&SupportProfile::semantic_core_v1(), Some(&catalog))
             .unwrap();
-        assert!(analysis.trace().missing().any(|d| d.capability()
-            == CompileCapability::Typecheck(TypecheckCapability::AnalyzePatternCoverage)));
-        assert_eq!(
-            diagnostic_codes(&session.into_diagnostics(None)),
-            Vec::<&str>::new()
-        );
+        assert!(analysis.trace().missing().next().is_none(), "{source}");
+        assert_eq!(diagnostic_codes(&session.into_diagnostics(None)), expected);
     }
 }
 

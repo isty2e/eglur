@@ -7828,6 +7828,24 @@
       "origin": {
         "kind": "inline_conformance",
         "suite_id": "core-conditionals",
+        "test_id": "CFL-both-boolean-values-cover-bool"
+      },
+      "public_examples": [],
+      "source": {
+        "kind": "utf8",
+        "text": "fn label(flag: Bool) -> Str = match flag { true => \"on\", false => \"off\" }\nfn main!() -> Res[Str, Str] = Ok(label(false))\n"
+      }
+    },
+    {
+      "entrypoint": "compilation_unit",
+      "expectation": {
+        "diagnostic_code": null,
+        "kind": "success",
+        "primary_span": null
+      },
+      "origin": {
+        "kind": "inline_conformance",
+        "suite_id": "core-conditionals",
         "test_id": "CFL-contextual-integer-pattern-retains-overflow-diagnostic"
       },
       "public_examples": [],
@@ -7996,6 +8014,24 @@
       "source": {
         "kind": "utf8",
         "text": "fn invalid[T](value: T) -> Never = match value {}\n\nfn main!() -> Res[Str, Str] = Ok(\"x\")\n"
+      }
+    },
+    {
+      "entrypoint": "compilation_unit",
+      "expectation": {
+        "diagnostic_code": null,
+        "kind": "success",
+        "primary_span": null
+      },
+      "origin": {
+        "kind": "inline_conformance",
+        "suite_id": "core-conditionals",
+        "test_id": "CFL-equal-decoded-strings-shadow-later-arms"
+      },
+      "public_examples": [],
+      "source": {
+        "kind": "utf8",
+        "text": "fn code(s: Str) -> i64 = match s {\n  \"a\" => 1,\n  \"\\u{61}\" => false, // @primary repeated-string\n  _ => 2,\n}\nfn main!() -> Res[Str, Str] = Ok(to_str(code(\"a\")))\n"
       }
     },
     {
@@ -8710,6 +8746,24 @@
       "origin": {
         "kind": "inline_conformance",
         "suite_id": "core-conditionals",
+        "test_id": "CFL-repeated-boolean-payload-is-unreachable-in-a-wider-error-type"
+      },
+      "public_examples": [],
+      "source": {
+        "kind": "utf8",
+        "text": "fn code(value: Res[i64, Union[Bool, Str]]) -> i64 = match value {\n  Ok(n) => n,\n  Err(true) => 1,\n  Err(true) => false, // @primary repeated-error\n  Err(_) => 2,\n}\nfn main!() -> Res[Str, Str] = Ok(to_str(code(Err(true))))\n"
+      }
+    },
+    {
+      "entrypoint": "compilation_unit",
+      "expectation": {
+        "diagnostic_code": null,
+        "kind": "success",
+        "primary_span": null
+      },
+      "origin": {
+        "kind": "inline_conformance",
+        "suite_id": "core-conditionals",
         "test_id": "CFL-res-never-never-allows-empty-match"
       },
       "public_examples": [],
@@ -8734,6 +8788,42 @@
       "source": {
         "kind": "utf8",
         "text": "fn main!() -> Res[Str, Str] {\n  let x = Some(1)\n  let y = match x {\n    Some(_) => 0,\n    Some(v) => v,\n    None => 1,\n  }\n  yield Ok(to_str(y))\n}\n"
+      }
+    },
+    {
+      "entrypoint": "compilation_unit",
+      "expectation": {
+        "diagnostic_code": null,
+        "kind": "success",
+        "primary_span": null
+      },
+      "origin": {
+        "kind": "inline_conformance",
+        "suite_id": "core-conditionals",
+        "test_id": "CFL-string-literals-alone-leave-values-uncovered"
+      },
+      "public_examples": [],
+      "source": {
+        "kind": "utf8",
+        "text": "fn code(s: Str) -> i64 = match s {\n  \"a\" => 1, // @primary first-literal\n  \"b\" => 2,\n}\nfn main!() -> Res[Str, Str] = Ok(to_str(code(\"a\")))\n"
+      }
+    },
+    {
+      "entrypoint": "compilation_unit",
+      "expectation": {
+        "diagnostic_code": null,
+        "kind": "success",
+        "primary_span": null
+      },
+      "origin": {
+        "kind": "inline_conformance",
+        "suite_id": "core-conditionals",
+        "test_id": "CFL-string-patterns-distinguish-scalar-sequences-after-decoding"
+      },
+      "public_examples": [],
+      "source": {
+        "kind": "utf8",
+        "text": "fn label(s: Str, flag: Bool) -> Str = match s {\n  \"\\u{e9}\" if flag => \"guarded\",\n  \"\\u{00e9}\" => \"single\",\n  \"e\\u{301}\" => \"pair\",\n  _ => \"other\",\n}\nfn main!() -> Res[Str, Str] = Ok(label(\"\\u{65}\\u{301}\", false))\n"
       }
     },
     {
@@ -40163,6 +40253,6 @@
       }
     }
   ],
-  "input_digest": "sha256:fe80dfa477afedafe1eca281199a020e3c127c909291631a725c44bade5ab46d",
+  "input_digest": "sha256:b1ee7174b38a7b7d738ff11136374959d9161fc45c25358a5a1dd3b0d8e4f1d3",
   "schema_version": "0.1"
 }

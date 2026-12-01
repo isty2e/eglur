@@ -51,6 +51,91 @@ fn program(ty: &str, value: &str, arms: &str) -> String {
     format!("fn main!() -> Unit {{ let x: {ty} = {value}\n_ = match x {{ {arms}, _ => 0 }} }}\n")
 }
 
+fn pick(ty: &str, arms: &str) -> String {
+    format!("fn pick(x: {ty}, flag: Bool) -> i64 = match x {{ {arms} }}\nfn main!() -> Unit = ()\n")
+}
+
+#[test]
+fn shadowed_literal_values_do_not_contribute_a_result_type() {
+    for (ty, first, same) in [
+        ("Bool", "true", "true"),
+        ("Str", r#""a""#, r#""\u{61}""#),
+        ("Opt[Bool]", "Some(true)", "Some(true)"),
+        ("Res[i64, Union[Bool, Str]]", "Err(true)", "Err(true)"),
+        (
+            "Res[i64, Union[Bool, Str]]",
+            r#"Err("a")"#,
+            r#"Err("\u{61}")"#,
+        ),
+        ("Res[i64, Union[i64, Str]]", "Err(0)", "Err(0_0)"),
+    ] {
+        for guard in ["", " if flag"] {
+            let arms = format!("{first} => 1, {same}{guard} => false, _ => 3");
+            check(&pick(ty, &arms), Some((UNREACHABLE, same)));
+        }
+        let guarded = format!("{first} if flag => 1, {same} => 2, _ => 3");
+        check(&pick(ty, &guarded), None);
+    }
+}
+
+#[test]
+fn bool_is_exhausted_only_in_its_own_domain_and_strings_always_have_more_values() {
+    for (ty, arms) in [
+        ("Bool", "true => 1, false => 2"),
+        ("Opt[Bool]", "Some(false) => 1, Some(true) => 2, None => 3"),
+        ("Res[Bool, Bool]", "Ok(true) => 1, Err(false) => 2, _ => 3"),
+        (
+            "Res[i64, Union[Bool, Str]]",
+            "Ok(_) => 0, Err(true) => 1, Err(false) => 2, Err(_) => 3",
+        ),
+        ("Str", r#""\u{e9}" => 1, "e\u{301}" => 2, _ => 3"#),
+    ] {
+        check(&pick(ty, arms), None);
+    }
+
+    for (ty, arms, code, primary) in [
+        ("Bool", "true => 1", "MATCH_NON_EXHAUSTIVE", "true"),
+        (
+            "Bool",
+            "false => 1, true if flag => 2",
+            "MATCH_NON_EXHAUSTIVE",
+            "false",
+        ),
+        (
+            "Bool",
+            "true => 1, false => 2, _ => false",
+            UNREACHABLE,
+            "_",
+        ),
+        (
+            "Opt[Bool]",
+            "Some(true) => 1, Some(false) => 2",
+            "MATCH_NON_EXHAUSTIVE",
+            "Some(true)",
+        ),
+        (
+            "Opt[Bool]",
+            "Some(true) => 1, Some(false) => 2, Some(_) => false, None => 3",
+            UNREACHABLE,
+            "Some(_)",
+        ),
+        (
+            "Str",
+            r#""a" => 1, "b" => 2"#,
+            "MATCH_NON_EXHAUSTIVE",
+            r#""a""#,
+        ),
+        (
+            "Bool",
+            "true => 1, true => (1).0, _ => 2",
+            "TUPLE_PROJECTION_NON_TUPLE",
+            "(1).0",
+        ),
+    ] {
+        check(&pick(ty, arms), Some((code, primary)));
+    }
+}
+
 #[test]
 fn rejects_the_later_arm_in_the_conformance_fixture() {
     let suite: serde_yaml::Value = serde_yaml::from_str(include_str!(

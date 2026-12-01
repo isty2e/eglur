@@ -599,45 +599,6 @@ fn is_abi_numeric(primitive: crate::PrimitiveType) -> bool {
     )
 }
 
-fn decode_string_literal(spelling: &str) -> Option<String> {
-    let body = spelling.strip_prefix('"')?.strip_suffix('"')?;
-    let mut decoded = String::with_capacity(body.len());
-    let mut characters = body.chars();
-    while let Some(character) = characters.next() {
-        if character != '\\' {
-            decoded.push(character);
-            continue;
-        }
-        match characters.next()? {
-            '\\' => decoded.push('\\'),
-            '"' => decoded.push('"'),
-            'n' => decoded.push('\n'),
-            'r' => decoded.push('\r'),
-            't' => decoded.push('\t'),
-            'u' => {
-                if characters.next()? != '{' {
-                    return None;
-                }
-                let mut digits = String::new();
-                loop {
-                    let digit = characters.next()?;
-                    if digit == '}' {
-                        break;
-                    }
-                    digits.push(digit);
-                }
-                if digits.is_empty() || digits.len() > 6 {
-                    return None;
-                }
-                let scalar = u32::from_str_radix(&digits, 16).ok()?;
-                decoded.push(char::from_u32(scalar)?);
-            }
-            _ => return None,
-        }
-    }
-    Some(decoded)
-}
-
 fn generic_target(parameter: &GenericParameterId) -> CanonicalTarget {
     match parameter {
         GenericParameterId::Source(id) => CanonicalTarget::Source(*id),

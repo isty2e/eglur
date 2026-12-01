@@ -64,6 +64,10 @@ pub enum BodyTypingError {
     },
     DiagnosticCountOutOfRange(usize),
     InvalidIntegerConstant,
+    InvalidPatternLiteral {
+        file: FileId,
+        origin: OriginId,
+    },
     MissingDiagnosticOwner,
     MissingCapabilityInput(CompileCapability),
     UnavailableGenericParameter(GenericParameterId),
@@ -221,6 +225,10 @@ impl fmt::Display for BodyTypingError {
                 write!(formatter, "diagnostic count {count} does not fit i64")
             }
             Self::InvalidIntegerConstant => formatter.write_str("invalid typed integer constant"),
+            Self::InvalidPatternLiteral { file, origin } => write!(
+                formatter,
+                "validated pattern literal {file:?}:{origin:?} cannot be decoded"
+            ),
             Self::MissingDiagnosticOwner => {
                 formatter.write_str("diagnostic type rendering has no source declaration owner")
             }
@@ -373,6 +381,7 @@ impl std::error::Error for BodyTypingError {
             | Self::InconsistentConstructorPayloadForm { .. }
             | Self::DiagnosticCountOutOfRange(_)
             | Self::InvalidIntegerConstant
+            | Self::InvalidPatternLiteral { .. }
             | Self::MissingDiagnosticOwner
             | Self::UnavailableGenericParameter(_)
             | Self::MissingBoundWitness(_)

@@ -21,23 +21,65 @@ enum HeadCoverage {
 }
 
 #[derive(Default)]
+struct LiteralValues {
+    bools: u8,
+    integers: BTreeMap<PrimitiveType, BTreeSet<i128>>,
+    strings: BTreeSet<PatternStringId>,
+}
+
+impl LiteralValues {
+    fn contains(&self, value: PatternValue) -> bool {
+        match value {
+            PatternValue::Bool(b) => self.bools & (1 << u8::from(b)) != 0,
+            PatternValue::Integer(n) => self
+                .integers
+                .get(&n.primitive())
+                .is_some_and(|vs| vs.contains(&n.value())),
+            PatternValue::String(s) => self.strings.contains(&s),
+        }
+    }
+
+    fn insert(&mut self, literal: LiteralHead) -> HeadCoverage {
+        let (added, full) = match literal.value {
+            PatternValue::Bool(b) => {
+                let bit = 1 << u8::from(b);
+                let added = self.bools & bit == 0;
+                self.bools |= bit;
+                (added, self.bools == 0b11)
+            }
+            PatternValue::Integer(n) => {
+                let values = self.integers.entry(n.primitive()).or_default();
+                let added = values.insert(n.value());
+                let (min, max) = n.primitive().integer_bounds().expect("validated integer");
+                (added, values.len() as i128 == max - min + 1)
+            }
+            PatternValue::String(s) => (self.strings.insert(s), false),
+        };
+        if !added {
+            HeadCoverage::Repeated
+        } else if literal.exact_domain && full {
+            HeadCoverage::Whole
+        } else {
+            HeadCoverage::Partial
+        }
+    }
+}
+
+#[derive(Default)]
 struct UnconditionalHeads<'a> {
-    integers: BTreeMap<(Option<&'a CanonicalTarget>, PrimitiveType), BTreeSet<i128>>,
+    literals: BTreeMap<Option<&'a CanonicalTarget>, LiteralValues>,
 }
 
 impl<'a> UnconditionalHeads<'a> {
     fn observe(&mut self, pattern: &'a PatternCheck, guarded: bool) -> HeadCoverage {
         match pattern.extent {
-            PatternExtent::Integer {
-                value,
-                exact_domain,
-            } => {
-                let key = (pattern.constructor.as_ref(), value.primitive());
+            PatternExtent::Literal(literal) => {
+                let key = pattern.constructor.as_ref();
                 if guarded {
                     return if self
-                        .integers
+                        .literals
                         .get(&key)
-                        .is_some_and(|values| values.contains(&value.value()))
+                        .is_some_and(|values| values.contains(literal.value))
                     {
                         HeadCoverage::Repeated
                     } else {
@@ -45,16 +87,7 @@ impl<'a> UnconditionalHeads<'a> {
                     };
                 }
 
-                let values = self.integers.entry(key).or_default();
-                if !values.insert(value.value()) {
-                    HeadCoverage::Repeated
-                } else if !exact_domain {
-                    HeadCoverage::Opaque
-                } else if covers_integer_domain(values, value) {
-                    HeadCoverage::Whole
-                } else {
-                    HeadCoverage::Partial
-                }
+                self.literals.entry(key).or_default().insert(literal)
             }
             _ if guarded => HeadCoverage::Partial,
             PatternExtent::All => HeadCoverage::Whole,
@@ -85,7 +118,7 @@ impl MatchDomain {
         }
 
         let mut heads = UnconditionalHeads::default();
-        let mut known_scalar_remainder = self.scalar_integer;
+        let mut known_scalar_remainder = self.known_literal_domain;
         let mut first_unreachable = None;
         for (arm, pattern) in arms.iter().zip(patterns) {
             let constructor = pattern.constructor.as_ref();
@@ -136,25 +169,16 @@ impl MatchDomain {
 /// Coverage ignores guards. Ordered evaluation also removes matched inputs when a guard cannot return.
 pub(in super::super) struct MatchDomain {
     pub(in super::super) constructors: Option<[CanonicalTarget; 2]>,
-    pub(in super::super) scalar_integer: bool,
+    pub(in super::super) known_literal_domain: bool,
     pub(in super::super) impossible: [bool; 2],
     pub(in super::super) carrier: bool,
-}
-
-// Callers group validated, distinct values by primitive and constructor.
-fn covers_integer_domain(values: &BTreeSet<i128>, value: IntegerValue) -> bool {
-    let (min, max) = value
-        .primitive()
-        .integer_bounds()
-        .expect("validated integer");
-    values.len() as i128 == max - min + 1
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum HeadMatch {
     Miss,
     Opaque,
-    Integer(IntegerValue),
+    Literal(LiteralHead),
     All,
 }
 
@@ -167,7 +191,7 @@ enum Remainder {
 
 struct RemainingInputs {
     state: Remainder,
-    excluded_integers: BTreeSet<i128>,
+    excluded: LiteralValues,
 }
 
 impl RemainingInputs {
@@ -178,13 +202,13 @@ impl RemainingInputs {
             } else {
                 Remainder::Open
             },
-            excluded_integers: BTreeSet::new(),
+            excluded: LiteralValues::default(),
         }
     }
 
     fn intersect(&self, head: HeadMatch) -> HeadMatch {
         if self.state == Remainder::Empty
-            || matches!(head, HeadMatch::Integer(n) if self.excluded_integers.contains(&n.value()))
+            || matches!(head, HeadMatch::Literal(literal) if self.excluded.contains(literal.value))
         {
             HeadMatch::Miss
         } else {
@@ -195,9 +219,8 @@ impl RemainingInputs {
     fn remove(&mut self, matched: HeadMatch) {
         match matched {
             HeadMatch::All => self.state = Remainder::Empty,
-            HeadMatch::Integer(n) => {
-                self.excluded_integers.insert(n.value());
-                if covers_integer_domain(&self.excluded_integers, n) {
+            HeadMatch::Literal(literal) => {
+                if self.excluded.insert(literal) == HeadCoverage::Whole {
                     self.state = Remainder::Empty;
                 }
             }
@@ -239,11 +262,8 @@ impl ArmSearch {
                 (None, Some(_)) => HeadMatch::Opaque,
                 _ => match pattern.extent {
                     PatternExtent::All => HeadMatch::All,
-                    PatternExtent::Integer {
-                        value,
-                        exact_domain: true,
-                    } => HeadMatch::Integer(value),
-                    PatternExtent::Integer { .. } | PatternExtent::Partial => HeadMatch::Opaque,
+                    PatternExtent::Literal(literal) => HeadMatch::Literal(literal),
+                    PatternExtent::Partial => HeadMatch::Opaque,
                 },
             };
             self.remaining[i].intersect(head)
@@ -300,15 +320,17 @@ mod tests {
     fn every_value_of_a_narrower_integer_type_cannot_close_the_scrutinee_domain() {
         let patterns: Vec<_> = (u8::MIN..=u8::MAX)
             .map(|n| {
-                PatternCheck::leaf(PatternExtent::Integer {
-                    value: IntegerValue::new(PrimitiveType::U8, n.into()).unwrap(),
+                PatternCheck::leaf(PatternExtent::Literal(LiteralHead {
+                    value: PatternValue::Integer(
+                        IntegerValue::new(PrimitiveType::U8, n.into()).unwrap(),
+                    ),
                     exact_domain: false,
-                })
+                }))
             })
             .collect();
         let mut heads = UnconditionalHeads::default();
         for pattern in &patterns {
-            assert!(heads.observe(pattern, false) == HeadCoverage::Opaque);
+            assert!(heads.observe(pattern, false) == HeadCoverage::Partial);
         }
         assert!(heads.observe(&patterns[0], true) == HeadCoverage::Repeated);
     }
