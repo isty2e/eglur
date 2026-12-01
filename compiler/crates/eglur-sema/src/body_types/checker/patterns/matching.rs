@@ -784,35 +784,23 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         &mut self,
         scrutinee: TypeId,
     ) -> Result<Option<branching::ArmSearch>, BodyFlow> {
-        let payloads = match self.signatures.types().ownership_root(scrutinee)? {
+        let owned_payloads = match self.signatures.types().ownership_root(scrutinee)? {
             Some(crate::OwnershipRoot::Optional { payload }) => Some([Some(payload), None]),
             Some(crate::OwnershipRoot::Result { payload, error }) => {
                 Some([Some(payload), Some(error)])
             }
             _ => None,
         };
-        let mut impossible = [false; 2];
-        if let Some(payloads) = payloads {
-            if !self.recorder.supports(CompileCapability::Typecheck(
-                TypecheckCapability::AnalyzeInhabitance,
-            )) {
-                return Ok(None);
-            }
-            for (impossible, payload) in impossible.iter_mut().zip(payloads) {
-                if let Some(ty) = payload {
-                    *impossible =
-                        self.inhabitance.classify(self.signatures, ty)? == Inhabitance::Uninhabited;
-                }
-            }
-        }
-
-        let roles = self.match_variant_universe(scrutinee)?;
-        if let Some(roles) = roles
+        let roles = self
+            .match_variant_universe(scrutinee)?
+            .map(|r| r.map(Clone::clone));
+        let residual = self.failure_carrier(scrutinee)?;
+        if let Some(roles) = &roles
             && let Some(FailureCarrier {
                 family: FailureFamily::Opt,
                 payload: inner,
                 ..
-            }) = self.failure_carrier(scrutinee)?
+            }) = residual
             && let Some(FailureCarrier {
                 family: FailureFamily::Opt,
                 payload: leaf,
@@ -820,15 +808,51 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             }) = self.failure_carrier(inner)?
         {
             return Ok(Some(branching::ArmSearch::nested_option(
-                roles.map(Clone::clone),
+                roles.clone(),
                 leaf,
             )));
         }
-        let domain = if roles.is_some() || payloads.is_some() {
+        let domain = if roles.is_some() || owned_payloads.is_some() {
+            let supported = self.recorder.supports(CompileCapability::Typecheck(
+                TypecheckCapability::AnalyzeInhabitance,
+            ));
+            let mut heads = [Possibility::Possible; 2];
+            let mut analyzed = false;
+            if let Some(payloads) = owned_payloads {
+                if !supported {
+                    return Ok(None);
+                }
+                analyzed = true;
+                for (head, ty) in heads.iter_mut().zip(payloads) {
+                    if let Some(ty) = ty
+                        && self.inhabitance.classify(self.signatures, ty)?
+                            == Inhabitance::Uninhabited
+                    {
+                        *head = Possibility::Impossible;
+                    }
+                }
+            } else if let Some(residual) = residual {
+                for (head, ty) in heads
+                    .iter_mut()
+                    .zip([Some(residual.payload), residual.error])
+                {
+                    if let Some(ty) = ty {
+                        let (possibility, used) = self.match_domains.residual_head(
+                            self.signatures,
+                            self.inhabitance,
+                            ty,
+                            supported,
+                        )?;
+                        *head = possibility;
+                        analyzed |= used;
+                    }
+                }
+            }
             branching::MatchDomain::Intrinsic {
-                roles: roles.map(|roles| roles.map(Clone::clone)),
-                impossible,
-                carrier: payloads.is_some(),
+                roles,
+                heads,
+                analyzed,
+                carrier: owned_payloads.is_some(),
             }
         } else if let Some(domain) = self
             .match_domains
@@ -864,12 +888,8 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 (pattern, "MATCH_UNREACHABLE_ARM", "match arm is unreachable")
             }
             Coverage::NonExhaustive => (first, "MATCH_NON_EXHAUSTIVE", "match is non-exhaustive"),
-            Coverage::Unknown => {
-                self.demand_unimplemented(
-                    TypecheckCapability::AnalyzePatternCoverage,
-                    source,
-                    self.pattern_origin(source, first)?,
-                );
+            Coverage::Unknown(capability) => {
+                self.demand_unimplemented(capability, source, self.pattern_origin(source, first)?);
                 return Ok(Outcome::Unperformed);
             }
         };

@@ -294,3 +294,20 @@ fn nested_coverage_demands_inhabitance_only_when_inspecting_the_inner_option() {
         }
     }
 }
+
+#[test]
+fn generic_struct_fields_keep_their_flat_enum_payload_domain() {
+    let declarations = "enum Leaf[T] { V(T) }\nstruct Cell[T] { field x: Leaf[T] }\n";
+    for (ty, arms) in [
+        ("i64", "Some(Some(_)) => 2, Some(None) => 1, None => 0"),
+        ("Never", "Some(None) => 1, None => 0"),
+    ] {
+        check(
+            &format!(
+                "{declarations}{}",
+                pick(&format!("Opt[Opt[Cell[{ty}]]]"), arms)
+            ),
+            None,
+        );
+    }
+}

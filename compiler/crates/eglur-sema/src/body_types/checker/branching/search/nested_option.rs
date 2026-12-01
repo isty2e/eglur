@@ -215,7 +215,7 @@ impl NestedOptionCoverage {
         {
             Coverage::Exhaustive
         } else {
-            Coverage::Unknown
+            Coverage::Unknown(TypecheckCapability::AnalyzePatternCoverage)
         };
         CheckedMatchPatterns {
             carriers: None,

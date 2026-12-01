@@ -1,6 +1,26 @@
 use super::*;
 
 #[test]
+fn residual_matches_execute_with_only_the_possible_arm() {
+    let source = r#"
+import std::test::emit!
+fn empty(x: Opt[Never]) -> Str = match x { None => "none" }
+fn success(x: Res[Str, Never]) -> Str = match x { Ok(s) => s }
+fn failure(x: Res[Never, Str]) -> Str = match x { Err(e) => e }
+fn main!() -> Unit {
+  emit!(empty(None))
+  emit!(success(Ok("ok")))
+  emit!(failure(Err("err")))
+}
+"#;
+    let (program, catalog, profile) = compile_single(source);
+    assert_eq!(
+        completed(&program, &catalog, &profile).events(),
+        ["none", "ok", "err"].map(|s| eglur_driver::RuntimeEvent::Emitted(s.into()))
+    );
+}
+
+#[test]
 fn nested_option_match_executes_the_selected_constructor_path() {
     let source = r#"
 import std::test::emit!
