@@ -1,5 +1,8 @@
 use super::*;
 
+mod nested_option;
+use nested_option::NestedOptionCoverage;
+
 pub(in super::super) enum Coverage {
     Exhaustive,
     Unreachable(PatternId),
@@ -28,6 +31,10 @@ struct LiteralValues {
 }
 
 impl LiteralValues {
+    fn is_empty(&self) -> bool {
+        self.bools == 0 && self.integers.is_empty() && self.strings.is_empty()
+    }
+
     fn contains(&self, value: PatternValue) -> bool {
         match value {
             PatternValue::Bool(b) => self.bools & (1 << u8::from(b)) != 0,
@@ -65,20 +72,38 @@ impl LiteralValues {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum StructuralRows {
+    None,
+    // One structural pattern has a known counterexample in this row.
+    OneWithMiss,
+    Unknown,
+}
+
 enum CoveredValues {
-    Open(LiteralValues),
+    Open {
+        literals: LiteralValues,
+        structural: StructuralRows,
+    },
     Whole,
 }
 
 impl Default for CoveredValues {
     fn default() -> Self {
-        Self::Open(LiteralValues::default())
+        Self::Open {
+            literals: LiteralValues::default(),
+            structural: StructuralRows::None,
+        }
     }
 }
 
 impl CoveredValues {
     fn observe(&mut self, extent: PatternExtent<LiteralHead>, guarded: bool) -> HeadCoverage {
-        let Self::Open(values) = self else {
+        let Self::Open {
+            literals: values,
+            structural,
+        } = self
+        else {
             return HeadCoverage::AlreadyCovered;
         };
         let head = match extent {
@@ -86,20 +111,74 @@ impl CoveredValues {
                 HeadCoverage::AlreadyCovered
             }
             _ if guarded => HeadCoverage::Partial,
-            PatternExtent::Literal(literal) => values.insert(literal),
+            PatternExtent::Literal(literal) => {
+                let head = values.insert(literal);
+                if head == HeadCoverage::Partial && *structural == StructuralRows::OneWithMiss {
+                    *structural = StructuralRows::Unknown;
+                }
+                head
+            }
             PatternExtent::All => HeadCoverage::Whole,
-            PatternExtent::Partial => HeadCoverage::Opaque,
+            PatternExtent::WithKnownMiss | PatternExtent::Partial => {
+                *structural = if matches!(extent, PatternExtent::WithKnownMiss)
+                    && *structural == StructuralRows::None
+                    && values.is_empty()
+                {
+                    StructuralRows::OneWithMiss
+                } else {
+                    StructuralRows::Unknown
+                };
+                HeadCoverage::Opaque
+            }
         };
         if head == HeadCoverage::Whole {
             *self = Self::Whole;
         }
         head
     }
+
+    fn may_cover_remainder(&self) -> bool {
+        matches!(
+            self,
+            Self::Open {
+                structural: StructuralRows::Unknown,
+                ..
+            }
+        )
+    }
+
+    fn has_structural_rows(&self) -> bool {
+        matches!(self, Self::Open { structural, .. } if *structural != StructuralRows::None)
+    }
+
+    fn overlap_unknown(&self, extent: PatternExtent<LiteralHead>) -> bool {
+        let Self::Open {
+            literals,
+            structural,
+        } = self
+        else {
+            return false;
+        };
+        match structural {
+            StructuralRows::Unknown => true,
+            StructuralRows::OneWithMiss => !matches!(extent, PatternExtent::All),
+            StructuralRows::None => {
+                !literals.is_empty()
+                    && matches!(
+                        extent,
+                        PatternExtent::Partial | PatternExtent::WithKnownMiss
+                    )
+            }
+        }
+    }
 }
 
 struct CoveragePrefix {
     bare: CoveredValues,
     variants: BTreeMap<CanonicalTarget, CoveredValues>,
+    whole_source_variants: usize,
+    opaque_source_variants: usize,
+    unresolved_source_overlap: bool,
     total: bool,
     known_scalar_remainder: bool,
     first_unreachable: Option<PatternId>,
@@ -109,8 +188,8 @@ struct CoveragePrefix {
 impl CoveragePrefix {
     fn new(domain: &MatchDomain) -> Self {
         let mut variants = BTreeMap::new();
-        if let Some(roles) = &domain.constructors {
-            for (role, impossible) in roles.iter().zip(domain.impossible) {
+        if let Some(roles) = domain.roles() {
+            for (role, impossible) in roles.iter().zip(domain.impossible_roles()) {
                 if impossible {
                     variants.insert(role.clone(), CoveredValues::Whole);
                 }
@@ -119,10 +198,22 @@ impl CoveragePrefix {
         Self {
             bare: CoveredValues::default(),
             variants,
-            total: domain.constructors.is_some() && domain.impossible == [true, true],
-            known_scalar_remainder: domain.known_literal_domain,
+            whole_source_variants: 0,
+            opaque_source_variants: 0,
+            unresolved_source_overlap: false,
+            total: matches!(domain, MatchDomain::Source(en) if en.possible() == 0)
+                || domain.roles().is_some() && domain.impossible_roles() == [true, true],
+            known_scalar_remainder: matches!(domain, MatchDomain::Literal),
             first_unreachable: None,
-            carriers: (domain.carrier && domain.constructors.is_some()).then(Vec::new),
+            carriers: matches!(
+                domain,
+                MatchDomain::Intrinsic {
+                    carrier: true,
+                    roles: Some(_),
+                    ..
+                }
+            )
+            .then(Vec::new),
         }
     }
 
@@ -130,13 +221,45 @@ impl CoveragePrefix {
         matches!(self.variants.get(variant), Some(CoveredValues::Whole))
     }
 
+    fn has_source_gap(&self, en: &SourceEnumDomain) -> bool {
+        !self.bare.has_structural_rows()
+            && self.whole_source_variants + self.opaque_source_variants < en.possible()
+    }
+
+    fn source_entry_uncertain(&self, domain: &MatchDomain, pattern: &PatternCheck) -> bool {
+        let MatchDomain::Source(en) = domain else {
+            return false;
+        };
+        match &pattern.constructor {
+            Some(v) => {
+                self.bare.has_structural_rows()
+                    || self
+                        .variants
+                        .get(v)
+                        .is_some_and(|row| row.overlap_unknown(pattern.extent))
+            }
+            None => !matches!(pattern.extent, PatternExtent::All) || !self.has_source_gap(en),
+        }
+    }
+
     fn observe(
         &mut self,
         domain: &MatchDomain,
         arm: &eglur_hir::MatchArm,
         pattern: PatternCheck,
+        overlap: bool,
     ) -> bool {
-        let roles = domain.constructors.as_ref();
+        if let MatchDomain::Source(en) = domain
+            && pattern
+                .constructor
+                .as_ref()
+                .is_some_and(|v| en.is_impossible(v))
+        {
+            self.first_unreachable.get_or_insert(arm.pattern);
+            return true;
+        }
+
+        let roles = domain.roles();
         if let (Some(roles), Some(facts)) = (roles, &mut self.carriers) {
             let present_covered =
                 matches!(self.variants.get(&roles[0]), Some(CoveredValues::Whole));
@@ -152,15 +275,31 @@ impl CoveragePrefix {
             Some(variant) => self.variants.entry(variant).or_default(),
             None => &mut self.bare,
         };
+        let was_uncertain = values.may_cover_remainder();
         let head = values.observe(pattern.extent, arm.guard.is_some());
+        let now_uncertain = values.may_cover_remainder();
+        if !bare && matches!(domain, MatchDomain::Source(_)) && was_uncertain != now_uncertain {
+            if now_uncertain {
+                self.opaque_source_variants += 1;
+            } else {
+                self.opaque_source_variants -= 1;
+            }
+        }
         let shadowed = self.total || head == HeadCoverage::AlreadyCovered;
         if shadowed {
             self.first_unreachable.get_or_insert(arm.pattern);
         }
+        self.unresolved_source_overlap |= overlap && !shadowed;
         match head {
             HeadCoverage::Whole => {
-                self.total |=
-                    bare || roles.is_some_and(|rs| rs.iter().all(|v| self.covers_variant(v)));
+                self.total |= if bare {
+                    true
+                } else if let MatchDomain::Source(en) = domain {
+                    self.whole_source_variants += 1;
+                    self.whole_source_variants == en.possible()
+                } else {
+                    roles.is_some_and(|rs| rs.iter().all(|v| self.covers_variant(v)))
+                };
             }
             HeadCoverage::Opaque => self.known_scalar_remainder = false,
             HeadCoverage::AlreadyCovered | HeadCoverage::Partial => {}
@@ -171,9 +310,22 @@ impl CoveragePrefix {
     fn finish(self, domain: &MatchDomain) -> CheckedMatchPatterns {
         let coverage = if let Some(pattern) = self.first_unreachable {
             Coverage::Unreachable(pattern)
+        } else if self.total
+            && self.unresolved_source_overlap
+            && !matches!(self.bare, CoveredValues::Whole)
+        {
+            // The variants cover the type, but an earlier structural arm may be redundant.
+            Coverage::Unknown
         } else if self.total {
             Coverage::Exhaustive
-        } else if domain.constructors.is_some() || self.known_scalar_remainder {
+        } else if let MatchDomain::Source(en) = domain {
+            // An opaque row may cover its own remaining values, but not another variant's.
+            if self.has_source_gap(en) {
+                Coverage::NonExhaustive
+            } else {
+                Coverage::Unknown
+            }
+        } else if domain.roles().is_some() || self.known_scalar_remainder {
             Coverage::NonExhaustive
         } else {
             Coverage::Unknown
@@ -186,11 +338,38 @@ impl CoveragePrefix {
 }
 
 /// Coverage ignores guards. Ordered evaluation also removes matched inputs when a guard cannot return.
-pub(in super::super) struct MatchDomain {
-    pub(in super::super) constructors: Option<[CanonicalTarget; 2]>,
-    pub(in super::super) known_literal_domain: bool,
-    pub(in super::super) impossible: [bool; 2],
-    pub(in super::super) carrier: bool,
+pub(in super::super) enum MatchDomain {
+    Open,
+    Literal,
+    Source(std::rc::Rc<SourceEnumDomain>),
+    Intrinsic {
+        roles: Option<[CanonicalTarget; 2]>,
+        impossible: [bool; 2],
+        carrier: bool,
+    },
+}
+
+impl MatchDomain {
+    fn roles(&self) -> Option<&[CanonicalTarget; 2]> {
+        match self {
+            Self::Intrinsic { roles, .. } => roles.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn impossible_roles(&self) -> [bool; 2] {
+        match self {
+            Self::Intrinsic { impossible, .. } => *impossible,
+            _ => [false; 2],
+        }
+    }
+
+    pub(super) fn uses_inhabitance(&self) -> bool {
+        matches!(
+            self,
+            Self::Source(_) | Self::Intrinsic { carrier: true, .. }
+        )
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -199,6 +378,16 @@ enum HeadMatch {
     Opaque,
     Literal(LiteralHead),
     All,
+}
+
+impl From<PatternExtent<LiteralHead>> for HeadMatch {
+    fn from(extent: PatternExtent<LiteralHead>) -> Self {
+        match extent {
+            PatternExtent::All => Self::All,
+            PatternExtent::Literal(literal) => Self::Literal(literal),
+            PatternExtent::WithKnownMiss | PatternExtent::Partial => Self::Opaque,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -248,28 +437,78 @@ impl RemainingInputs {
     }
 }
 
-pub(super) struct ArmSearch {
-    pub(super) domain: MatchDomain,
-    coverage: CoveragePrefix,
+enum SearchCoverage {
+    Flat(MatchDomain, CoveragePrefix),
+    NestedOption(NestedOptionCoverage),
+}
+
+pub(in super::super) struct ArmSearch {
+    coverage: SearchCoverage,
     all_patterns_checked: bool,
-    remaining: [RemainingInputs; 2],
-    matched: [HeadMatch; 2],
+    remaining: [RemainingInputs; 3],
+    matched: [HeadMatch; 3],
     uncertain_entry: bool,
+    unresolved_overlap: bool,
 }
 
 impl ArmSearch {
-    pub(super) fn new(domain: MatchDomain) -> Self {
-        let [first, second] = domain.impossible;
+    pub(in super::super) fn new(domain: MatchDomain) -> Self {
+        let [first, second] = domain.impossible_roles();
+        let empty = [first, second || domain.roles().is_none(), true];
+        let prefix = CoveragePrefix::new(&domain);
+        Self::with_rows(SearchCoverage::Flat(domain, prefix), empty)
+    }
+
+    pub(in super::super) fn nested_option(roles: [CanonicalTarget; 2], leaf: TypeId) -> Self {
+        Self::with_rows(
+            SearchCoverage::NestedOption(NestedOptionCoverage::new(roles, leaf)),
+            [false; 3],
+        )
+    }
+
+    fn with_rows(coverage: SearchCoverage, empty: [bool; 3]) -> Self {
         Self {
-            coverage: CoveragePrefix::new(&domain),
+            coverage,
             all_patterns_checked: true,
-            remaining: [
-                RemainingInputs::new(first),
-                RemainingInputs::new(second || domain.constructors.is_none()),
-            ],
-            domain,
-            matched: [HeadMatch::Miss; 2],
+            remaining: empty.map(RemainingInputs::new),
+            matched: [HeadMatch::Miss; 3],
             uncertain_entry: false,
+            unresolved_overlap: false,
+        }
+    }
+
+    pub(super) fn checks_nested_option(&self) -> bool {
+        matches!(self.coverage, SearchCoverage::NestedOption(_))
+    }
+
+    pub(super) fn uses_inhabitance(&self) -> bool {
+        match &self.coverage {
+            SearchCoverage::Flat(domain, _) => domain.uses_inhabitance(),
+            SearchCoverage::NestedOption(nested) => nested.leaf_checked(),
+        }
+    }
+
+    pub(super) fn pending_leaf(
+        &self,
+        pattern: &PatternCheck,
+        refine_guard: bool,
+    ) -> Option<TypeId> {
+        match &self.coverage {
+            SearchCoverage::NestedOption(nested) => nested.pending_leaf(pattern, refine_guard),
+            SearchCoverage::Flat(..) => None,
+        }
+    }
+
+    pub(super) fn pending_final_leaf(&self) -> Option<TypeId> {
+        match &self.coverage {
+            SearchCoverage::NestedOption(nested) => nested.pending_final_leaf(),
+            SearchCoverage::Flat(..) => None,
+        }
+    }
+
+    pub(super) fn check_leaf(&mut self, domain: PayloadDomain) {
+        if let SearchCoverage::NestedOption(nested) = &mut self.coverage {
+            nested.check_leaf(domain, &mut self.remaining);
         }
     }
 
@@ -279,8 +518,9 @@ impl ArmSearch {
     }
 
     fn clear_matches(&mut self) {
-        self.matched = [HeadMatch::Miss; 2];
+        self.matched = [HeadMatch::Miss; 3];
         self.uncertain_entry = false;
+        self.unresolved_overlap = false;
     }
 
     pub(super) fn enter(
@@ -288,25 +528,28 @@ impl ArmSearch {
         arm: &eglur_hir::MatchArm,
         pattern: PatternCheck,
     ) -> NormalContinuation {
-        self.matched = std::array::from_fn(|i| {
-            let head = match (&self.domain.constructors, &pattern.constructor) {
-                (Some(roles), Some(v)) if *v != roles[i] => HeadMatch::Miss,
-                (None, Some(_)) => HeadMatch::Opaque,
-                _ => match pattern.extent {
-                    PatternExtent::All => HeadMatch::All,
-                    PatternExtent::Literal(literal) => HeadMatch::Literal(literal),
-                    PatternExtent::Partial => HeadMatch::Opaque,
-                },
-            };
-            self.remaining[i].intersect(head)
-        });
-        let shadowed_by_prefix = self.coverage.observe(&self.domain, arm, pattern);
+        let (heads, shadowed_by_prefix, overlap) = match &mut self.coverage {
+            SearchCoverage::Flat(domain, prefix) => {
+                let head = |i| match (domain.roles(), &pattern.constructor) {
+                    (Some(roles), Some(v)) if *v != roles[i] => HeadMatch::Miss,
+                    (None, Some(_)) => HeadMatch::Opaque,
+                    _ => pattern.extent.into(),
+                };
+                let heads = [head(0), head(1), HeadMatch::Miss];
+                let overlap = prefix.source_entry_uncertain(domain, &pattern);
+                let shadowed = prefix.observe(domain, arm, pattern, overlap);
+                (heads, shadowed, overlap)
+            }
+            SearchCoverage::NestedOption(nested) => nested.observe(arm, &pattern),
+        };
+        self.matched = std::array::from_fn(|i| self.remaining[i].intersect(heads[i]));
+        self.unresolved_overlap = overlap;
         if shadowed_by_prefix {
             // A guard in a shadowed arm cannot stop the search for later arms.
             self.clear_matches();
             return NormalContinuation::Absent;
         }
-        let can_enter = self.matched != [HeadMatch::Miss; 2];
+        let can_enter = self.matched != [HeadMatch::Miss; 3];
         self.uncertain_entry = can_enter
             && self
                 .matched
@@ -323,11 +566,17 @@ impl ArmSearch {
     }
 
     pub(super) fn whole_constructors(&self) -> Option<ConstructorSet> {
-        self.domain.constructors.as_ref()?;
-        self.matched
+        let heads = match &self.coverage {
+            SearchCoverage::Flat(domain, _) => {
+                domain.roles()?;
+                [self.matched[0], self.matched[1]]
+            }
+            SearchCoverage::NestedOption(nested) => nested.outer_heads(self.matched)?,
+        };
+        heads
             .iter()
             .all(|head| matches!(head, HeadMatch::Miss | HeadMatch::All))
-            .then(|| ConstructorSet(self.matched.map(|head| head == HeadMatch::All)))
+            .then(|| ConstructorSet(heads.map(|head| head == HeadMatch::All)))
     }
 
     pub(super) fn keep_misses(&mut self) {
@@ -349,9 +598,15 @@ impl ArmSearch {
         self.uncertain_entry
     }
 
+    pub(super) fn unresolved_overlap(&self) -> bool {
+        self.unresolved_overlap
+    }
+
     pub(super) fn finish(self) -> Option<CheckedMatchPatterns> {
-        self.all_patterns_checked
-            .then(|| self.coverage.finish(&self.domain))
+        self.all_patterns_checked.then(|| match self.coverage {
+            SearchCoverage::Flat(domain, prefix) => prefix.finish(&domain),
+            SearchCoverage::NestedOption(nested) => nested.finish(),
+        })
     }
 }
 

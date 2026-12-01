@@ -42,6 +42,10 @@ mod inference_inputs;
 
 #[path = "body_types/literal_patterns.rs"]
 mod literal_patterns;
+#[path = "body_types/nested_options.rs"]
+mod nested_options;
+#[path = "body_types/pattern_checks.rs"]
+mod pattern_checks;
 
 #[path = "body_types/numeric_traversal.rs"]
 mod numeric_traversal;

@@ -3,7 +3,7 @@ use super::*;
 mod results;
 mod search;
 use results::BranchResults;
-use search::ArmSearch;
+pub(super) use search::ArmSearch;
 pub(super) use search::Coverage;
 pub(super) use search::MatchDomain;
 
@@ -428,7 +428,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             Outcome::Known(value) => {
                 frame.scrutinee_type = Some(value.ty);
                 frame.scrutinee_continuation = value.normal_continuation;
-                frame.search = self.match_domain(value.ty)?.map(ArmSearch::new);
+                frame.search = self.match_search(value.ty)?;
             }
             Outcome::Poisoned(found) => frame.poison.include(&found)?,
             Outcome::Unperformed | Outcome::NotApplicable => frame.unperformed = true,
@@ -450,7 +450,20 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             });
         }
         let validate = !frame.poison.has_poison() && !frame.unperformed && !frame.deferred;
-        if validate && frame.search.as_ref().is_none_or(|s| s.domain.carrier) {
+        if validate
+            && let Some(leaf) = frame
+                .search
+                .as_ref()
+                .and_then(ArmSearch::pending_final_leaf)
+        {
+            self.check_match_leaf(&mut frame.search, leaf)?;
+        }
+        if validate
+            && frame
+                .search
+                .as_ref()
+                .is_none_or(ArmSearch::uses_inhabitance)
+        {
             let origin = self.pattern_origin(source, frame.expression.arms[0].pattern)?;
             if !self.recorder.require(
                 CompileCapability::Typecheck(TypecheckCapability::AnalyzeInhabitance),
@@ -559,8 +572,24 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         }
         match pattern {
             Outcome::Known(pattern) => {
-                let pattern = pattern.for_search(&mut frame.strings, context.source.file())?;
+                let use_nested = frame
+                    .search
+                    .as_ref()
+                    .is_some_and(ArmSearch::checks_nested_option);
+                let pattern =
+                    pattern.for_search(&mut frame.strings, context.source.file(), use_nested)?;
                 self.install_match_bindings(module, arm.pattern)?;
+                let refine_guard = arm.guard.is_some()
+                    && self.recorder.supports(CompileCapability::Typecheck(
+                        TypecheckCapability::AnalyzeInhabitance,
+                    ));
+                if let Some(leaf) = frame
+                    .search
+                    .as_ref()
+                    .and_then(|search| search.pending_leaf(&pattern, refine_guard))
+                {
+                    self.check_match_leaf(&mut frame.search, leaf)?;
+                }
                 if let Some(search) = &mut frame.search {
                     entry = entry.strict(search.enter(arm, pattern));
                     constructors = search.whole_constructors();
@@ -599,6 +628,27 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             });
         }
         Ok(frame.body_plan(entry))
+    }
+
+    fn check_match_leaf(
+        &mut self,
+        search: &mut Option<ArmSearch>,
+        ty: TypeId,
+    ) -> Result<(), BodyFlow> {
+        if self.recorder.supports(CompileCapability::Typecheck(
+            TypecheckCapability::AnalyzeInhabitance,
+        )) {
+            if let Some(search) = search {
+                search.check_leaf(self.match_domains.payload(
+                    self.signatures,
+                    self.inhabitance,
+                    ty,
+                )?);
+            }
+        } else {
+            *search = None;
+        }
+        Ok(())
     }
 
     fn resume_match_guard(
@@ -681,10 +731,28 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             Outcome::Known(value)
                 if !guard_continuation.is_present()
                     || !value.normal_continuation.is_present()
+                    || frame.scrutinee_type.is_some() && frame.search.is_none()
                     || frame
                         .search
                         .as_ref()
                         .is_some_and(ArmSearch::uncertain_entry) => {}
+            Outcome::Known(value)
+                if frame
+                    .search
+                    .as_ref()
+                    .is_some_and(ArmSearch::unresolved_overlap) =>
+            {
+                // A possible arm with the established result type cannot change the join.
+                if frame.results.prefix() != Some(value.ty) {
+                    let pattern = frame.expression.arms[frame.next_arm].pattern;
+                    self.demand_unimplemented(
+                        TypecheckCapability::AnalyzePatternCoverage,
+                        source,
+                        self.pattern_origin(source, pattern)?,
+                    );
+                    frame.unperformed = true;
+                }
+            }
             Outcome::Known(value) => {
                 frame.any_normal_arm = true;
                 if let Some(mismatch) = frame.results.include(self.signatures.types(), value.ty)? {

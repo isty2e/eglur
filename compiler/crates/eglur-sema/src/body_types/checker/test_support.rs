@@ -111,6 +111,7 @@ pub(super) fn with_checker_owned(
             checked_numeric: FactTable::new(),
             ownership_operations: FactTable::new(),
             match_arms: BTreeMap::new(),
+            match_domains: MatchDomains::default(),
             rejected_coverage: RejectedMatchCoverage::default(),
             bodies: FactTable::new(),
             transfers: Vec::new(),
