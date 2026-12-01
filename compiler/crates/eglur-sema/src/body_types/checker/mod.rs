@@ -14,6 +14,7 @@ use crate::capability::{
     TypecheckCapability,
 };
 use crate::diagnostic::{record_type_error, record_type_error_with_related};
+use crate::inhabitance::source_enums::{SourceEnumDomain, SourceEnumDomains};
 use crate::overloads::exact_parameter_match;
 use crate::type_rendering::DiagnosticTypeRenderer;
 use crate::{
@@ -239,6 +240,7 @@ fn typecheck_bodies_inner<'hir>(
         checked_numeric: FactTable::new(),
         ownership_operations: FactTable::new(),
         match_arms: BTreeMap::new(),
+        source_enum_domains: SourceEnumDomains::default(),
         rejected_coverage: RejectedMatchCoverage::default(),
         bodies: FactTable::new(),
         transfers: Vec::new(),
@@ -288,6 +290,7 @@ struct BodyChecker<'input, 'hir, 'support> {
     checked_numeric: FactTable<ExpressionKey, CheckedNumericOperation>,
     ownership_operations: FactTable<ExpressionKey, TypedOwnershipOperation>,
     match_arms: BTreeMap<ExpressionKey, Box<[MatchArmControl]>>,
+    source_enum_domains: SourceEnumDomains,
     rejected_coverage: RejectedMatchCoverage,
     bodies: FactTable<DefId, BodyTypeSummary>,
     transfers: Vec<ControlTransfer>,

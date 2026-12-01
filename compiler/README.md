@@ -123,6 +123,12 @@ including through type aliases and nested patterns. Catalog payloads also
 determine enum inhabitance. External variant construction and qualified external
 variant patterns remain unsupported.
 
+A match on a source enum can omit the wildcard when unguarded arms cover every
+possible variant. For a `Choice[T]` with variants `Value(T)` and `End`, a match
+on `Choice[Never]` needs only `Choice::End`; on `Choice[Bool]` it also needs
+to cover `Choice::Value`. The checker can leave coverage undecided when it needs
+to expand a nested payload type or combine overlapping payload patterns.
+
 The ownership pass checks straight-line code, `if` branches, `result` and
 `checked` exits, and `match` on ordinary values and owned `Opt` or `Res`
 carriers. Mutually exclusive arm bodies can move the same outer root.

@@ -761,15 +761,30 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             }
         }
 
-        Ok(Some(branching::MatchDomain {
-            constructors: self
-                .match_variant_universe(scrutinee)?
-                .map(|roles| roles.map(Clone::clone)),
-            known_literal_domain: matches!(self.signatures.types().kind(scrutinee)?,
-                TypeKind::Primitive(p) if p.integer_bounds().is_some() || matches!(p, PrimitiveType::Bool | PrimitiveType::Str)),
-            impossible,
-            carrier: payloads.is_some(),
-        }))
+        let roles = self
+            .match_variant_universe(scrutinee)?
+            .map(|roles| roles.map(Clone::clone));
+        let domain = if roles.is_some() || payloads.is_some() {
+            branching::MatchDomain::Intrinsic {
+                roles,
+                impossible,
+                carrier: payloads.is_some(),
+            }
+        } else if let Some(domain) = self.source_enum_domains.get(self.signatures, scrutinee)? {
+            if !self.recorder.supports(CompileCapability::Typecheck(
+                TypecheckCapability::AnalyzeInhabitance,
+            )) {
+                return Ok(None);
+            }
+            branching::MatchDomain::Source(domain)
+        } else if matches!(self.signatures.types().kind(scrutinee)?,
+            TypeKind::Primitive(p) if p.integer_bounds().is_some() || matches!(p, PrimitiveType::Bool | PrimitiveType::Str))
+        {
+            branching::MatchDomain::Literal
+        } else {
+            branching::MatchDomain::Open
+        };
+        Ok(Some(domain))
     }
 
     pub(in super::super) fn validate_match_coverage(

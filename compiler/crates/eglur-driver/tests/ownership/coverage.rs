@@ -122,6 +122,24 @@ fn only_reachable_enum_arms_must_balance_outer_ownership() {
 }
 
 #[test]
+fn exhaustive_source_enum_checks_ownership_on_each_live_arm() {
+    let source = |end: &str| {
+        format!(
+            "enum Tag {{ Byte(u8)\nEnd }}\nfn f(x: Tag, r: Own[i64]) -> Unit = match x {{ Tag::Byte(_) => {{ drop_own move r }}, Tag::End => {end} }}"
+        )
+    };
+    assert!(matches!(
+        attempt(&source("{ drop_own move r }"), None).1,
+        CompileAttempt::Succeeded(_)
+    ));
+    let failures = diagnostics(&source("()"));
+    assert_eq!(
+        failures.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(),
+        ["OWNERSHIP_PATH_UNBALANCED"]
+    );
+}
+
+#[test]
 fn poisoned_match_value_does_not_hide_independent_sibling_roots() {
     let source = "fn f(r: Opt[Own[i64]], x: Opt[i64]) -> Unit {\n\
         let ignored = match move r { Some(v) if take(move v) => { drop_own move v\nyield 0 } }\n\

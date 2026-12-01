@@ -450,7 +450,12 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             });
         }
         let validate = !frame.poison.has_poison() && !frame.unperformed && !frame.deferred;
-        if validate && frame.search.as_ref().is_none_or(|s| s.domain.carrier) {
+        if validate
+            && frame
+                .search
+                .as_ref()
+                .is_none_or(|s| s.domain.uses_inhabitance())
+        {
             let origin = self.pattern_origin(source, frame.expression.arms[0].pattern)?;
             if !self.recorder.require(
                 CompileCapability::Typecheck(TypecheckCapability::AnalyzeInhabitance),
@@ -681,10 +686,25 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             Outcome::Known(value)
                 if !guard_continuation.is_present()
                     || !value.normal_continuation.is_present()
+                    || frame.scrutinee_type.is_some() && frame.search.is_none()
                     || frame
                         .search
                         .as_ref()
                         .is_some_and(ArmSearch::uncertain_entry) => {}
+            Outcome::Known(value)
+                if frame.search.as_ref().is_some_and(ArmSearch::source_overlap) =>
+            {
+                // A possible arm with the established result type cannot change the join.
+                if frame.results.prefix() != Some(value.ty) {
+                    let pattern = frame.expression.arms[frame.next_arm].pattern;
+                    self.demand_unimplemented(
+                        TypecheckCapability::AnalyzePatternCoverage,
+                        source,
+                        self.pattern_origin(source, pattern)?,
+                    );
+                    frame.unperformed = true;
+                }
+            }
             Outcome::Known(value) => {
                 frame.any_normal_arm = true;
                 if let Some(mismatch) = frame.results.include(self.signatures.types(), value.ty)? {

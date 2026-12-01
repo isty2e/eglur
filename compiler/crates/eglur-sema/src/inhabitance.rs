@@ -8,6 +8,7 @@ use crate::{
 };
 
 mod fixed_point;
+pub(crate) mod source_enums;
 
 use fixed_point::{NodeFormula, NodeId};
 
@@ -17,6 +18,23 @@ pub enum Inhabitance {
     Uninhabited,
     Unknown,
     Inhabited,
+}
+
+impl Inhabitance {
+    fn terminal(kind: &TypeKind) -> Option<Self> {
+        match kind {
+            TypeKind::Never => Some(Self::Uninhabited),
+            TypeKind::Primitive(_) | TypeKind::Callable { .. } => Some(Self::Inhabited),
+            TypeKind::GenericParameter(_)
+            | TypeKind::SelfType(_)
+            | TypeKind::RawPointer { .. }
+            | TypeKind::AssociatedProjection(_) => Some(Self::Unknown),
+            TypeKind::Reference { .. }
+            | TypeKind::Tuple(_)
+            | TypeKind::ErrorUnion(_)
+            | TypeKind::Nominal { .. } => None,
+        }
+    }
 }
 
 /// One product alternative in a trusted nominal sum rule.
@@ -296,12 +314,6 @@ impl<'facts> InhabitanceGraph<'facts> {
         }
         let kind = self.signatures.types().kind(ty)?.clone();
         let node = match kind {
-            TypeKind::Never => self.uninhabited,
-            TypeKind::Primitive(_) | TypeKind::Callable { .. } => self.inhabited,
-            TypeKind::GenericParameter(_)
-            | TypeKind::SelfType(_)
-            | TypeKind::RawPointer { .. }
-            | TypeKind::AssociatedProjection(_) => self.unknown,
             TypeKind::Reference { referent, .. } => self.product_node([referent])?,
             TypeKind::Tuple(elements) => self.product_node(elements.iter().copied())?,
             TypeKind::ErrorUnion(members) => self.sum_node(members.iter().copied())?,
@@ -333,6 +345,11 @@ impl<'facts> InhabitanceGraph<'facts> {
                 self.nodes[node] = formula;
                 return Ok(node);
             }
+            leaf => match Inhabitance::terminal(&leaf).expect("non-structural inhabitance rule") {
+                Inhabitance::Uninhabited => self.uninhabited,
+                Inhabitance::Unknown => self.unknown,
+                Inhabitance::Inhabited => self.inhabited,
+            },
         };
         self.by_type.insert(ty, node);
         Ok(node)
@@ -393,10 +410,10 @@ impl<'facts> InhabitanceGraph<'facts> {
                 storage_fields,
                 ..
             } => {
-                let replacements = self.replacements(&target, &generic_parameters, arguments)?;
+                let replacements = parameter_replacements(&target, &generic_parameters, arguments)?;
                 let mut fields = Vec::with_capacity(storage_fields.len());
                 for field in storage_fields {
-                    let Some(template) = self.field_type(&field)? else {
+                    let Some(template) = field_type(self.signatures, &field)? else {
                         return Ok(NodeFormula::Constant(Inhabitance::Unknown));
                     };
                     fields.push(
@@ -411,36 +428,11 @@ impl<'facts> InhabitanceGraph<'facts> {
                 generic_parameters,
                 variants,
             } => {
-                let replacements = self.replacements(&target, &generic_parameters, arguments)?;
+                let replacements = parameter_replacements(&target, &generic_parameters, arguments)?;
                 let mut alternatives = Vec::with_capacity(variants.len());
                 for variant in variants {
-                    let signature = match self.signatures.declaration(&variant) {
-                        FactState::Known(signature) => signature.clone(),
-                        FactState::Poisoned(_)
-                        | FactState::Unperformed
-                        | FactState::NotApplicable => {
-                            return Ok(NodeFormula::Constant(Inhabitance::Unknown));
-                        }
-                    };
-                    let DeclarationSignature::EnumVariant { payload, .. } = signature else {
-                        return Err(InhabitanceError::UnexpectedSignature {
-                            declaration: variant,
-                            expected: "enum variant",
-                        });
-                    };
-                    let members = match payload {
-                        crate::EnumVariantPayloadSignature::Absent => Vec::new(),
-                        crate::EnumVariantPayloadSignature::Tuple(types) => types.to_vec(),
-                        crate::EnumVariantPayloadSignature::Named(fields) => {
-                            let mut types = Vec::with_capacity(fields.len());
-                            for field in fields {
-                                let Some(ty) = self.field_type(&field)? else {
-                                    return Ok(NodeFormula::Constant(Inhabitance::Unknown));
-                                };
-                                types.push(ty);
-                            }
-                            types
-                        }
+                    let Some(members) = variant_members(self.signatures, &variant)? else {
+                        return Ok(NodeFormula::Constant(Inhabitance::Unknown));
                     };
                     let members = members
                         .into_iter()
@@ -514,37 +506,6 @@ impl<'facts> InhabitanceGraph<'facts> {
             .collect()
     }
 
-    fn replacements(
-        &self,
-        declaration: &CanonicalTarget,
-        parameters: &[GenericParameterId],
-        arguments: &[TypeId],
-    ) -> Result<BTreeMap<GenericParameterId, TypeId>, InhabitanceError> {
-        if parameters.len() != arguments.len() {
-            return Err(InhabitanceError::NominalArity {
-                declaration: declaration.clone(),
-                parameters: parameters.len(),
-                arguments: arguments.len(),
-            });
-        }
-        Ok(parameters
-            .iter()
-            .cloned()
-            .zip(arguments.iter().copied())
-            .collect())
-    }
-
-    fn field_type(&self, field: &CanonicalTarget) -> Result<Option<TypeId>, InhabitanceError> {
-        match self.signatures.declaration(field) {
-            FactState::Known(DeclarationSignature::Field { ty, .. }) => Ok(Some(*ty)),
-            FactState::Known(_) => Err(InhabitanceError::UnexpectedSignature {
-                declaration: field.clone(),
-                expected: "storage field",
-            }),
-            FactState::Poisoned(_) | FactState::Unperformed | FactState::NotApplicable => Ok(None),
-        }
-    }
-
     fn product_node(
         &mut self,
         members: impl IntoIterator<Item = TypeId>,
@@ -587,6 +548,61 @@ impl<'facts> InhabitanceGraph<'facts> {
         let node = self.nodes.len();
         self.nodes.push(formula);
         node
+    }
+}
+
+fn parameter_replacements(
+    declaration: &CanonicalTarget,
+    parameters: &[GenericParameterId],
+    arguments: &[TypeId],
+) -> Result<BTreeMap<GenericParameterId, TypeId>, InhabitanceError> {
+    if parameters.len() != arguments.len() {
+        return Err(InhabitanceError::NominalArity {
+            declaration: declaration.clone(),
+            parameters: parameters.len(),
+            arguments: arguments.len(),
+        });
+    }
+    Ok(parameters
+        .iter()
+        .cloned()
+        .zip(arguments.iter().copied())
+        .collect())
+}
+
+fn field_type(
+    signatures: &DeclarationSignatures,
+    field: &CanonicalTarget,
+) -> Result<Option<TypeId>, InhabitanceError> {
+    match signatures.declaration(field) {
+        FactState::Known(DeclarationSignature::Field { ty, .. }) => Ok(Some(*ty)),
+        FactState::Known(_) => Err(InhabitanceError::UnexpectedSignature {
+            declaration: field.clone(),
+            expected: "storage field",
+        }),
+        FactState::Poisoned(_) | FactState::Unperformed | FactState::NotApplicable => Ok(None),
+    }
+}
+
+fn variant_members(
+    signatures: &DeclarationSignatures,
+    variant: &CanonicalTarget,
+) -> Result<Option<Vec<TypeId>>, InhabitanceError> {
+    use crate::EnumVariantPayloadSignature as Payload;
+    match signatures.declaration(variant) {
+        FactState::Known(DeclarationSignature::EnumVariant { payload, .. }) => Ok(match payload {
+            Payload::Absent => Some(Vec::new()),
+            Payload::Tuple(types) => Some(types.to_vec()),
+            Payload::Named(fields) => fields
+                .iter()
+                .map(|f| field_type(signatures, f))
+                .collect::<Result<Option<_>, _>>()?,
+        }),
+        FactState::Known(_) => Err(InhabitanceError::UnexpectedSignature {
+            declaration: variant.clone(),
+            expected: "enum variant",
+        }),
+        FactState::Poisoned(_) | FactState::Unperformed | FactState::NotApplicable => Ok(None),
     }
 }
 

@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn exhaustive_source_enum_match_selects_by_variant_and_guard() {
+    let source = r#"
+import std::test::emit!
+enum Tag { Byte(u8)
+End }
+fn pick(x: Tag, flag: Bool) -> u8 = match x {
+  Tag::Byte(0) if flag => 9,
+  Tag::Byte(b) => b,
+  Tag::End => 7,
+}
+fn main!() -> Unit {
+  emit!(to_str(pick(Tag::Byte(0), true)))
+  emit!(to_str(pick(Tag::Byte(0), false)))
+  emit!(to_str(pick(Tag::Byte(42), true)))
+  emit!(to_str(pick(Tag::End, true)))
+}
+"#;
+    let (program, catalog, profile) = compile_single(source);
+    let result = completed(&program, &catalog, &profile);
+    assert_eq!(
+        result.events(),
+        ["9", "0", "42", "7"].map(|s| eglur_driver::RuntimeEvent::Emitted(s.into()))
+    );
+}
+
+#[test]
 fn exhaustive_u8_match_selects_the_arm_for_every_input() {
     use std::fmt::Write;
 

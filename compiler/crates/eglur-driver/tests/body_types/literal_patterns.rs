@@ -3,7 +3,7 @@ use eglur_driver::{CompileAttempt, ProgramMode, SupportProfile, TrustedCatalog};
 
 const UNREACHABLE: &str = "MATCH_UNREACHABLE_ARM";
 
-fn check(source: &str, expected: Option<(&str, &str)>) {
+fn attempt(source: &str) -> CompileAttempt {
     let mut session = session(source);
     let catalog = TrustedCatalog::first_slice().unwrap();
     session
@@ -13,7 +13,11 @@ fn check(source: &str, expected: Option<(&str, &str)>) {
             Some(&catalog),
         )
         .unwrap();
-    let attempt = CompileAttempt::finalize(session.seal(None).unwrap(), None).unwrap();
+    CompileAttempt::finalize(session.seal(None).unwrap(), None).unwrap()
+}
+
+fn check(source: &str, expected: Option<(&str, &str)>) {
+    let attempt = attempt(source);
     let Some((code, last_site)) = expected else {
         assert!(
             matches!(attempt, CompileAttempt::Succeeded(_)),
@@ -326,6 +330,175 @@ fn finite_match(ty: &str, prefix: &str, heads: impl Iterator<Item = String>, tai
 }
 
 const TAG: &str = "enum Tag { Byte(u8)\nOther(u8)\nEnd }\n";
+
+#[test]
+fn closed_source_enum_coverage_distinguishes_missing_and_guarded_variants() {
+    let source = |arms: &str| {
+        format!(
+            "enum Tag {{ Byte(u8)\nEnd }}\ntype Alias = Tag\n{}",
+            pick("Alias", arms)
+        )
+    };
+    for arms in [
+        "Tag::Byte(_) => 1, Tag::End => 2",
+        "Tag::End => 2, Tag::Byte(b) => 1",
+        "Tag::Byte(_) => 1, _ => 2",
+    ] {
+        check(&source(arms), None);
+    }
+    for tail in ["", ", Tag::End if flag => 2", ", Tag::End if true => 2"] {
+        check(
+            &source(&format!("Tag::Byte(_) => 1{tail}")),
+            Some(("MATCH_NON_EXHAUSTIVE", "Tag::Byte(_)")),
+        );
+    }
+    check(
+        &source("Tag::Byte(_) => 1, Tag::End => 2, _ => false"),
+        Some((UNREACHABLE, "_")),
+    );
+    check(
+        &source("Tag::End => 2, Tag::Byte(256) => 1"),
+        Some(("INT_OVERFLOW", "256")),
+    );
+}
+
+#[test]
+fn source_enum_coverage_uses_the_instantiated_payload_product() {
+    let source = |ty: &str, arms: &str| {
+        format!(
+            "enum Choice[T] {{ Pair(Bool, T)\nEnd }}\n{}",
+            pick(ty, arms)
+        )
+    };
+    check(&source("Choice[Never]", "Choice::End => 0"), None);
+    check(
+        &source("Choice[Bool]", "Choice::End => 0"),
+        Some(("MATCH_NON_EXHAUSTIVE", "Choice::End")),
+    );
+    check(
+        &source(
+            "Choice[Never]",
+            "Choice::Pair(_, _) => false, Choice::End => 0",
+        ),
+        Some((UNREACHABLE, "Choice::Pair(_, _)")),
+    );
+    check(
+        "enum Choice[T] { Value(T)\nEnd }\nfn f[T](x: Choice[T]) -> i64 = match x { Choice::End => 1 }\nfn main!() -> Unit = ()",
+        Some(("MATCH_NON_EXHAUSTIVE", "Choice::End")),
+    );
+    let end_only = "fn empty(x: Choice[Never]) -> i64 = match x { Choice::End => 0 }";
+    let both =
+        "fn both(x: Choice[Bool]) -> i64 = match x { Choice::Pair(_, _) => 1, Choice::End => 0 }";
+    for (a, b) in [(end_only, both), (both, end_only)] {
+        check(
+            &format!("enum Choice[T] {{ Pair(Bool, T)\nEnd }}\n{a}\n{b}\nfn main!() -> Unit = ()"),
+            None,
+        );
+    }
+}
+
+#[test]
+fn opaque_source_payload_patterns_are_not_evidence_of_a_gap() {
+    let source = |arms: &str| {
+        format!(
+            "enum Tag {{ Pair(Bool, Bool)\nEnd }}\n{}",
+            pick("Tag", arms)
+        )
+    };
+    let pair = "Tag::Pair(true, _) => 0, Tag::Pair(false, _) => 1";
+    let unknown = attempt(&source(&format!("{pair}, Tag::End => 2")));
+    assert!(
+        matches!(unknown, CompileAttempt::Unsupported(_)),
+        "{}",
+        unknown.render_human()
+    );
+    check(
+        &source("Tag::Pair(true, _) => 0"),
+        Some(("MATCH_NON_EXHAUSTIVE", "Tag::Pair(true, _)")),
+    );
+    for tail in [
+        "Tag::Pair(_, _) => 3, Tag::End => 2",
+        "Tag::End => 2, _ => false",
+    ] {
+        let result = attempt(&source(&format!("{pair}, {tail}")));
+        assert!(
+            matches!(result, CompileAttempt::Unsupported(_)),
+            "{}",
+            result.render_human()
+        );
+    }
+    check(&source("Tag::Pair(true, _) => 0, _ => 2"), None);
+    check(
+        &source("Tag::Pair(true, _) => 0, Tag::Pair(_, _) => 0, Tag::End => 0, _ => 0"),
+        Some((UNREACHABLE, "_")),
+    );
+}
+
+#[test]
+fn an_enum_profile_without_inhabitance_cannot_seal_an_impossible_arm() {
+    use eglur_sema::{CompileCapability, TypecheckCapability};
+    let cap = CompileCapability::Typecheck(TypecheckCapability::AnalyzeInhabitance);
+    let full = SupportProfile::semantic_core_v1();
+    let reduced = SupportProfile::compile_only(
+        full.schema(),
+        eglur_driver::SupportProfileId::new("enum-without-inhabitance").unwrap(),
+        full.compile_capabilities().filter(|c| *c != cap),
+    )
+    .unwrap();
+    let catalog = TrustedCatalog::first_slice().unwrap();
+    for value in ["0", "false"] {
+        let source = format!(
+            "enum Tag {{ Dead(Never)\nEnd }}\nfn f(x: Tag) -> i64 = match x {{ Tag::Dead(_) => {value}, _ => 1 }}\nfn main!() -> Unit = ()"
+        );
+        let mut sess = session(&source);
+        let analysis = sess
+            .resolve_for(ProgramMode::Executable, &reduced, Some(&catalog))
+            .unwrap();
+        assert!(
+            analysis
+                .trace()
+                .missing()
+                .any(|entry| entry.capability() == cap),
+            "{source}"
+        );
+        let result = CompileAttempt::finalize(sess.seal(None).unwrap(), None).unwrap();
+        assert!(
+            matches!(result, CompileAttempt::Unsupported(_)),
+            "{}",
+            result.render_human()
+        );
+    }
+}
+
+#[test]
+fn undecided_enum_payloads_do_not_become_missing_or_impossible_variants() {
+    for source in [
+        "enum Choice[T] { Value(T)\nEnd }\nfn f(x: Choice[(Never, i64)]) -> i64 = match x { Choice::End => 0 }",
+        "enum W { Dead(Box[Never])\nEnd }\nfn f(x: W) -> i64 = match x { W::End => 0 }",
+    ] {
+        let result = attempt(&format!("{source}\nfn main!() -> Unit = ()"));
+        assert!(
+            matches!(result, CompileAttempt::Unsupported(_)),
+            "{}",
+            result.render_human()
+        );
+    }
+    check(
+        "enum Empty {}\nfn f(x: Empty) -> i64 = match x { _ => 1 }\nfn main!() -> Unit = ()",
+        Some((UNREACHABLE, "_")),
+    );
+    let mut broken = session(
+        "enum Broken { Base\nBad(Missing) }\nfn f(x: Broken) -> i64 = match x { Broken::Base => 1 }\nfn main!() -> Unit = ()",
+    );
+    let catalog = TrustedCatalog::first_slice().unwrap();
+    broken
+        .resolve(&SupportProfile::semantic_core_v1(), Some(&catalog))
+        .unwrap();
+    assert_eq!(
+        super::diagnostic_codes(&broken.into_diagnostics(None)),
+        ["NAME_NOT_FOUND"]
+    );
+}
 
 #[test]
 fn nominal_literal_coverage_excludes_only_the_shadowed_result() {
