@@ -344,6 +344,25 @@ fn nominal_literal_coverage_excludes_only_the_shadowed_result() {
     ] {
         check(&source(arms), Some(("MATCH_ARM_TYPE_MISMATCH", "false")));
     }
+    check(
+        &source("Tag::Byte(0) => 42, Tag::Byte(256) => 42, Tag::Byte(0) => false, _ => 42"),
+        Some(("INT_OVERFLOW", "256")),
+    );
+}
+
+#[test]
+fn whole_nominal_variants_shadow_later_payloads_and_guards() {
+    for (first, repeated, guard) in [
+        ("Tag::End", "Tag::End", ""),
+        ("Tag::Byte(_)", "Tag::Byte(0)", ""),
+        ("Tag::Byte(_)", "Tag::Byte(_)", " if flag"),
+    ] {
+        let arms = format!("{first} => 42, {repeated}{guard} => false, _ => 7");
+        check(
+            &format!("{TAG}{}", pick("Tag", &arms)),
+            Some((UNREACHABLE, repeated)),
+        );
+    }
 }
 
 #[test]
@@ -379,6 +398,11 @@ fn shadowed_nominal_arm_still_validates_but_its_guard_cannot_stop_later_arms() {
             "Tag::Byte(0) => n(), Tag::Byte(0) if test({ return 7 }) => n(), _ => false",
             "MATCH_ARM_TYPE_MISMATCH",
             "false",
+        ),
+        (
+            "Tag::Byte(0) => n(), Tag::Byte(0) if test({ return 7 }) => n(), _ => n()",
+            UNREACHABLE,
+            "Tag::Byte(0)",
         ),
     ] {
         check(&source(arms), Some((code, site)));
