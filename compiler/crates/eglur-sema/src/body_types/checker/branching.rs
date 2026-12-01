@@ -732,10 +732,9 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 if !guard_continuation.is_present()
                     || !value.normal_continuation.is_present()
                     || frame.scrutinee_type.is_some() && frame.search.is_none()
-                    || frame
-                        .search
-                        .as_ref()
-                        .is_some_and(ArmSearch::uncertain_entry) => {}
+                    || frame.search.as_ref().is_some_and(|search| {
+                        search.uncertain_entry() || search.unclassified_entry()
+                    }) => {}
             Outcome::Known(value)
                 if frame
                     .search

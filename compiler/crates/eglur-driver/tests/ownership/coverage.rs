@@ -46,6 +46,21 @@ fn diagnostics(body: &str) -> Vec<(String, String)> {
 }
 
 #[test]
+fn ordinary_residual_matches_balance_ownership_only_on_possible_paths() {
+    let only = "None => { drop_own move r }";
+    let body =
+        |arms: &str| format!("fn f(x: Opt[Never], r: Own[i64]) -> Unit = match x {{ {arms} }}");
+    assert!(matches!(
+        attempt(&body(only), None).1,
+        CompileAttempt::Succeeded(_)
+    ));
+    assert_eq!(
+        diagnostics(&body(&format!("Some(_) => (), {only}"))),
+        [(DEAD.into(), "Some(_)".into())]
+    );
+}
+
+#[test]
 fn written_ownership_precedes_only_its_match_coverage() {
     for earlier in ["", "Some(x) => { drop_own move x\nyield 0 },"] {
         for (guard, expected, site) in [

@@ -3,6 +3,234 @@ use eglur_driver::{SupportProfile, SupportProfileId, TrustedCatalog};
 use eglur_sema::{CompileCapability, PhaseProduct, ResolveCapability, TypecheckCapability};
 
 #[test]
+fn ordinary_residual_matches_require_only_possible_heads() {
+    use super::pattern_checks::{check, pick};
+    for (ty, only, impossible) in [
+        ("Opt[Never]", "None", "Some(..)"),
+        ("Opt[Box[Never]]", "None", "Some(_)"),
+        ("Res[Never, Str]", "Err(_)", "Ok(_)"),
+        ("Res[i64, (Bool, Never)]", "Ok(_)", "Err(..)"),
+    ] {
+        check(&pick(ty, &format!("{only} => 1")), None);
+        for arms in [
+            format!("{impossible} => false, {only} => 1"),
+            format!("{only} => 1, {impossible} if flag => false"),
+        ] {
+            check(
+                &pick(ty, &arms),
+                Some(("MATCH_UNREACHABLE_ARM", impossible)),
+            );
+        }
+        check(
+            &pick(ty, &format!("{only} => 1, _ => false")),
+            Some(("MATCH_UNREACHABLE_ARM", "_")),
+        );
+        check(
+            &pick(ty, &format!("{only} if flag => 1")),
+            Some(("MATCH_NON_EXHAUSTIVE", only)),
+        );
+    }
+    check(
+        &pick("Res[Never, Never]", "_ => 1"),
+        Some(("MATCH_UNREACHABLE_ARM", "_")),
+    );
+    check(
+        &pick("Opt[i64]", "None => 1"),
+        Some(("MATCH_NON_EXHAUSTIVE", "None")),
+    );
+    check(
+        &pick("Res[Never, Str]", "Ok(_) if 123 => false, Err(_) => 1"),
+        Some(("MATCH_GUARD_TYPE_MISMATCH", "123")),
+    );
+    check(
+        &pick("Opt[Never]", "a @ Some(_) => 1, b @ Some(_) => 2, _ => 0"),
+        Some(("MATCH_UNREACHABLE_ARM", "a @ Some(_)")),
+    );
+    check(
+        &format!(
+            "enum List {{ Next(Box[List])\nEnd }}\n{}",
+            pick("Opt[List]", "Some(_) => 0, None => 1")
+        ),
+        None,
+    );
+}
+
+#[test]
+fn ordinary_residuals_do_not_invent_a_value_for_unclassified_payloads() {
+    use super::pattern_checks::{attempt, check, pick};
+    use eglur_driver::CompileAttempt;
+    let source = |ty, arms| {
+        format!(
+            "enum A[T] {{ Next(Box[A[i64]]) }}\nenum Root {{ First(A[i64])\nSecond(A[Bool]) }}\n{}",
+            pick(ty, arms)
+        )
+    };
+    for (ty, arms) in [
+        ("Opt[Root]", "None => 0"),
+        ("Opt[Root]", "Some(_) => 1"),
+        ("Opt[Root]", "None => 1, Some(_) => false"),
+        ("Res[Root, i64]", "Err(_) => 1, _ => false"),
+    ] {
+        let result = attempt(&source(ty, arms));
+        assert!(
+            matches!(result, CompileAttempt::Unsupported(_)),
+            "{arms}: {}",
+            result.render_human()
+        );
+    }
+    check(&source("Opt[Root]", "_ => 1"), None);
+    check(
+        &source("Res[Root, i64]", "Err(1) => 1"),
+        Some(("MATCH_NON_EXHAUSTIVE", "Err(1)")),
+    );
+    check(
+        &source("Opt[Root]", "_ => 1, Some(_) => false"),
+        Some(("MATCH_UNREACHABLE_ARM", "Some(_)")),
+    );
+    for (ty, arms) in [
+        ("Res[Root, One]", "Err(One::A(_)) => 1, _ => false"),
+        ("Res[Never, Opt[i64]]", "Err(Some(_)) => 1, Err(None) => 2"),
+    ] {
+        let result = attempt(&format!("enum One {{ A(i64) }}\n{}", source(ty, arms)));
+        assert!(
+            matches!(result, CompileAttempt::Unsupported(_)),
+            "{ty}: {arms}: {}",
+            result.render_human()
+        );
+    }
+}
+
+#[test]
+fn ordinary_residuals_follow_declared_storage_and_catalog_facts() {
+    use super::pattern_checks::{check, pick};
+    for (leaf, arms, expected) in [
+        ("i64", "None => 0, Some(_) => 1", None),
+        ("i64", "None => 0", Some(("MATCH_NON_EXHAUSTIVE", "None"))),
+        ("Never", "None => 0", None),
+        (
+            "Never",
+            "dead @ Some(_) => 0, _ => 1",
+            Some(("MATCH_UNREACHABLE_ARM", "dead @ Some(_)")),
+        ),
+    ] {
+        let source = format!(
+            "struct Point {{ field x: {leaf} }}\nstruct Line {{ field start: Point }}\nenum Shape {{ Line(Line) }}\n{}",
+            pick("Opt[Shape]", arms)
+        );
+        check(&source, expected);
+    }
+    check(
+        &format!(
+            "import std::io::TextError\n{}",
+            pick("Res[i64, TextError]", "Ok(_) => 0, Err(_) => 1")
+        ),
+        None,
+    );
+}
+
+#[test]
+fn a_changed_generic_argument_does_not_reuse_its_root_payload_fact() {
+    use super::pattern_checks::{attempt, check};
+    use eglur_driver::CompileAttempt;
+    let decl = "enum A[T] { Next(Box[A[Never]], T) }";
+    let empty = "fn empty(x: Opt[A[Never]]) -> i64 = match x { None => 0 }";
+    let cut = "fn cut(x: Opt[A[i64]]) -> i64 = match x { None => 0 }";
+    let main = "fn main!() -> Unit = ()";
+    check(&format!("{decl}\n{empty}\n{main}\n"), None);
+    for (first, second) in [(empty, cut), (cut, empty)] {
+        let result = attempt(&format!("{decl}\n{first}\n{second}\n{main}\n"));
+        assert!(
+            matches!(result, CompileAttempt::Unsupported(_)),
+            "{}",
+            result.render_human()
+        );
+    }
+}
+
+#[test]
+fn ordinary_residuals_without_inhabitance_require_it_only_for_unsettled_heads() {
+    use super::pattern_checks::pick;
+    use eglur_driver::CompileDisposition::{Rejected, Succeeded, Unsupported};
+    use eglur_driver::{CompileAttempt, ProgramMode};
+    let full = SupportProfile::semantic_core_v1();
+    let cap = CompileCapability::Typecheck(TypecheckCapability::AnalyzeInhabitance);
+    let profile = SupportProfile::compile_only(
+        full.schema(),
+        SupportProfileId::new("ordinary-residual-without-inhabitance").unwrap(),
+        full.compile_capabilities().filter(|c| *c != cap),
+    )
+    .unwrap();
+    let catalog = TrustedCatalog::first_slice().unwrap();
+    for (ty, arms, expected, code) in [
+        ("Opt[Never]", "_ => 0", Succeeded, None),
+        ("Opt[Never]", "None => 0", Unsupported, None),
+        ("Opt[Never]", "Some(_) => 1", Unsupported, None),
+        ("Opt[Never]", "Some(..) => false, _ => 0", Unsupported, None),
+        (
+            "Opt[Never]",
+            "a @ Some(_) => 1, b @ Some(_) => 2, _ => 0",
+            Unsupported,
+            None,
+        ),
+        ("Res[Never, Str]", "_ => 0", Succeeded, None),
+        ("Res[Never, Str]", "Err(_) => 0", Unsupported, None),
+        (
+            "Res[i8, NumericError]",
+            "Ok(_) => 0, Err(_) => 1",
+            Succeeded,
+            None,
+        ),
+        (
+            "Opt[i64]",
+            "None => 0",
+            Rejected,
+            Some("MATCH_NON_EXHAUSTIVE"),
+        ),
+        (
+            "Opt[Never]",
+            "None if flag => 0",
+            Rejected,
+            Some("MATCH_NON_EXHAUSTIVE"),
+        ),
+        (
+            "Opt[Never]",
+            "_ => 0, Some(_) => false",
+            Rejected,
+            Some("MATCH_UNREACHABLE_ARM"),
+        ),
+        (
+            "Opt[Never]",
+            "Some(_) if 123 => 1, _ => 0",
+            Rejected,
+            Some("MATCH_GUARD_TYPE_MISMATCH"),
+        ),
+    ] {
+        let mut s = session(&pick(ty, arms));
+        let analysis = s
+            .resolve_for(ProgramMode::Executable, &profile, Some(&catalog))
+            .unwrap();
+        assert_eq!(
+            analysis.trace().missing().any(|d| d.capability() == cap),
+            expected == Unsupported,
+            "{ty}: {arms}"
+        );
+        let sealed = s.seal(None).unwrap();
+        assert_eq!(
+            diagnostic_codes(sealed.diagnostics()),
+            code.into_iter().collect::<Vec<_>>(),
+            "{ty}: {arms}"
+        );
+        let result = CompileAttempt::finalize(sealed, None).unwrap();
+        assert_eq!(
+            result.disposition(),
+            expected,
+            "{ty}: {arms}: {}",
+            result.render_human()
+        );
+    }
+}
+
+#[test]
 fn residual_heads_contribute_variant_coverage_not_irrefutable_bindings() {
     let catalog = TrustedCatalog::first_slice().unwrap();
     for (arms, expected) in [

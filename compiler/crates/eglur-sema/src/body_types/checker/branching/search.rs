@@ -7,7 +7,7 @@ pub(in super::super) enum Coverage {
     Exhaustive,
     Unreachable(PatternId),
     NonExhaustive,
-    Unknown,
+    Unknown(TypecheckCapability),
 }
 
 pub(super) struct CheckedMatchPatterns {
@@ -179,6 +179,7 @@ struct CoveragePrefix {
     whole_source_variants: usize,
     opaque_source_variants: usize,
     unresolved_source_overlap: bool,
+    unclassified_entry: bool,
     total: bool,
     known_scalar_remainder: bool,
     first_unreachable: Option<PatternId>,
@@ -201,6 +202,7 @@ impl CoveragePrefix {
             whole_source_variants: 0,
             opaque_source_variants: 0,
             unresolved_source_overlap: false,
+            unclassified_entry: false,
             total: matches!(domain, MatchDomain::Source(en) if en.possible() == 0)
                 || domain.roles().is_some() && domain.impossible_roles() == [true, true],
             known_scalar_remainder: matches!(domain, MatchDomain::Literal),
@@ -308,14 +310,30 @@ impl CoveragePrefix {
     }
 
     fn finish(self, domain: &MatchDomain) -> CheckedMatchPatterns {
-        let coverage = if let Some(pattern) = self.first_unreachable {
+        let coverage = if let Some(rows) = domain.residual_refinement() {
+            let gap = if self.total {
+                Possibility::Impossible
+            } else {
+                rows.witness(|i| match self.variants.get(&rows.roles[i]) {
+                    Some(CoveredValues::Whole) => Possibility::Impossible,
+                    Some(row) if row.may_cover_remainder() => Possibility::Unclassified,
+                    _ => Possibility::Possible,
+                })
+            };
+            match (self.first_unreachable, self.unclassified_entry, gap) {
+                (Some(pattern), false, _) => Coverage::Unreachable(pattern),
+                (None, false, Possibility::Possible) => Coverage::NonExhaustive,
+                (None, false, Possibility::Impossible) => Coverage::Exhaustive,
+                _ => Coverage::Unknown(rows.missing),
+            }
+        } else if let Some(pattern) = self.first_unreachable {
             Coverage::Unreachable(pattern)
         } else if self.total
             && self.unresolved_source_overlap
             && !matches!(self.bare, CoveredValues::Whole)
         {
             // The variants cover the type, but an earlier structural arm may be redundant.
-            Coverage::Unknown
+            Coverage::Unknown(TypecheckCapability::AnalyzePatternCoverage)
         } else if self.total {
             Coverage::Exhaustive
         } else if let MatchDomain::Source(en) = domain {
@@ -323,17 +341,30 @@ impl CoveragePrefix {
             if self.has_source_gap(en) {
                 Coverage::NonExhaustive
             } else {
-                Coverage::Unknown
+                Coverage::Unknown(TypecheckCapability::AnalyzePatternCoverage)
             }
         } else if domain.roles().is_some() || self.known_scalar_remainder {
             Coverage::NonExhaustive
         } else {
-            Coverage::Unknown
+            Coverage::Unknown(TypecheckCapability::AnalyzePatternCoverage)
         };
         CheckedMatchPatterns {
             carriers: self.carriers,
             coverage,
         }
+    }
+}
+
+struct ResidualRows<'a> {
+    roles: &'a [CanonicalTarget; 2],
+    heads: &'a [Possibility; 2],
+    missing: TypecheckCapability,
+}
+
+impl ResidualRows<'_> {
+    /// A row needs both a possible constructor and a matching remaining value.
+    fn witness(&self, row: impl Fn(usize) -> Possibility) -> Possibility {
+        self.heads[0].min(row(0)).max(self.heads[1].min(row(1)))
     }
 }
 
@@ -344,7 +375,8 @@ pub(in super::super) enum MatchDomain {
     Source(std::rc::Rc<SourceEnumDomain>),
     Intrinsic {
         roles: Option<[CanonicalTarget; 2]>,
-        impossible: [bool; 2],
+        heads: [Possibility; 2],
+        analyzed: bool,
         carrier: bool,
     },
 }
@@ -359,15 +391,35 @@ impl MatchDomain {
 
     fn impossible_roles(&self) -> [bool; 2] {
         match self {
-            Self::Intrinsic { impossible, .. } => *impossible,
+            Self::Intrinsic { heads, .. } => heads.map(|p| p == Possibility::Impossible),
             _ => [false; 2],
+        }
+    }
+
+    fn residual_refinement(&self) -> Option<ResidualRows<'_>> {
+        match self {
+            Self::Intrinsic {
+                roles: Some(roles),
+                heads,
+                analyzed,
+                carrier: false,
+            } if *heads != [Possibility::Possible; 2] => Some(ResidualRows {
+                roles,
+                heads,
+                missing: if *analyzed {
+                    TypecheckCapability::AnalyzePatternCoverage
+                } else {
+                    TypecheckCapability::AnalyzeInhabitance
+                },
+            }),
+            _ => None,
         }
     }
 
     pub(super) fn uses_inhabitance(&self) -> bool {
         matches!(
             self,
-            Self::Source(_) | Self::Intrinsic { carrier: true, .. }
+            Self::Source(_) | Self::Intrinsic { analyzed: true, .. }
         )
     }
 }
@@ -448,6 +500,7 @@ pub(in super::super) struct ArmSearch {
     remaining: [RemainingInputs; 3],
     matched: [HeadMatch; 3],
     uncertain_entry: bool,
+    unclassified_entry: bool,
     unresolved_overlap: bool,
 }
 
@@ -473,6 +526,7 @@ impl ArmSearch {
             remaining: empty.map(RemainingInputs::new),
             matched: [HeadMatch::Miss; 3],
             uncertain_entry: false,
+            unclassified_entry: false,
             unresolved_overlap: false,
         }
     }
@@ -520,6 +574,7 @@ impl ArmSearch {
     fn clear_matches(&mut self) {
         self.matched = [HeadMatch::Miss; 3];
         self.uncertain_entry = false;
+        self.unclassified_entry = false;
         self.unresolved_overlap = false;
     }
 
@@ -536,6 +591,19 @@ impl ArmSearch {
                     _ => pattern.extent.into(),
                 };
                 let heads = [head(0), head(1), HeadMatch::Miss];
+                if let Some(rows) = domain.residual_refinement() {
+                    self.unclassified_entry = rows.witness(|i| {
+                        let row = prefix.variants.get(&rows.roles[i]);
+                        if heads[i] == HeadMatch::Miss || matches!(row, Some(CoveredValues::Whole))
+                        {
+                            Possibility::Impossible
+                        } else if row.is_some_and(|r| r.overlap_unknown(pattern.extent)) {
+                            Possibility::Unclassified
+                        } else {
+                            Possibility::Possible
+                        }
+                    }) == Possibility::Unclassified;
+                }
                 let overlap = prefix.source_entry_uncertain(domain, &pattern);
                 let shadowed = prefix.observe(domain, arm, pattern, overlap);
                 (heads, shadowed, overlap)
@@ -548,6 +616,20 @@ impl ArmSearch {
             // A guard in a shadowed arm cannot stop the search for later arms.
             self.clear_matches();
             return NormalContinuation::Absent;
+        }
+        if let SearchCoverage::Flat(domain, prefix) = &mut self.coverage
+            && let Some(rows) = domain.residual_refinement()
+        {
+            self.unclassified_entry |=
+                rows.witness(|i| match (self.matched[i], self.remaining[i].state) {
+                    (HeadMatch::Miss, _) | (_, Remainder::Empty) => Possibility::Impossible,
+                    (_, Remainder::Uncertain) => Possibility::Unclassified,
+                    (_, Remainder::Open) => Possibility::Possible,
+                }) == Possibility::Unclassified;
+            // A later uncertain entry cannot change the first unreachable arm.
+            if prefix.first_unreachable.is_none() {
+                prefix.unclassified_entry |= self.unclassified_entry;
+            }
         }
         let can_enter = self.matched != [HeadMatch::Miss; 3];
         self.uncertain_entry = can_enter
@@ -600,6 +682,10 @@ impl ArmSearch {
 
     pub(super) fn unresolved_overlap(&self) -> bool {
         self.unresolved_overlap
+    }
+
+    pub(super) fn unclassified_entry(&self) -> bool {
+        self.unclassified_entry
     }
 
     pub(super) fn finish(self) -> Option<CheckedMatchPatterns> {

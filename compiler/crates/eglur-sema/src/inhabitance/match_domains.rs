@@ -39,10 +39,64 @@ pub(crate) struct MatchDomains {
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum StorageDepth {
     Open,
-    Field,
+    GenericStruct,
+    GenericEnum,
 }
 
 impl MatchDomains {
+    /// Shallow payloads retain their ordinary coverage even in a profile without
+    /// structural inhabitance. Excluding a constructor requires that analysis.
+    pub(crate) fn residual_head(
+        &mut self,
+        signatures: &mut DeclarationSignatures,
+        facts: &InhabitanceFacts,
+        ty: TypeId,
+        analyze: bool,
+    ) -> Result<(Possibility, bool), InhabitanceError> {
+        let kind = signatures.types().kind(ty)?;
+        if Self::shallow_possibility(signatures, facts, kind) == Some(Possibility::Possible) {
+            return Ok((Possibility::Possible, false));
+        }
+        if analyze {
+            Ok((
+                self.possibility(signatures, facts, ty, StorageDepth::Open)?,
+                true,
+            ))
+        } else {
+            Ok((Possibility::Unclassified, false))
+        }
+    }
+
+    fn shallow_possibility(
+        signatures: &DeclarationSignatures,
+        facts: &InhabitanceFacts,
+        kind: &TypeKind,
+    ) -> Option<Possibility> {
+        match kind {
+            TypeKind::Nominal {
+                head: NominalHead::Intrinsic(IntrinsicNominal::Opt),
+                ..
+            } => Some(Possibility::Possible),
+            TypeKind::Nominal {
+                head: NominalHead::Declaration(target @ CanonicalTarget::External(id)),
+                ..
+            } if matches!(
+                signatures.declaration(target),
+                FactState::Known(DeclarationSignature::Nominal { .. })
+            ) && matches!(
+                facts.trusted.get(id),
+                None | Some(NominalInhabitanceRule::Unknown | NominalInhabitanceRule::Inhabited)
+            ) =>
+            {
+                Some(Possibility::Possible)
+            }
+            _ => Inhabitance::terminal(kind).map(|fact| match fact {
+                Inhabitance::Uninhabited => Possibility::Impossible,
+                Inhabitance::Inhabited | Inhabitance::Unknown => Possibility::Possible,
+            }),
+        }
+    }
+
     pub(crate) fn payload(
         &mut self,
         signatures: &mut DeclarationSignatures,
@@ -80,127 +134,216 @@ impl MatchDomains {
         if let Some(&fact) = self.possibilities.get(&(root, storage)) {
             return Ok(fact);
         }
-        // Transparent edges lead to existing canonical subterms. Only the outer
-        // storage declaration can introduce instantiated field types.
-        let mut pending = vec![(root, false)];
-        while let Some((ty, children_ready)) = pending.pop() {
-            if self.possibilities.contains_key(&(ty, storage)) {
-                continue;
-            }
-            let kind = signatures.types().kind(ty)?;
-            let parts = match kind {
-                TypeKind::Tuple(parts) => Some((parts.as_ref(), false)),
-                TypeKind::ErrorUnion(parts) => Some((parts.as_ref(), true)),
-                TypeKind::Reference { referent, .. } => {
-                    Some((std::slice::from_ref(referent), false))
-                }
-                TypeKind::Nominal {
-                    head: NominalHead::Intrinsic(head),
-                    substitution,
-                } => match head {
-                    IntrinsicNominal::Opt => None,
-                    IntrinsicNominal::Res => {
-                        Some((signatures.types().substitution(*substitution)?, true))
-                    }
-                    IntrinsicNominal::Own | IntrinsicNominal::Box => {
-                        Some((signatures.types().substitution(*substitution)?, false))
-                    }
-                },
-                _ => None,
-            };
-            let fact = if let Some((parts, sum)) = parts {
-                if !children_ready {
-                    pending.push((ty, true));
-                    pending.extend(parts.iter().map(|part| (*part, false)));
-                    continue;
-                }
-                let values = parts.iter().map(|&p| self.possibilities[&(p, storage)]);
-                if sum {
-                    values.max().unwrap_or(Possibility::Impossible)
-                } else {
-                    values.min().unwrap_or(Possibility::Possible)
-                }
-            } else {
-                match kind {
-                    TypeKind::Nominal {
-                        head: NominalHead::Intrinsic(IntrinsicNominal::Opt),
-                        ..
-                    } => Possibility::Possible,
-                    TypeKind::Nominal {
-                        head: NominalHead::Declaration(target @ CanonicalTarget::External(id)),
-                        ..
-                    } if matches!(
-                        facts.trusted.get(id),
-                        Some(NominalInhabitanceRule::Inhabited)
-                    ) && !matches!(
-                        signatures.declaration(target),
-                        FactState::Known(DeclarationSignature::Enum { .. })
-                    ) =>
-                    {
-                        Possibility::Possible
-                    }
-                    _ => match Inhabitance::terminal(kind) {
-                        Some(Inhabitance::Uninhabited) => Possibility::Impossible,
-                        Some(_) => Possibility::Possible,
-                        None => match self.source_enums.get(signatures, ty)? {
-                            Some(domain) if domain.possible() == 0 => Possibility::Impossible,
-                            Some(_) => Possibility::Possible,
-                            None if storage == StorageDepth::Open => {
-                                self.stored_product(signatures, facts, ty)?
-                            }
-                            None => Possibility::Unclassified,
-                        },
-                    },
-                }
-            };
-            self.possibilities.insert((ty, storage), fact);
+        if let Some(value) =
+            Self::shallow_possibility(signatures, facts, signatures.types().kind(root)?)
+        {
+            return Ok(value);
         }
-        Ok(self.possibilities[&(root, storage)])
+        let mut graph = PayloadGraph::new(&self.possibilities);
+        let root = graph.node(root, storage);
+        while let Some((ty, storage, id)) = graph.pending.pop() {
+            graph.nodes[id] =
+                graph.formula(signatures, facts, &mut self.source_enums, ty, storage)?;
+        }
+        let values = fixed_point::least_fixed_point(&graph.nodes);
+        self.possibilities.extend(
+            graph
+                .ids
+                .into_iter()
+                .map(|(key, id)| (key, Possibility::from_bound(values[id]))),
+        );
+        Ok(Possibility::from_bound(values[root]))
+    }
+}
+
+// The middle lattice value here means the match analysis did not classify the
+// type. A language-level Unknown is already a possible value at the leaves.
+impl Possibility {
+    fn from_bound(value: Inhabitance) -> Self {
+        match value {
+            Inhabitance::Uninhabited => Self::Impossible,
+            Inhabitance::Unknown => Self::Unclassified,
+            Inhabitance::Inhabited => Self::Possible,
+        }
     }
 
-    fn stored_product(
+    fn bound(self) -> Inhabitance {
+        match self {
+            Self::Impossible => Inhabitance::Uninhabited,
+            Self::Unclassified => Inhabitance::Unknown,
+            Self::Possible => Inhabitance::Inhabited,
+        }
+    }
+}
+
+// Nongeneric storage refers to existing type IDs. A path can specialize one
+// generic declaration. Further specialization is unsupported even for acyclic
+// declarations, so recursive applications cannot generate new instantiations.
+struct PayloadGraph<'a> {
+    known: &'a HashMap<(TypeId, StorageDepth), Possibility>,
+    ids: HashMap<(TypeId, StorageDepth), NodeId>,
+    pending: Vec<(TypeId, StorageDepth, NodeId)>,
+    nodes: Vec<NodeFormula>,
+}
+
+impl<'a> PayloadGraph<'a> {
+    fn new(known: &'a HashMap<(TypeId, StorageDepth), Possibility>) -> Self {
+        Self {
+            known,
+            ids: HashMap::new(),
+            pending: Vec::new(),
+            nodes: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, formula: NodeFormula) -> NodeId {
+        let id = self.nodes.len();
+        self.nodes.push(formula);
+        id
+    }
+
+    fn node(&mut self, ty: TypeId, storage: StorageDepth) -> NodeId {
+        let key = (ty, storage);
+        if let Some(&id) = self.ids.get(&key) {
+            return id;
+        }
+        let cached = self.known.get(&key).copied();
+        let id = self.push(NodeFormula::Constant(
+            cached.unwrap_or(Possibility::Unclassified).bound(),
+        ));
+        self.ids.insert(key, id);
+        if cached.is_none() {
+            self.pending.push((ty, storage, id));
+        }
+        id
+    }
+
+    fn formula(
         &mut self,
         signatures: &mut DeclarationSignatures,
         facts: &InhabitanceFacts,
+        enums: &mut SourceEnumDomains,
         ty: TypeId,
-    ) -> Result<Possibility, InhabitanceError> {
-        let TypeKind::Nominal {
-            head: NominalHead::Declaration(owner @ CanonicalTarget::Source(_)),
-            substitution,
-        } = signatures.types().kind(ty)?
-        else {
-            return Ok(Possibility::Unclassified);
-        };
-        let FactState::Known(DeclarationSignature::Struct {
-            generic_parameters,
-            storage_fields,
-            ..
-        }) = signatures.declaration(owner)
-        else {
-            return Ok(Possibility::Unclassified);
-        };
-        let replacements = parameter_replacements(
-            owner,
-            generic_parameters,
-            signatures.types().substitution(*substitution)?,
-        )?;
-        let fields = storage_fields
-            .iter()
-            .map(|f| field_type(signatures, f))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut product = Possibility::Possible;
-        for template in fields {
-            let field = if let Some(template) = template {
-                let ty = signatures.types_mut().substitute(template, &replacements)?;
-                self.possibility(signatures, facts, ty, StorageDepth::Field)?
-            } else {
-                Possibility::Unclassified
-            };
-            product = product.min(field);
-            if product == Possibility::Impossible {
-                break;
-            }
+        storage: StorageDepth,
+    ) -> Result<NodeFormula, InhabitanceError> {
+        let kind = signatures.types().kind(ty)?;
+        if let Some(fact) = MatchDomains::shallow_possibility(signatures, facts, kind) {
+            return Ok(NodeFormula::Constant(fact.bound()));
         }
-        Ok(product)
+        let mut terms = |parts: &[TypeId]| parts.iter().map(|&p| self.node(p, storage)).collect();
+        let shape = match kind {
+            TypeKind::Tuple(parts) => NodeFormula::Product(terms(parts)),
+            TypeKind::ErrorUnion(parts) => NodeFormula::Sum(terms(parts)),
+            TypeKind::Reference { referent, .. } => {
+                NodeFormula::Product(terms(std::slice::from_ref(referent)))
+            }
+            TypeKind::Nominal {
+                head: NominalHead::Intrinsic(head),
+                substitution,
+            } => {
+                let args = signatures.types().substitution(*substitution)?;
+                match head {
+                    IntrinsicNominal::Opt => NodeFormula::Constant(Inhabitance::Inhabited),
+                    IntrinsicNominal::Res => NodeFormula::Sum(terms(args)),
+                    IntrinsicNominal::Box | IntrinsicNominal::Own => {
+                        NodeFormula::Product(terms(args))
+                    }
+                }
+            }
+            TypeKind::Nominal {
+                head: NominalHead::Declaration(owner),
+                substitution,
+            } => {
+                let owner = owner.clone();
+                let substitution = *substitution;
+                let args = signatures.types().substitution(substitution)?;
+                if !args.is_empty() && storage != StorageDepth::Open {
+                    // A flat enum in a struct field cannot re-enter the generic
+                    // struct. Its existing constructor inventory needs no new type IDs.
+                    if storage == StorageDepth::GenericStruct
+                        && let Some(domain) = enums.get(signatures, ty)?
+                    {
+                        return Ok(NodeFormula::Constant(if domain.possible() == 0 {
+                            Inhabitance::Uninhabited
+                        } else {
+                            Inhabitance::Inhabited
+                        }));
+                    }
+                    return Ok(NodeFormula::Constant(Inhabitance::Unknown));
+                }
+                let next = |opened| if args.is_empty() { storage } else { opened };
+                match signatures.declaration(&owner) {
+                    FactState::Known(DeclarationSignature::Struct {
+                        generic_parameters,
+                        storage_fields,
+                        ..
+                    }) => {
+                        let replacements =
+                            parameter_replacements(&owner, generic_parameters, args)?;
+                        let fields = storage_fields
+                            .iter()
+                            .map(|f| field_type(signatures, f))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        self.product(
+                            signatures,
+                            fields,
+                            &replacements,
+                            next(StorageDepth::GenericStruct),
+                        )?
+                    }
+                    FactState::Known(DeclarationSignature::Enum {
+                        generic_parameters,
+                        variants,
+                    }) => {
+                        let replacements =
+                            parameter_replacements(&owner, generic_parameters, args)?;
+                        let next = next(StorageDepth::GenericEnum);
+                        let mut alternatives = Vec::with_capacity(variants.len());
+                        for variant in variants.clone() {
+                            let product = match variant_members(signatures, &variant)? {
+                                Some(members) => self.product(
+                                    signatures,
+                                    members.into_iter().map(Some),
+                                    &replacements,
+                                    next,
+                                )?,
+                                None => NodeFormula::Constant(Inhabitance::Unknown),
+                            };
+                            alternatives.push(self.push(product));
+                        }
+                        NodeFormula::Sum(alternatives.into())
+                    }
+                    _ => NodeFormula::Constant(Inhabitance::Unknown),
+                }
+            }
+            _ => NodeFormula::Constant(Inhabitance::Unknown),
+        };
+        Ok(shape)
+    }
+
+    fn product(
+        &mut self,
+        signatures: &mut DeclarationSignatures,
+        fields: impl IntoIterator<Item = Option<TypeId>>,
+        replacements: &BTreeMap<GenericParameterId, TypeId>,
+        storage: StorageDepth,
+    ) -> Result<NodeFormula, InhabitanceError> {
+        let fields = fields
+            .into_iter()
+            .map(|field| {
+                Ok(match field {
+                    None => self.push(NodeFormula::Constant(Inhabitance::Unknown)),
+                    Some(ty) => {
+                        let ty = if replacements.is_empty() {
+                            ty
+                        } else {
+                            signatures.types_mut().substitute(ty, replacements)?
+                        };
+                        self.node(ty, storage)
+                    }
+                })
+            })
+            .collect::<Result<Box<[_]>, InhabitanceError>>()?;
+        Ok(NodeFormula::Product(fields))
     }
 }
