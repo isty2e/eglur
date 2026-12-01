@@ -4,6 +4,96 @@ use eglur_driver::CompileAttempt;
 const UNREACHABLE: &str = "MATCH_UNREACHABLE_ARM";
 
 #[test]
+fn tuple_payloads_distinguish_reachable_missing_and_impossible_paths() {
+    let ty = "Opt[Opt[(i64, i64)]]";
+    for arms in [
+        "Some(Some(p)) => 1, _ => 0",
+        "None => 0, Some(Some(p)) => 1, _ => 2",
+        "Some(None) => 1, Some(p) => 2, None => 0",
+    ] {
+        check(&pick(ty, arms), None);
+    }
+    let missing = "Some(None) => 1, None => 0";
+    check(
+        &pick(ty, missing),
+        Some(("MATCH_NON_EXHAUSTIVE", "Some(None)")),
+    );
+    let empty = "Opt[Opt[(Never, i64)]]";
+    check(&pick(empty, missing), None);
+    check(
+        &pick(empty, "Some(Some(_)) => false, _ => 0"),
+        Some((UNREACHABLE, "Some(Some(_))")),
+    );
+}
+
+#[test]
+fn transparent_payloads_and_stored_fields_follow_their_value_domains() {
+    let declarations = "struct Point { field n: i64 }\nstruct Cell[T] { field value: Box[T] }\n";
+    let missing = "Some(None) => 1, None => 0";
+    for ty in [
+        "Point",
+        "Cell[i64]",
+        "Box[i64]",
+        "Seq[Never]",
+        "Res[Never, i64]",
+    ] {
+        let source = |arms| format!("{declarations}{}", pick(&format!("Opt[Opt[{ty}]]"), arms));
+        check(&source("Some(Some(_)) => 1, _ => 0"), None);
+        check(
+            &source(missing),
+            Some(("MATCH_NON_EXHAUSTIVE", "Some(None)")),
+        );
+    }
+    for ty in ["Cell[Never]", "Box[Never]", "Res[Never, Never]"] {
+        let source = |arms| format!("{declarations}{}", pick(&format!("Opt[Opt[{ty}]]"), arms));
+        check(&source(missing), None);
+        check(
+            &source("Some(Some(_)) => false, _ => 0"),
+            Some((UNREACHABLE, "Some(Some(_))")),
+        );
+    }
+}
+
+#[test]
+fn a_leaf_constructor_can_leave_inputs_for_a_nested_fallback() {
+    for (decl, ty, head, value) in [
+        ("", "Opt[i64]", "Some(n)", "n"),
+        ("", "Opt[i64]", "None", "3"),
+        ("enum E { A(i64)\nB }\n", "E", "E::A(n)", "n"),
+        ("enum E { A(i64) }\n", "E", "E::A(0)", "7"),
+    ] {
+        let source = |fallback| {
+            format!(
+                "{decl}{}",
+                pick(
+                    &format!("Opt[Opt[{ty}]]"),
+                    &format!("Some(Some({head})) => {value}, Some(Some(_)) => {fallback}, _ => 0")
+                )
+            )
+        };
+        check(&source("1"), None);
+        check(&source("false"), Some(("MATCH_ARM_TYPE_MISMATCH", "false")));
+    }
+}
+
+#[test]
+fn impossible_siblings_do_not_make_a_fallback_reachable() {
+    for (decl, ty, sole) in [
+        ("", "Opt[Never]", "None"),
+        ("enum E { A(i64)\nDead(Never) }\n", "E", "E::A(_)"),
+    ] {
+        let arms = format!("Some(Some({sole})) => 1, Some(Some(_)) => false, _ => 0");
+        let source = format!("{decl}{}", pick(&format!("Opt[Opt[{ty}]]"), &arms));
+        check(&source, Some((UNREACHABLE, "Some(Some(_))")));
+    }
+    let source = format!(
+        "enum E {{ Dead(Never)\nLive }}\n{}",
+        pick("Opt[Opt[E]]", "Some(Some(E::Dead(..))) => false, _ => 0")
+    );
+    check(&source, Some((UNREACHABLE, "Some(Some(E::Dead(..)))")));
+}
+
+#[test]
 fn nested_option_coverage_requires_each_possible_constructor_path() {
     let source = |arms: &str| pick("Opt[Opt[i64]]", arms);
     check(
@@ -154,6 +244,7 @@ fn a_missing_leaf_path_requires_evidence_about_its_type() {
 
 #[test]
 fn nested_coverage_demands_inhabitance_only_when_inspecting_the_inner_option() {
+    use eglur_driver::CompileDisposition::{Rejected, Succeeded, Unsupported};
     use eglur_driver::{ProgramMode, SupportProfile, SupportProfileId, TrustedCatalog};
     use eglur_sema::{CompileCapability, TypecheckCapability};
     let full = SupportProfile::semantic_core_v1();
@@ -165,9 +256,16 @@ fn nested_coverage_demands_inhabitance_only_when_inspecting_the_inner_option() {
     )
     .unwrap();
     let catalog = TrustedCatalog::first_slice().unwrap();
-    for (arms, needs_cap) in [
-        ("None => 0, Some(_) => 1", false),
-        ("Some(Some(_)) => false, Some(None) => 1, None => 0", true),
+    for (arms, expected) in [
+        ("None => 0, Some(_) => 1", Succeeded),
+        ("Some(None) => 1, _ => 42", Succeeded),
+        ("Some(None) if flag => 1, _ => 42", Succeeded),
+        ("_ => 42, Some(Some(_)) => 0", Rejected),
+        (
+            "Some(Some(_)) => false, Some(None) => 1, None => 0",
+            Unsupported,
+        ),
+        ("Some(None) => 1, None => 0", Unsupported),
     ] {
         let mut session = super::session(&pick("Opt[Opt[Never]]", arms));
         let result = session
@@ -178,17 +276,21 @@ fn nested_coverage_demands_inhabitance_only_when_inspecting_the_inner_option() {
                 .trace()
                 .missing()
                 .any(|entry| entry.capability() == cap),
-            needs_cap,
+            expected == Unsupported,
             "{arms}"
         );
         let outcome = CompileAttempt::finalize(session.seal(None).unwrap(), None).unwrap();
-        assert!(
-            matches!(
-                (needs_cap, &outcome),
-                (false, CompileAttempt::Succeeded(_)) | (true, CompileAttempt::Unsupported(_))
-            ),
+        assert_eq!(
+            outcome.disposition(),
+            expected,
             "{arms}: {}",
             outcome.render_human()
         );
+        if let CompileAttempt::Rejected(r) = outcome {
+            let [diagnostic] = r.errors().diagnostics() else {
+                panic!("{arms}")
+            };
+            assert_eq!(diagnostic.code().as_str(), UNREACHABLE);
+        }
     }
 }

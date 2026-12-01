@@ -75,7 +75,7 @@ impl LiteralValues {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum StructuralRows {
     None,
-    // One scalar test in a product leaves at least one other value for this constructor.
+    // One structural pattern has a known counterexample in this row.
     OneWithMiss,
     Unknown,
 }
@@ -119,8 +119,8 @@ impl CoveredValues {
                 head
             }
             PatternExtent::All => HeadCoverage::Whole,
-            PatternExtent::ProductWithLiteralMiss | PatternExtent::Partial => {
-                *structural = if matches!(extent, PatternExtent::ProductWithLiteralMiss)
+            PatternExtent::WithKnownMiss | PatternExtent::Partial => {
+                *structural = if matches!(extent, PatternExtent::WithKnownMiss)
                     && *structural == StructuralRows::None
                     && values.is_empty()
                 {
@@ -166,7 +166,7 @@ impl CoveredValues {
                 !literals.is_empty()
                     && matches!(
                         extent,
-                        PatternExtent::Partial | PatternExtent::ProductWithLiteralMiss
+                        PatternExtent::Partial | PatternExtent::WithKnownMiss
                     )
             }
         }
@@ -385,7 +385,7 @@ impl From<PatternExtent<LiteralHead>> for HeadMatch {
         match extent {
             PatternExtent::All => Self::All,
             PatternExtent::Literal(literal) => Self::Literal(literal),
-            PatternExtent::ProductWithLiteralMiss | PatternExtent::Partial => Self::Opaque,
+            PatternExtent::WithKnownMiss | PatternExtent::Partial => Self::Opaque,
         }
     }
 }
@@ -488,18 +488,27 @@ impl ArmSearch {
         }
     }
 
-    pub(super) fn pending_leaf(&self, pattern: &PatternCheck) -> Option<TypeId> {
+    pub(super) fn pending_leaf(
+        &self,
+        pattern: &PatternCheck,
+        refine_guard: bool,
+    ) -> Option<TypeId> {
         match &self.coverage {
-            SearchCoverage::NestedOption(nested) if pattern.nested.is_some() => {
-                nested.pending_leaf()
-            }
-            _ => None,
+            SearchCoverage::NestedOption(nested) => nested.pending_leaf(pattern, refine_guard),
+            SearchCoverage::Flat(..) => None,
         }
     }
 
-    pub(super) fn check_leaf(&mut self, impossible: Option<bool>) {
+    pub(super) fn pending_final_leaf(&self) -> Option<TypeId> {
+        match &self.coverage {
+            SearchCoverage::NestedOption(nested) => nested.pending_final_leaf(),
+            SearchCoverage::Flat(..) => None,
+        }
+    }
+
+    pub(super) fn check_leaf(&mut self, domain: PayloadDomain) {
         if let SearchCoverage::NestedOption(nested) = &mut self.coverage {
-            nested.check_leaf(impossible, &mut self.remaining);
+            nested.check_leaf(domain, &mut self.remaining);
         }
     }
 

@@ -451,6 +451,14 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         }
         let validate = !frame.poison.has_poison() && !frame.unperformed && !frame.deferred;
         if validate
+            && let Some(leaf) = frame
+                .search
+                .as_ref()
+                .and_then(ArmSearch::pending_final_leaf)
+        {
+            self.check_match_leaf(&mut frame.search, leaf)?;
+        }
+        if validate
             && frame
                 .search
                 .as_ref()
@@ -571,16 +579,16 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 let pattern =
                     pattern.for_search(&mut frame.strings, context.source.file(), use_nested)?;
                 self.install_match_bindings(module, arm.pattern)?;
-                if let Some(search) = &mut frame.search
-                    && let Some(leaf) = search.pending_leaf(&pattern)
-                {
-                    if self.recorder.supports(CompileCapability::Typecheck(
+                let refine_guard = arm.guard.is_some()
+                    && self.recorder.supports(CompileCapability::Typecheck(
                         TypecheckCapability::AnalyzeInhabitance,
-                    )) {
-                        search.check_leaf(self.match_payload_is_impossible(leaf)?);
-                    } else {
-                        frame.search = None;
-                    }
+                    ));
+                if let Some(leaf) = frame
+                    .search
+                    .as_ref()
+                    .and_then(|search| search.pending_leaf(&pattern, refine_guard))
+                {
+                    self.check_match_leaf(&mut frame.search, leaf)?;
                 }
                 if let Some(search) = &mut frame.search {
                     entry = entry.strict(search.enter(arm, pattern));
@@ -620,6 +628,27 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             });
         }
         Ok(frame.body_plan(entry))
+    }
+
+    fn check_match_leaf(
+        &mut self,
+        search: &mut Option<ArmSearch>,
+        ty: TypeId,
+    ) -> Result<(), BodyFlow> {
+        if self.recorder.supports(CompileCapability::Typecheck(
+            TypecheckCapability::AnalyzeInhabitance,
+        )) {
+            if let Some(search) = search {
+                search.check_leaf(self.match_domains.payload(
+                    self.signatures,
+                    self.inhabitance,
+                    ty,
+                )?);
+            }
+        } else {
+            *search = None;
+        }
+        Ok(())
     }
 
     fn resume_match_guard(

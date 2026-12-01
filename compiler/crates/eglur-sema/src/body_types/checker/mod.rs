@@ -14,7 +14,8 @@ use crate::capability::{
     TypecheckCapability,
 };
 use crate::diagnostic::{record_type_error, record_type_error_with_related};
-use crate::inhabitance::source_enums::{SourceEnumDomain, SourceEnumDomains};
+use crate::inhabitance::match_domains::{MatchDomains, PayloadDomain, Possibility};
+use crate::inhabitance::source_enums::SourceEnumDomain;
 use crate::overloads::exact_parameter_match;
 use crate::type_rendering::DiagnosticTypeRenderer;
 use crate::{
@@ -240,7 +241,7 @@ fn typecheck_bodies_inner<'hir>(
         checked_numeric: FactTable::new(),
         ownership_operations: FactTable::new(),
         match_arms: BTreeMap::new(),
-        source_enum_domains: SourceEnumDomains::default(),
+        match_domains: MatchDomains::default(),
         rejected_coverage: RejectedMatchCoverage::default(),
         bodies: FactTable::new(),
         transfers: Vec::new(),
@@ -290,7 +291,7 @@ struct BodyChecker<'input, 'hir, 'support> {
     checked_numeric: FactTable<ExpressionKey, CheckedNumericOperation>,
     ownership_operations: FactTable<ExpressionKey, TypedOwnershipOperation>,
     match_arms: BTreeMap<ExpressionKey, Box<[MatchArmControl]>>,
-    source_enum_domains: SourceEnumDomains,
+    match_domains: MatchDomains,
     rejected_coverage: RejectedMatchCoverage,
     bodies: FactTable<DefId, BodyTypeSummary>,
     transfers: Vec<ControlTransfer>,
@@ -554,10 +555,21 @@ struct ConstructorTarget {
 struct PatternCheck<L = LiteralHead> {
     constructor: Option<CanonicalTarget>,
     extent: PatternExtent<L>,
-    // A unary payload can retain its own head even when its outer extent is partial.
-    nested: Option<(CanonicalTarget, PatternExtent<L>)>,
+    nested: Option<NestedConstructor<L>>,
     requires_never: bool,
     binding: Option<RootPatternBinding>,
+}
+
+struct NestedConstructor<L> {
+    head: CanonicalTarget,
+    extent: PatternExtent<L>,
+    child: Option<(CanonicalTarget, PayloadTest)>,
+}
+
+enum PayloadTest {
+    All,
+    Literal,
+    Opaque,
 }
 
 /// Values covered within the resolved constructor, or within the scrutinee for a bare pattern.
@@ -565,7 +577,7 @@ struct PatternCheck<L = LiteralHead> {
 enum PatternExtent<L> {
     All,
     Literal(L),
-    ProductWithLiteralMiss,
+    WithKnownMiss,
     Partial,
 }
 
@@ -641,14 +653,14 @@ impl<L> PatternCheck<L> {
             part.constructor.is_none()
                 && matches!(
                     part.extent,
-                    PatternExtent::Literal(_) | PatternExtent::ProductWithLiteralMiss
+                    PatternExtent::Literal(_) | PatternExtent::WithKnownMiss
                 )
         };
         let requires_never = self.requires_never || other.requires_never;
         *self = if self.is_irrefutable() && other.is_irrefutable() {
             Self::irrefutable()
         } else if has_miss(self) || has_miss(&other) {
-            Self::leaf(PatternExtent::ProductWithLiteralMiss)
+            Self::leaf(PatternExtent::WithKnownMiss)
         } else {
             Self::partial()
         };
@@ -657,7 +669,25 @@ impl<L> PatternCheck<L> {
 
     fn variant(declaration: CanonicalTarget, payload: Self) -> Self {
         let (extent, nested) = match payload.constructor {
-            Some(inner) => (PatternExtent::Partial, Some((inner, payload.extent))),
+            Some(head) => (
+                PatternExtent::Partial,
+                Some(NestedConstructor {
+                    head,
+                    extent: payload.extent,
+                    child: payload.nested.map(|p| {
+                        (
+                            p.head,
+                            match p.extent {
+                                PatternExtent::All => PayloadTest::All,
+                                PatternExtent::Literal(_) => PayloadTest::Literal,
+                                PatternExtent::WithKnownMiss | PatternExtent::Partial => {
+                                    PayloadTest::Opaque
+                                }
+                            },
+                        )
+                    }),
+                }),
+            ),
             None => (payload.extent, None),
         };
         Self {

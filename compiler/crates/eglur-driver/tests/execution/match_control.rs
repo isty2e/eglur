@@ -27,6 +27,30 @@ fn main!() -> Unit {
 }
 
 #[test]
+fn nested_fallbacks_execute_for_the_remaining_inputs() {
+    let source = r#"
+import std::test::emit!
+enum E { A(i64)
+B }
+fn pick(x: Opt[Opt[E]]) -> i64 = match x {
+  Some(Some(E::A(n))) => n, Some(Some(_)) => 1, _ => 0
+}
+fn main!() -> Unit {
+  emit!(to_str(pick(Some(Some(E::A(42))))))
+  emit!(to_str(pick(Some(Some(E::B)))))
+  emit!(to_str(pick(Some(None))))
+  emit!(to_str(pick(None)))
+}
+"#;
+    let (program, catalog, profile) = compile_single(source);
+    let result = completed(&program, &catalog, &profile);
+    assert_eq!(
+        result.events(),
+        ["42", "1", "0", "0"].map(|s| eglur_driver::RuntimeEvent::Emitted(s.into()))
+    );
+}
+
+#[test]
 fn exhaustive_source_enum_match_selects_by_variant_and_guard() {
     let source = r#"
 import std::test::emit!

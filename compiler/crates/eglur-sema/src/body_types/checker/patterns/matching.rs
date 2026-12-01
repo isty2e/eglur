@@ -38,9 +38,11 @@ impl PatternCheck<ValidatedLiteral<'_>> {
             extent: self.extent.for_search(strings, file)?,
             requires_never: self.requires_never,
             nested: match self.nested {
-                Some((head, extent)) if use_nested => {
-                    Some((head, extent.for_search(strings, file)?))
-                }
+                Some(pattern) if use_nested => Some(NestedConstructor {
+                    head: pattern.head,
+                    extent: pattern.extent.for_search(strings, file)?,
+                    child: pattern.child,
+                }),
                 _ => None,
             },
             binding: self.binding,
@@ -57,7 +59,7 @@ impl PatternExtent<ValidatedLiteral<'_>> {
         Ok(match self {
             PatternExtent::All => PatternExtent::All,
             PatternExtent::Partial => PatternExtent::Partial,
-            PatternExtent::ProductWithLiteralMiss => PatternExtent::ProductWithLiteralMiss,
+            PatternExtent::WithKnownMiss => PatternExtent::WithKnownMiss,
             PatternExtent::Literal(head) => {
                 let literal = head.literal;
                 let invalid = || BodyTypingError::InvalidPatternLiteral {
@@ -828,7 +830,11 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 impossible,
                 carrier: payloads.is_some(),
             }
-        } else if let Some(domain) = self.source_enum_domains.get(self.signatures, scrutinee)? {
+        } else if let Some(domain) = self
+            .match_domains
+            .source_enums
+            .get(self.signatures, scrutinee)?
+        {
             if !self.recorder.supports(CompileCapability::Typecheck(
                 TypecheckCapability::AnalyzeInhabitance,
             )) {
@@ -843,30 +849,6 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             branching::MatchDomain::Open
         };
         Ok(Some(branching::ArmSearch::new(domain)))
-    }
-
-    pub(in super::super) fn match_payload_is_impossible(
-        &mut self,
-        ty: TypeId,
-    ) -> Result<Option<bool>, BodyFlow> {
-        let kind = self.signatures.types().kind(ty)?;
-        if let Some(fact) = Inhabitance::terminal(kind) {
-            return Ok(Some(fact == Inhabitance::Uninhabited));
-        }
-        if matches!(
-            kind,
-            TypeKind::Nominal {
-                head: NominalHead::Intrinsic(IntrinsicNominal::Opt),
-                ..
-            }
-        ) {
-            return Ok(Some(false)); // None is a witness at every instantiation.
-        }
-        // Use the same closed source-enum domain as an independent match on this payload.
-        Ok(self
-            .source_enum_domains
-            .get(self.signatures, ty)?
-            .map(|domain| domain.possible() == 0))
     }
 
     pub(in super::super) fn validate_match_coverage(

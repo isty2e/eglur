@@ -8,6 +8,7 @@ use crate::{
 };
 
 mod fixed_point;
+pub(crate) mod match_domains;
 pub(crate) mod source_enums;
 
 use fixed_point::{NodeFormula, NodeId};
