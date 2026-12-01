@@ -69,10 +69,18 @@ impl LiteralValues {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum StructuralRows {
+    None,
+    // One scalar test in a product leaves at least one other value for this constructor.
+    OneWithMiss,
+    Unknown,
+}
+
 enum CoveredValues {
     Open {
         literals: LiteralValues,
-        opaque: bool,
+        structural: StructuralRows,
     },
     Whole,
 }
@@ -81,7 +89,7 @@ impl Default for CoveredValues {
     fn default() -> Self {
         Self::Open {
             literals: LiteralValues::default(),
-            opaque: false,
+            structural: StructuralRows::None,
         }
     }
 }
@@ -90,7 +98,7 @@ impl CoveredValues {
     fn observe(&mut self, extent: PatternExtent<LiteralHead>, guarded: bool) -> HeadCoverage {
         let Self::Open {
             literals: values,
-            opaque,
+            structural,
         } = self
         else {
             return HeadCoverage::AlreadyCovered;
@@ -100,10 +108,23 @@ impl CoveredValues {
                 HeadCoverage::AlreadyCovered
             }
             _ if guarded => HeadCoverage::Partial,
-            PatternExtent::Literal(literal) => values.insert(literal),
+            PatternExtent::Literal(literal) => {
+                let head = values.insert(literal);
+                if head == HeadCoverage::Partial && *structural == StructuralRows::OneWithMiss {
+                    *structural = StructuralRows::Unknown;
+                }
+                head
+            }
             PatternExtent::All => HeadCoverage::Whole,
-            PatternExtent::Partial => {
-                *opaque = true;
+            PatternExtent::ProductWithLiteralMiss | PatternExtent::Partial => {
+                *structural = if matches!(extent, PatternExtent::ProductWithLiteralMiss)
+                    && *structural == StructuralRows::None
+                    && values.is_empty()
+                {
+                    StructuralRows::OneWithMiss
+                } else {
+                    StructuralRows::Unknown
+                };
                 HeadCoverage::Opaque
             }
         };
@@ -113,12 +134,39 @@ impl CoveredValues {
         head
     }
 
-    fn has_opaque_remainder(&self) -> bool {
-        matches!(self, Self::Open { opaque: true, .. })
+    fn may_cover_remainder(&self) -> bool {
+        matches!(
+            self,
+            Self::Open {
+                structural: StructuralRows::Unknown,
+                ..
+            }
+        )
+    }
+
+    fn has_structural_rows(&self) -> bool {
+        matches!(self, Self::Open { structural, .. } if *structural != StructuralRows::None)
     }
 
     fn overlap_unknown(&self, extent: PatternExtent<LiteralHead>) -> bool {
-        matches!(self, Self::Open { literals, opaque } if *opaque || matches!(extent, PatternExtent::Partial) && !literals.is_empty())
+        let Self::Open {
+            literals,
+            structural,
+        } = self
+        else {
+            return false;
+        };
+        match structural {
+            StructuralRows::Unknown => true,
+            StructuralRows::OneWithMiss => !matches!(extent, PatternExtent::All),
+            StructuralRows::None => {
+                !literals.is_empty()
+                    && matches!(
+                        extent,
+                        PatternExtent::Partial | PatternExtent::ProductWithLiteralMiss
+                    )
+            }
+        }
     }
 }
 
@@ -171,7 +219,7 @@ impl CoveragePrefix {
     }
 
     fn has_source_gap(&self, en: &SourceEnumDomain) -> bool {
-        !self.bare.has_opaque_remainder()
+        !self.bare.has_structural_rows()
             && self.whole_source_variants + self.opaque_source_variants < en.possible()
     }
 
@@ -181,7 +229,7 @@ impl CoveragePrefix {
         };
         match &pattern.constructor {
             Some(v) => {
-                self.bare.has_opaque_remainder()
+                self.bare.has_structural_rows()
                     || self
                         .variants
                         .get(v)
@@ -224,8 +272,16 @@ impl CoveragePrefix {
             Some(variant) => self.variants.entry(variant).or_default(),
             None => &mut self.bare,
         };
-        let was_opaque = values.has_opaque_remainder();
+        let was_uncertain = values.may_cover_remainder();
         let head = values.observe(pattern.extent, arm.guard.is_some());
+        let now_uncertain = values.may_cover_remainder();
+        if !bare && matches!(domain, MatchDomain::Source(_)) && was_uncertain != now_uncertain {
+            if now_uncertain {
+                self.opaque_source_variants += 1;
+            } else {
+                self.opaque_source_variants -= 1;
+            }
+        }
         let shadowed = self.total || head == HeadCoverage::AlreadyCovered;
         if shadowed {
             self.first_unreachable.get_or_insert(arm.pattern);
@@ -237,18 +293,12 @@ impl CoveragePrefix {
                     true
                 } else if let MatchDomain::Source(en) = domain {
                     self.whole_source_variants += 1;
-                    self.opaque_source_variants -= usize::from(was_opaque);
                     self.whole_source_variants == en.possible()
                 } else {
                     roles.is_some_and(|rs| rs.iter().all(|v| self.covers_variant(v)))
                 };
             }
-            HeadCoverage::Opaque => {
-                self.known_scalar_remainder = false;
-                if !bare && !was_opaque && matches!(domain, MatchDomain::Source(_)) {
-                    self.opaque_source_variants += 1;
-                }
-            }
+            HeadCoverage::Opaque => self.known_scalar_remainder = false,
             HeadCoverage::AlreadyCovered | HeadCoverage::Partial => {}
         }
         shadowed
@@ -424,7 +474,9 @@ impl ArmSearch {
                 _ => match pattern.extent {
                     PatternExtent::All => HeadMatch::All,
                     PatternExtent::Literal(literal) => HeadMatch::Literal(literal),
-                    PatternExtent::Partial => HeadMatch::Opaque,
+                    PatternExtent::ProductWithLiteralMiss | PatternExtent::Partial => {
+                        HeadMatch::Opaque
+                    }
                 },
             };
             self.remaining[i].intersect(head)

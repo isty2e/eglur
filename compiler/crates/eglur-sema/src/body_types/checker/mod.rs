@@ -562,6 +562,7 @@ struct PatternCheck<L = LiteralHead> {
 enum PatternExtent<L> {
     All,
     Literal(L),
+    ProductWithLiteralMiss,
     Partial,
 }
 
@@ -631,8 +632,17 @@ impl<L> PatternCheck<L> {
         #[cfg(test)]
         pattern_check_tests::observe_merge();
 
+        let has_miss = |part: &Self| {
+            part.constructor.is_none()
+                && matches!(
+                    part.extent,
+                    PatternExtent::Literal(_) | PatternExtent::ProductWithLiteralMiss
+                )
+        };
         *self = if self.is_irrefutable() && other.is_irrefutable() {
             Self::irrefutable()
+        } else if has_miss(self) || has_miss(&other) {
+            Self::leaf(PatternExtent::ProductWithLiteralMiss)
         } else {
             Self::partial()
         };

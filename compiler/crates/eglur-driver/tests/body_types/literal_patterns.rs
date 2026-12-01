@@ -372,6 +372,10 @@ fn source_enum_coverage_uses_the_instantiated_payload_product() {
     };
     check(&source("Choice[Never]", "Choice::End => 0"), None);
     check(
+        &source("Choice[Never]", "Choice::End => 0, _ => 1"),
+        Some((UNREACHABLE, "_")),
+    );
+    check(
         &source("Choice[Bool]", "Choice::End => 0"),
         Some(("MATCH_NON_EXHAUSTIVE", "Choice::End")),
     );
@@ -379,6 +383,13 @@ fn source_enum_coverage_uses_the_instantiated_payload_product() {
         &source(
             "Choice[Never]",
             "Choice::Pair(_, _) => false, Choice::End => 0",
+        ),
+        Some((UNREACHABLE, "Choice::Pair(_, _)")),
+    );
+    check(
+        &source(
+            "Choice[Never]",
+            "Choice::Pair(_, _) if flag => 1, Choice::End => 0",
         ),
         Some((UNREACHABLE, "Choice::Pair(_, _)")),
     );
@@ -431,6 +442,38 @@ fn opaque_source_payload_patterns_are_not_evidence_of_a_gap() {
     check(
         &source("Tag::Pair(true, _) => 0, Tag::Pair(_, _) => 0, Tag::End => 0, _ => 0"),
         Some((UNREACHABLE, "_")),
+    );
+}
+
+#[test]
+fn a_literal_in_one_product_arm_leaves_an_input_for_the_fallback() {
+    let program = |arms: &str| {
+        format!(
+            "enum Tag {{ Pair(Bool, Bool)\nEnd }}\n{}",
+            pick("Tag", arms)
+        )
+    };
+    for arms in [
+        "Tag::Pair(true, _) => { return 0 }, Tag::Pair(_, _) => 1, _ => 2",
+        "Tag::Pair(true, _) => { return 0 }, Tag::End => { return 1 }, _ => 2",
+    ] {
+        check(&program(arms), None);
+    }
+    let ambiguous = attempt(&program(
+        "Tag::Pair(true, _) => { return 0 }, Tag::Pair(true, _) => 1, Tag::End => false",
+    ));
+    assert!(
+        matches!(ambiguous, CompileAttempt::Unsupported(_)),
+        "{}",
+        ambiguous.render_human()
+    );
+    check(
+        &program("Tag::Pair(true, _) => { return 0 }, Tag::Pair(_, _) => 1, Tag::End => false"),
+        Some(("MATCH_ARM_TYPE_MISMATCH", "false")),
+    );
+    check(
+        &program("Tag::Pair(true, _) => 0, Tag::End => 1"),
+        Some(("MATCH_NON_EXHAUSTIVE", "Tag::Pair(true, _)")),
     );
 }
 

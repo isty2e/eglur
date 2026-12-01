@@ -35,6 +35,7 @@ impl PatternCheck<ValidatedLiteral<'_>> {
         let extent = match self.extent {
             PatternExtent::All => PatternExtent::All,
             PatternExtent::Partial => PatternExtent::Partial,
+            PatternExtent::ProductWithLiteralMiss => PatternExtent::ProductWithLiteralMiss,
             PatternExtent::Literal(head) => {
                 let literal = head.literal;
                 let invalid = || BodyTypingError::InvalidPatternLiteral {
@@ -295,11 +296,20 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     Outcome::Known(actual)
                         if self.signatures.types().is_assignable(actual.ty, expected)? =>
                     {
-                        let extent = PatternExtent::Literal(ValidatedLiteral {
-                            literal,
-                            integer: actual.integer_constant,
-                            exact_domain: actual.ty == expected,
-                        });
+                        let has_other_values = match literal.kind() {
+                            LiteralKind::Bool | LiteralKind::String => true,
+                            LiteralKind::Integer => actual.integer_constant.is_some(),
+                            _ => false,
+                        };
+                        let extent = if has_other_values {
+                            PatternExtent::Literal(ValidatedLiteral {
+                                literal,
+                                integer: actual.integer_constant,
+                                exact_domain: actual.ty == expected,
+                            })
+                        } else {
+                            PatternExtent::Partial
+                        };
                         Ok(PatternPlan::Complete(Outcome::Known(PatternCheck::leaf(
                             extent,
                         ))))
