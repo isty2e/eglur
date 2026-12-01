@@ -31,6 +31,9 @@ mod enum_declarations;
 #[path = "body_types/failure_traversal.rs"]
 mod failure_traversal;
 
+#[path = "body_types/generic_residuals.rs"]
+mod generic_residuals;
+
 #[path = "body_types/grouped_calls.rs"]
 mod grouped_calls;
 

@@ -1,0 +1,118 @@
+use std::fmt::Write;
+
+use super::pattern_checks::{attempt, check, pick};
+use eglur_driver::CompileDisposition;
+
+pub(super) const NESTED_FIELDS: &str =
+    "struct Inner[T] { field value: T }\nstruct Outer[T] { field value: Inner[T] }";
+
+#[test]
+fn nested_generic_fields_preserve_and_exclude_residual_heads() {
+    for (ty, arms, error) in [
+        ("Opt[Outer[i64]]", "None => 0, Some(_) => 1", None),
+        ("Opt[Outer[Never]]", "None => 0", None),
+        (
+            "Opt[Outer[i64]]",
+            "None => 0",
+            Some(("MATCH_NON_EXHAUSTIVE", "None")),
+        ),
+        (
+            "Res[i64, Outer[Never]]",
+            "Ok(_) => 1, Err(_) => 0",
+            Some(("MATCH_UNREACHABLE_ARM", "Err(_)")),
+        ),
+        ("Res[Outer[Never], i64]", "Err(_) => 1", None),
+    ] {
+        check(&format!("{NESTED_FIELDS}\n{}", pick(ty, arms)), error);
+    }
+    check(
+        &format!(
+            "{NESTED_FIELDS}\nfn pick[T](x: Opt[Outer[T]]) -> i64 = match x {{ None => 0, Some(_) => 1 }}\nfn main!() -> Unit = ()"
+        ),
+        None,
+    );
+}
+
+#[test]
+fn a_nominal_actual_cannot_reuse_a_proof_from_outside_its_enclosing_head() {
+    let declarations = concat!(
+        "struct Cell[T] { field value: T }\n",
+        "struct Relay { field value: Cell[Never] }\n",
+        "struct Twice[T] { field value: Cell[Cell[T]] }",
+    );
+    let known = "fn empty(x: Opt[Relay]) -> i64 = match x { None => 0 }";
+    let main = "fn main!() -> Unit = ()";
+    check(&format!("{declarations}\n{known}\n{main}"), None);
+
+    for ty in ["Cell[Cell[Never]]", "Cell[Relay]", "Twice[Never]"] {
+        let nested = format!("fn nested(x: Opt[{ty}]) -> i64 = match x {{ None => 0 }}");
+        for (first, second) in [(known, nested.as_str()), (nested.as_str(), known)] {
+            let result = attempt(&format!("{declarations}\n{first}\n{second}\n{main}"));
+            assert_eq!(
+                result.disposition(),
+                CompileDisposition::Unsupported,
+                "{ty}: {}",
+                result.render_human()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_recursive_cut_survives_an_enclosing_generic_declaration() {
+    let declarations = "enum A[T] { Next(Box[A[Never]], T) }\nstruct W[T] { field a: A[T] }";
+    let known = "fn empty(x: Opt[A[Never]]) -> i64 = match x { None => 0 }";
+    let wrapped = "fn nested(x: Opt[W[i64]]) -> i64 = match x { None => 0 }";
+    for (first, second) in [(known, wrapped), (wrapped, known)] {
+        let source = format!("{declarations}\n{first}\n{second}\nfn main!() -> Unit = ()");
+        let result = attempt(&source);
+        assert_eq!(
+            result.disposition(),
+            CompileDisposition::Unsupported,
+            "{}",
+            result.render_human()
+        );
+    }
+}
+
+#[test]
+fn declaration_diamonds_can_grow_actuals_without_expanding_instances() {
+    let mut declarations = String::from("struct L0[T] { field v: T }\n");
+    for i in 1..=32 {
+        let prev = i - 1;
+        writeln!(
+            declarations,
+            "struct L{i}[T] {{ field a: L{prev}[(T, T)]\nfield b: L{prev}[Box[T]] }}"
+        )
+        .unwrap();
+    }
+    for (ty, arms) in [
+        ("Opt[L32[Never]]", "None => 0"),
+        ("Opt[L32[i64]]", "None => 0, Some(_) => 1"),
+    ] {
+        check(&format!("{declarations}{}", pick(ty, arms)), None);
+    }
+}
+
+#[test]
+fn nested_generic_variants_preserve_a_base_and_exclude_empty_sums() {
+    let declarations = concat!(
+        "enum Maybe[T] { Just(T)\nNothing }\n",
+        "enum Wrap[T] { W(Maybe[T]) }\n",
+        "enum One[T] { V(T) }\n",
+        "enum Via[T] { V(One[T]) }",
+    );
+    for (ty, arms, error) in [
+        ("Opt[Wrap[i64]]", "None => 0, Some(_) => 1", None),
+        ("Res[Never, Wrap[Never]]", "Err(_) => 1", None),
+        (
+            "Opt[Wrap[Never]]",
+            "None => 0",
+            Some(("MATCH_NON_EXHAUSTIVE", "None")),
+        ),
+        ("Opt[Via[Never]]", "None => 0", None),
+        ("Res[Via[i64], Never]", "Ok(_) => 0", None),
+    ] {
+        check(&format!("{declarations}\n{}", pick(ty, arms)), error);
+    }
+}

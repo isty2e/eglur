@@ -4,6 +4,9 @@ use std::rc::Rc;
 use super::source_enums::{SourceEnumDomain, SourceEnumDomains};
 use super::*;
 
+mod storage_summaries;
+use storage_summaries::StorageSummaries;
+
 /// Unclassified types are outside the bounded match analysis. A classified
 /// generic parameter, on the other hand, is possibly inhabited by definition.
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -34,6 +37,7 @@ impl PayloadDomain {
 pub(crate) struct MatchDomains {
     pub(crate) source_enums: SourceEnumDomains,
     possibilities: HashMap<(TypeId, StorageDepth), Possibility>,
+    summaries: StorageSummaries,
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -58,10 +62,7 @@ impl MatchDomains {
             return Ok((Possibility::Possible, false));
         }
         if analyze {
-            Ok((
-                self.possibility(signatures, facts, ty, StorageDepth::Open)?,
-                true,
-            ))
+            Ok((self.possibility(signatures, facts, ty)?, true))
         } else {
             Ok((Possibility::Unclassified, false))
         }
@@ -110,21 +111,31 @@ impl MatchDomains {
         {
             let some = signatures.types().substitution(*substitution)?[0];
             return Ok(PayloadDomain::Option {
-                some: self.possibility(signatures, facts, some, StorageDepth::Open)?,
+                some: self.possibility(signatures, facts, some)?,
             });
         }
         if let Some(domain) = self.source_enums.get(signatures, ty)? {
             return Ok(PayloadDomain::Source(domain));
         }
-        Ok(PayloadDomain::Value(self.possibility(
-            signatures,
-            facts,
-            ty,
-            StorageDepth::Open,
-        )?))
+        Ok(PayloadDomain::Value(
+            self.possibility(signatures, facts, ty)?,
+        ))
     }
 
     fn possibility(
+        &mut self,
+        signatures: &mut DeclarationSignatures,
+        facts: &InhabitanceFacts,
+        root: TypeId,
+    ) -> Result<Possibility, InhabitanceError> {
+        let prior = self.graph_possibility(signatures, facts, root, StorageDepth::Open)?;
+        if prior == Possibility::Unclassified {
+            return self.summaries.possibility(signatures, facts, root);
+        }
+        Ok(prior)
+    }
+
+    fn graph_possibility(
         &mut self,
         signatures: &mut DeclarationSignatures,
         facts: &InhabitanceFacts,
@@ -176,9 +187,8 @@ impl Possibility {
     }
 }
 
-// Nongeneric storage refers to existing type IDs. A path can specialize one
-// generic declaration. Further specialization is unsupported even for acyclic
-// declarations, so recursive applications cannot generate new instantiations.
+// This graph specializes at most one generic declaration on a path. Its cache
+// is kept separate from summaries, which are valid only at an open root.
 struct PayloadGraph<'a> {
     known: &'a HashMap<(TypeId, StorageDepth), Possibility>,
     ids: HashMap<(TypeId, StorageDepth), NodeId>,

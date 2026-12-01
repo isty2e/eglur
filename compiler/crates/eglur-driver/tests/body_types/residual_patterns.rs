@@ -149,6 +149,7 @@ fn a_changed_generic_argument_does_not_reuse_its_root_payload_fact() {
 
 #[test]
 fn ordinary_residuals_without_inhabitance_require_it_only_for_unsettled_heads() {
+    use super::generic_residuals::NESTED_FIELDS;
     use super::pattern_checks::pick;
     use eglur_driver::CompileDisposition::{Rejected, Succeeded, Unsupported};
     use eglur_driver::{CompileAttempt, ProgramMode};
@@ -163,6 +164,15 @@ fn ordinary_residuals_without_inhabitance_require_it_only_for_unsettled_heads() 
     let catalog = TrustedCatalog::first_slice().unwrap();
     for (ty, arms, expected, code) in [
         ("Opt[Never]", "_ => 0", Succeeded, None),
+        ("Opt[Outer[Never]]", "None => 0", Unsupported, None),
+        ("Res[Outer[i64], Never]", "_ => 1", Unsupported, None),
+        ("Opt[Outer[Never]]", "_ => 1", Succeeded, None),
+        (
+            "Opt[Outer[Never]]",
+            "Some(_) if 123 => 1, _ => 0",
+            Rejected,
+            Some("MATCH_GUARD_TYPE_MISMATCH"),
+        ),
         ("Opt[Never]", "None => 0", Unsupported, None),
         ("Opt[Never]", "Some(_) => 1", Unsupported, None),
         ("Opt[Never]", "Some(..) => false, _ => 0", Unsupported, None),
@@ -205,7 +215,7 @@ fn ordinary_residuals_without_inhabitance_require_it_only_for_unsettled_heads() 
             Some("MATCH_GUARD_TYPE_MISMATCH"),
         ),
     ] {
-        let mut s = session(&pick(ty, arms));
+        let mut s = session(&format!("{NESTED_FIELDS}\n{}", pick(ty, arms)));
         let analysis = s
             .resolve_for(ProgramMode::Executable, &profile, Some(&catalog))
             .unwrap();
