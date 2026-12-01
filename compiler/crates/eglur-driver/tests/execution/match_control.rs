@@ -1,6 +1,28 @@
 use super::*;
 
 #[test]
+fn exhaustive_u8_match_selects_the_arm_for_every_input() {
+    use std::fmt::Write;
+
+    let mut source = String::from("import std::test::emit!\nfn pick(x: u8) -> i64 = match x {\n");
+    for value in (u8::MIN..=u8::MAX).rev() {
+        writeln!(source, "  {value} => {},", 256 + u16::from(value)).unwrap();
+    }
+    source.push_str("}\nfn main!() -> Unit {\n");
+    for value in u8::MIN..=u8::MAX {
+        writeln!(source, "  emit!(to_str(pick({value})))").unwrap();
+    }
+    source.push_str("}\n");
+
+    let (program, catalog, profile) = compile_single(&source);
+    let result = completed(&program, &catalog, &profile);
+    let expected: Vec<_> = (256..512)
+        .map(|n| eglur_driver::RuntimeEvent::Emitted(n.to_string().into()))
+        .collect();
+    assert_eq!(result.events(), expected.as_slice());
+}
+
+#[test]
 fn a_constructor_miss_bypasses_even_a_guard_that_would_return_from_the_function() {
     for (args, number, selected) in [
         ("Some(1), true, false", "1", Some("selected")),

@@ -74,8 +74,15 @@ Rules:
 1. Scrutinee expression MUST be evaluated exactly once.
 2. Arms are tested in source order, top-to-bottom.
 3. The first arm whose pattern matches and whose guard (if present) evaluates to `true` is selected.
-4. Except for the valid zero-arm case in Rule 14, if no arm can match,
-   compilation MUST fail with `MATCH_NON_EXHAUSTIVE`.
+4. Except for the valid zero-arm case in Rule 14, compilation MUST fail with
+   `MATCH_NON_EXHAUSTIVE` if any possible scrutinee value is left uncovered.
+   For a fixed-width integer, `Nat`, or `PositiveNat`, unguarded integer
+   literal patterns MUST be recognized as exhaustive if they match every value
+   of the scrutinee type. Different spellings of the same value count once.
+   For a variant with a single payload of one of these types, the same rule
+   covers only that variant. For example, in a match on `Opt[u8]`, unguarded
+   `Some(0)` through `Some(255)` make a later `Some(_)` unreachable; they
+   leave `None` uncovered.
 5. All arm result expressions with a normal continuation MUST type-check to a
    single common result type (`MATCH_ARM_TYPE_MISMATCH` otherwise). An arm with
    no normal result edge does not select or widen that type; if every arm lacks
