@@ -3,7 +3,7 @@ use super::*;
 mod results;
 mod search;
 use results::BranchResults;
-use search::ArmSearch;
+pub(super) use search::ArmSearch;
 pub(super) use search::Coverage;
 pub(super) use search::MatchDomain;
 
@@ -428,7 +428,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             Outcome::Known(value) => {
                 frame.scrutinee_type = Some(value.ty);
                 frame.scrutinee_continuation = value.normal_continuation;
-                frame.search = self.match_domain(value.ty)?.map(ArmSearch::new);
+                frame.search = self.match_search(value.ty)?;
             }
             Outcome::Poisoned(found) => frame.poison.include(&found)?,
             Outcome::Unperformed | Outcome::NotApplicable => frame.unperformed = true,
@@ -454,7 +454,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             && frame
                 .search
                 .as_ref()
-                .is_none_or(|s| s.domain.uses_inhabitance())
+                .is_none_or(ArmSearch::uses_inhabitance)
         {
             let origin = self.pattern_origin(source, frame.expression.arms[0].pattern)?;
             if !self.recorder.require(
@@ -564,8 +564,24 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         }
         match pattern {
             Outcome::Known(pattern) => {
-                let pattern = pattern.for_search(&mut frame.strings, context.source.file())?;
+                let use_nested = frame
+                    .search
+                    .as_ref()
+                    .is_some_and(ArmSearch::checks_nested_option);
+                let pattern =
+                    pattern.for_search(&mut frame.strings, context.source.file(), use_nested)?;
                 self.install_match_bindings(module, arm.pattern)?;
+                if let Some(search) = &mut frame.search
+                    && let Some(leaf) = search.pending_leaf(&pattern)
+                {
+                    if self.recorder.supports(CompileCapability::Typecheck(
+                        TypecheckCapability::AnalyzeInhabitance,
+                    )) {
+                        search.check_leaf(self.match_payload_is_impossible(leaf)?);
+                    } else {
+                        frame.search = None;
+                    }
+                }
                 if let Some(search) = &mut frame.search {
                     entry = entry.strict(search.enter(arm, pattern));
                     constructors = search.whole_constructors();
@@ -692,7 +708,10 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                         .as_ref()
                         .is_some_and(ArmSearch::uncertain_entry) => {}
             Outcome::Known(value)
-                if frame.search.as_ref().is_some_and(ArmSearch::source_overlap) =>
+                if frame
+                    .search
+                    .as_ref()
+                    .is_some_and(ArmSearch::unresolved_overlap) =>
             {
                 // A possible arm with the established result type cannot change the join.
                 if frame.results.prefix() != Some(value.ty) {

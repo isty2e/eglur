@@ -92,7 +92,7 @@ fn residual_spelling_in_binding_roles_does_not_shadow_match_heads() {
         "fn f(input: Opt[i64]) -> i64 { let None = 3\nlet Some = 4\nyield match input { None => None, Some(v) => Some } }\n",
         "fn f(input: Opt[i64]) -> Opt[i64] = match input { None @ None => None, Some @ Some(_) => Some }\n",
         "fn f(None: i64) -> i64 = None\nfn g() -> i64 { let Ok = 4\nyield Ok }\n",
-        "fn f(input: Opt[Opt[i64]]) -> i64 = match input { Some(None) => 1, Some(Some(v)) => v, None => 0, _ => 2 }\n",
+        "fn f(input: Opt[Opt[i64]]) -> i64 = match input { Some(None) => 1, Some(Some(v)) => v, None => 0 }\n",
         "fn f(input: (Opt[i64], i64)) -> i64 = match input { ((None), n) => n, (Some(v), _) => v, _ => 0 }\n",
     ] {
         let mut session = session(source);

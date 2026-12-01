@@ -140,6 +140,38 @@ fn exhaustive_source_enum_checks_ownership_on_each_live_arm() {
 }
 
 #[test]
+fn nested_option_paths_do_not_share_outer_ownership_consumption() {
+    let source = |empty: &str| {
+        format!(
+            "fn f(x: Opt[Opt[i64]], r: Own[i64]) -> Unit = match x {{\n\
+         None => {{ drop_own move r }}, Some(Some(_)) => {{ drop_own move r }}, Some(None) => {empty} }}"
+        )
+    };
+    assert!(matches!(
+        attempt(&source("{ drop_own move r }"), None).1,
+        CompileAttempt::Succeeded(_)
+    ));
+    let failures = diagnostics(&source("()"));
+    assert_eq!(
+        failures.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(),
+        ["OWNERSHIP_PATH_UNBALANCED"]
+    );
+
+    // The guard consumes r only on Some(Some(_)); the two outer roles cannot express its fallthrough.
+    for empty in ["2", "{ drop_own move r\nyield 2 }"] {
+        let guarded = format!(
+            "fn f(x: Opt[Opt[i64]], r: Own[i64], flag: Bool) -> i64 = match x {{\n\
+            Some(Some(_)) if {{ drop_own move r\nyield flag }} => 1, Some(None) => {empty},\n\
+            Some(Some(_)) => 4, None => {{ drop_own move r\nyield 3 }} }}"
+        );
+        assert!(matches!(
+            attempt(&guarded, None).1,
+            CompileAttempt::Unsupported(_)
+        ));
+    }
+}
+
+#[test]
 fn poisoned_match_value_does_not_hide_independent_sibling_roots() {
     let source = "fn f(r: Opt[Own[i64]], x: Opt[i64]) -> Unit {\n\
         let ignored = match move r { Some(v) if take(move v) => { drop_own move v\nyield 0 } }\n\

@@ -31,8 +31,30 @@ impl PatternCheck<ValidatedLiteral<'_>> {
         self,
         strings: &mut MatchStrings,
         file: FileId,
+        use_nested: bool,
     ) -> Result<PatternCheck, BodyTypingError> {
-        let extent = match self.extent {
+        Ok(PatternCheck {
+            constructor: self.constructor,
+            extent: self.extent.for_search(strings, file)?,
+            requires_never: self.requires_never,
+            nested: match self.nested {
+                Some((head, extent)) if use_nested => {
+                    Some((head, extent.for_search(strings, file)?))
+                }
+                _ => None,
+            },
+            binding: self.binding,
+        })
+    }
+}
+
+impl PatternExtent<ValidatedLiteral<'_>> {
+    fn for_search(
+        self,
+        strings: &mut MatchStrings,
+        file: FileId,
+    ) -> Result<PatternExtent<LiteralHead>, BodyTypingError> {
+        Ok(match self {
             PatternExtent::All => PatternExtent::All,
             PatternExtent::Partial => PatternExtent::Partial,
             PatternExtent::ProductWithLiteralMiss => PatternExtent::ProductWithLiteralMiss,
@@ -59,11 +81,6 @@ impl PatternCheck<ValidatedLiteral<'_>> {
                     })
                 })
             }
-        };
-        Ok(PatternCheck {
-            constructor: self.constructor,
-            extent,
-            binding: self.binding,
         })
     }
 }
@@ -149,9 +166,15 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         .then(CarrierBindings::default);
         let mut pending = (pattern_id, expected);
         let mut continuations = Vec::new();
+        let never = self.signatures.types().never();
         loop {
             let mut plan =
                 self.prepare_match_pattern(context, pending.0, pending.1, owners.as_mut())?;
+            if pending.1 == never
+                && let PatternPlan::Complete(Outcome::Known(part)) = &mut plan
+            {
+                part.requires_never = true;
+            }
             loop {
                 match plan {
                     PatternPlan::Child {
@@ -575,9 +598,19 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 }
                 let mut cursor = PatternElementCursor::new(elements);
                 let Some((pattern, type_index)) = cursor.next(arity) else {
-                    return Ok(PatternPlan::Complete(Outcome::Known(
-                        PatternCheck::variant(contract.declaration, PatternCheck::irrefutable()),
-                    )));
+                    let mut pattern =
+                        PatternCheck::variant(contract.declaration, PatternCheck::irrefutable());
+                    if let Some(carrier) = self.failure_carrier(expected)?
+                        && let Some([present, absent]) = self.match_variant_universe(expected)?
+                    {
+                        let never = self.signatures.types().never();
+                        pattern.requires_never = match pattern.constructor.as_ref() {
+                            Some(v) if v == present => carrier.payload == never,
+                            Some(v) if v == absent => carrier.error == Some(never),
+                            _ => false,
+                        };
+                    }
+                    return Ok(PatternPlan::Complete(Outcome::Known(pattern)));
                 };
                 let types = self.pattern_constructor_prefix(&contract.declaration, explicit)?;
                 let child_type = self
@@ -745,10 +778,10 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         )
     }
 
-    pub(in super::super) fn match_domain(
+    pub(in super::super) fn match_search(
         &mut self,
         scrutinee: TypeId,
-    ) -> Result<Option<branching::MatchDomain>, BodyFlow> {
+    ) -> Result<Option<branching::ArmSearch>, BodyFlow> {
         let payloads = match self.signatures.types().ownership_root(scrutinee)? {
             Some(crate::OwnershipRoot::Optional { payload }) => Some([Some(payload), None]),
             Some(crate::OwnershipRoot::Result { payload, error }) => {
@@ -771,12 +804,27 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             }
         }
 
-        let roles = self
-            .match_variant_universe(scrutinee)?
-            .map(|roles| roles.map(Clone::clone));
+        let roles = self.match_variant_universe(scrutinee)?;
+        if let Some(roles) = roles
+            && let Some(FailureCarrier {
+                family: FailureFamily::Opt,
+                payload: inner,
+                ..
+            }) = self.failure_carrier(scrutinee)?
+            && let Some(FailureCarrier {
+                family: FailureFamily::Opt,
+                payload: leaf,
+                ..
+            }) = self.failure_carrier(inner)?
+        {
+            return Ok(Some(branching::ArmSearch::nested_option(
+                roles.map(Clone::clone),
+                leaf,
+            )));
+        }
         let domain = if roles.is_some() || payloads.is_some() {
             branching::MatchDomain::Intrinsic {
-                roles,
+                roles: roles.map(|roles| roles.map(Clone::clone)),
                 impossible,
                 carrier: payloads.is_some(),
             }
@@ -794,7 +842,31 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         } else {
             branching::MatchDomain::Open
         };
-        Ok(Some(domain))
+        Ok(Some(branching::ArmSearch::new(domain)))
+    }
+
+    pub(in super::super) fn match_payload_is_impossible(
+        &mut self,
+        ty: TypeId,
+    ) -> Result<Option<bool>, BodyFlow> {
+        let kind = self.signatures.types().kind(ty)?;
+        if let Some(fact) = Inhabitance::terminal(kind) {
+            return Ok(Some(fact == Inhabitance::Uninhabited));
+        }
+        if matches!(
+            kind,
+            TypeKind::Nominal {
+                head: NominalHead::Intrinsic(IntrinsicNominal::Opt),
+                ..
+            }
+        ) {
+            return Ok(Some(false)); // None is a witness at every instantiation.
+        }
+        // Use the same closed source-enum domain as an independent match on this payload.
+        Ok(self
+            .source_enum_domains
+            .get(self.signatures, ty)?
+            .map(|domain| domain.possible() == 0))
     }
 
     pub(in super::super) fn validate_match_coverage(

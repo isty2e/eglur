@@ -21,7 +21,7 @@ pub enum Inhabitance {
 }
 
 impl Inhabitance {
-    fn terminal(kind: &TypeKind) -> Option<Self> {
+    pub(crate) fn terminal(kind: &TypeKind) -> Option<Self> {
         match kind {
             TypeKind::Never => Some(Self::Uninhabited),
             TypeKind::Primitive(_) | TypeKind::Callable { .. } => Some(Self::Inhabited),

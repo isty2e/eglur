@@ -554,6 +554,9 @@ struct ConstructorTarget {
 struct PatternCheck<L = LiteralHead> {
     constructor: Option<CanonicalTarget>,
     extent: PatternExtent<L>,
+    // A unary payload can retain its own head even when its outer extent is partial.
+    nested: Option<(CanonicalTarget, PatternExtent<L>)>,
+    requires_never: bool,
     binding: Option<RootPatternBinding>,
 }
 
@@ -607,6 +610,8 @@ impl<L> PatternCheck<L> {
         Self {
             constructor: None,
             extent,
+            nested: None,
+            requires_never: false,
             binding: None,
         }
     }
@@ -639,6 +644,7 @@ impl<L> PatternCheck<L> {
                     PatternExtent::Literal(_) | PatternExtent::ProductWithLiteralMiss
                 )
         };
+        let requires_never = self.requires_never || other.requires_never;
         *self = if self.is_irrefutable() && other.is_irrefutable() {
             Self::irrefutable()
         } else if has_miss(self) || has_miss(&other) {
@@ -646,16 +652,19 @@ impl<L> PatternCheck<L> {
         } else {
             Self::partial()
         };
+        self.requires_never = requires_never;
     }
 
     fn variant(declaration: CanonicalTarget, payload: Self) -> Self {
+        let (extent, nested) = match payload.constructor {
+            Some(inner) => (PatternExtent::Partial, Some((inner, payload.extent))),
+            None => (payload.extent, None),
+        };
         Self {
             constructor: Some(declaration),
-            extent: if payload.constructor.is_none() {
-                payload.extent
-            } else {
-                PatternExtent::Partial
-            },
+            extent,
+            nested,
+            requires_never: payload.requires_never,
             binding: match payload.binding {
                 Some(RootPatternBinding::Whole(id)) => Some(RootPatternBinding::Payload(id)),
                 _ => None,

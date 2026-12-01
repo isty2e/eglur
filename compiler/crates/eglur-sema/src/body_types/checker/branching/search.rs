@@ -1,5 +1,8 @@
 use super::*;
 
+mod nested_option;
+use nested_option::NestedOptionCoverage;
+
 pub(in super::super) enum Coverage {
     Exhaustive,
     Unreachable(PatternId),
@@ -377,6 +380,16 @@ enum HeadMatch {
     All,
 }
 
+impl From<PatternExtent<LiteralHead>> for HeadMatch {
+    fn from(extent: PatternExtent<LiteralHead>) -> Self {
+        match extent {
+            PatternExtent::All => Self::All,
+            PatternExtent::Literal(literal) => Self::Literal(literal),
+            PatternExtent::ProductWithLiteralMiss | PatternExtent::Partial => Self::Opaque,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Remainder {
     Empty,
@@ -424,30 +437,69 @@ impl RemainingInputs {
     }
 }
 
-pub(super) struct ArmSearch {
-    pub(super) domain: MatchDomain,
-    coverage: CoveragePrefix,
+enum SearchCoverage {
+    Flat(MatchDomain, CoveragePrefix),
+    NestedOption(NestedOptionCoverage),
+}
+
+pub(in super::super) struct ArmSearch {
+    coverage: SearchCoverage,
     all_patterns_checked: bool,
-    remaining: [RemainingInputs; 2],
-    matched: [HeadMatch; 2],
+    remaining: [RemainingInputs; 3],
+    matched: [HeadMatch; 3],
     uncertain_entry: bool,
-    source_overlap: bool,
+    unresolved_overlap: bool,
 }
 
 impl ArmSearch {
-    pub(super) fn new(domain: MatchDomain) -> Self {
+    pub(in super::super) fn new(domain: MatchDomain) -> Self {
         let [first, second] = domain.impossible_roles();
+        let empty = [first, second || domain.roles().is_none(), true];
+        let prefix = CoveragePrefix::new(&domain);
+        Self::with_rows(SearchCoverage::Flat(domain, prefix), empty)
+    }
+
+    pub(in super::super) fn nested_option(roles: [CanonicalTarget; 2], leaf: TypeId) -> Self {
+        Self::with_rows(
+            SearchCoverage::NestedOption(NestedOptionCoverage::new(roles, leaf)),
+            [false; 3],
+        )
+    }
+
+    fn with_rows(coverage: SearchCoverage, empty: [bool; 3]) -> Self {
         Self {
-            coverage: CoveragePrefix::new(&domain),
+            coverage,
             all_patterns_checked: true,
-            remaining: [
-                RemainingInputs::new(first),
-                RemainingInputs::new(second || domain.roles().is_none()),
-            ],
-            domain,
-            matched: [HeadMatch::Miss; 2],
+            remaining: empty.map(RemainingInputs::new),
+            matched: [HeadMatch::Miss; 3],
             uncertain_entry: false,
-            source_overlap: false,
+            unresolved_overlap: false,
+        }
+    }
+
+    pub(super) fn checks_nested_option(&self) -> bool {
+        matches!(self.coverage, SearchCoverage::NestedOption(_))
+    }
+
+    pub(super) fn uses_inhabitance(&self) -> bool {
+        match &self.coverage {
+            SearchCoverage::Flat(domain, _) => domain.uses_inhabitance(),
+            SearchCoverage::NestedOption(nested) => nested.leaf_checked(),
+        }
+    }
+
+    pub(super) fn pending_leaf(&self, pattern: &PatternCheck) -> Option<TypeId> {
+        match &self.coverage {
+            SearchCoverage::NestedOption(nested) if pattern.nested.is_some() => {
+                nested.pending_leaf()
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn check_leaf(&mut self, impossible: Option<bool>) {
+        if let SearchCoverage::NestedOption(nested) = &mut self.coverage {
+            nested.check_leaf(impossible, &mut self.remaining);
         }
     }
 
@@ -457,9 +509,9 @@ impl ArmSearch {
     }
 
     fn clear_matches(&mut self) {
-        self.matched = [HeadMatch::Miss; 2];
+        self.matched = [HeadMatch::Miss; 3];
         self.uncertain_entry = false;
-        self.source_overlap = false;
+        self.unresolved_overlap = false;
     }
 
     pub(super) fn enter(
@@ -467,30 +519,28 @@ impl ArmSearch {
         arm: &eglur_hir::MatchArm,
         pattern: PatternCheck,
     ) -> NormalContinuation {
-        self.matched = std::array::from_fn(|i| {
-            let head = match (self.domain.roles(), &pattern.constructor) {
-                (Some(roles), Some(v)) if *v != roles[i] => HeadMatch::Miss,
-                (None, Some(_)) => HeadMatch::Opaque,
-                _ => match pattern.extent {
-                    PatternExtent::All => HeadMatch::All,
-                    PatternExtent::Literal(literal) => HeadMatch::Literal(literal),
-                    PatternExtent::ProductWithLiteralMiss | PatternExtent::Partial => {
-                        HeadMatch::Opaque
-                    }
-                },
-            };
-            self.remaining[i].intersect(head)
-        });
-        self.source_overlap = self.coverage.source_entry_uncertain(&self.domain, &pattern);
-        let shadowed_by_prefix =
-            self.coverage
-                .observe(&self.domain, arm, pattern, self.source_overlap);
+        let (heads, shadowed_by_prefix, overlap) = match &mut self.coverage {
+            SearchCoverage::Flat(domain, prefix) => {
+                let head = |i| match (domain.roles(), &pattern.constructor) {
+                    (Some(roles), Some(v)) if *v != roles[i] => HeadMatch::Miss,
+                    (None, Some(_)) => HeadMatch::Opaque,
+                    _ => pattern.extent.into(),
+                };
+                let heads = [head(0), head(1), HeadMatch::Miss];
+                let overlap = prefix.source_entry_uncertain(domain, &pattern);
+                let shadowed = prefix.observe(domain, arm, pattern, overlap);
+                (heads, shadowed, overlap)
+            }
+            SearchCoverage::NestedOption(nested) => nested.observe(arm, &pattern),
+        };
+        self.matched = std::array::from_fn(|i| self.remaining[i].intersect(heads[i]));
+        self.unresolved_overlap = overlap;
         if shadowed_by_prefix {
             // A guard in a shadowed arm cannot stop the search for later arms.
             self.clear_matches();
             return NormalContinuation::Absent;
         }
-        let can_enter = self.matched != [HeadMatch::Miss; 2];
+        let can_enter = self.matched != [HeadMatch::Miss; 3];
         self.uncertain_entry = can_enter
             && self
                 .matched
@@ -507,11 +557,17 @@ impl ArmSearch {
     }
 
     pub(super) fn whole_constructors(&self) -> Option<ConstructorSet> {
-        self.domain.roles()?;
-        self.matched
+        let heads = match &self.coverage {
+            SearchCoverage::Flat(domain, _) => {
+                domain.roles()?;
+                [self.matched[0], self.matched[1]]
+            }
+            SearchCoverage::NestedOption(nested) => nested.outer_heads(self.matched)?,
+        };
+        heads
             .iter()
             .all(|head| matches!(head, HeadMatch::Miss | HeadMatch::All))
-            .then(|| ConstructorSet(self.matched.map(|head| head == HeadMatch::All)))
+            .then(|| ConstructorSet(heads.map(|head| head == HeadMatch::All)))
     }
 
     pub(super) fn keep_misses(&mut self) {
@@ -533,13 +589,15 @@ impl ArmSearch {
         self.uncertain_entry
     }
 
-    pub(super) fn source_overlap(&self) -> bool {
-        self.source_overlap
+    pub(super) fn unresolved_overlap(&self) -> bool {
+        self.unresolved_overlap
     }
 
     pub(super) fn finish(self) -> Option<CheckedMatchPatterns> {
-        self.all_patterns_checked
-            .then(|| self.coverage.finish(&self.domain))
+        self.all_patterns_checked.then(|| match self.coverage {
+            SearchCoverage::Flat(domain, prefix) => prefix.finish(&domain),
+            SearchCoverage::NestedOption(nested) => nested.finish(),
+        })
     }
 }
 

@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn nested_option_match_executes_the_selected_constructor_path() {
+    let source = r#"
+import std::test::emit!
+type Layers = Opt[Opt[i64]]
+fn pick(x: Layers, flag: Bool) -> i64 = match x {
+  Some(Some(n)) if flag => n,
+  Some(None) => 1,
+  None => 0,
+  Some(Some(_)) => 2,
+}
+fn main!() -> Unit {
+  emit!(to_str(pick(None, true)))
+  emit!(to_str(pick(Some(None), true)))
+  emit!(to_str(pick(Some(Some(42)), true)))
+  emit!(to_str(pick(Some(Some(42)), false)))
+}
+"#;
+    let (program, catalog, profile) = compile_single(source);
+    let result = completed(&program, &catalog, &profile);
+    assert_eq!(
+        result.events(),
+        ["0", "1", "42", "2"].map(|s| eglur_driver::RuntimeEvent::Emitted(s.into()))
+    );
+}
+
+#[test]
 fn exhaustive_source_enum_match_selects_by_variant_and_guard() {
     let source = r#"
 import std::test::emit!
