@@ -14,7 +14,7 @@ pub(super) struct CheckedMatchPatterns {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum HeadCoverage {
-    Repeated,
+    AlreadyCovered,
     Whole,
     Partial,
     Opaque,
@@ -56,7 +56,7 @@ impl LiteralValues {
             PatternValue::String(s) => (self.strings.insert(s), false),
         };
         if !added {
-            HeadCoverage::Repeated
+            HeadCoverage::AlreadyCovered
         } else if literal.exact_domain && full {
             HeadCoverage::Whole
         } else {
@@ -65,102 +65,121 @@ impl LiteralValues {
     }
 }
 
-#[derive(Default)]
-struct UnconditionalHeads<'a> {
-    literals: BTreeMap<Option<&'a CanonicalTarget>, LiteralValues>,
+enum CoveredValues {
+    Open(LiteralValues),
+    Whole,
 }
 
-impl<'a> UnconditionalHeads<'a> {
-    fn observe(&mut self, pattern: &'a PatternCheck, guarded: bool) -> HeadCoverage {
-        match pattern.extent {
-            PatternExtent::Literal(literal) => {
-                let key = pattern.constructor.as_ref();
-                if guarded {
-                    return if self
-                        .literals
-                        .get(&key)
-                        .is_some_and(|values| values.contains(literal.value))
-                    {
-                        HeadCoverage::Repeated
-                    } else {
-                        HeadCoverage::Partial
-                    };
-                }
-
-                self.literals.entry(key).or_default().insert(literal)
-            }
-            _ if guarded => HeadCoverage::Partial,
-            PatternExtent::All => HeadCoverage::Whole,
-            PatternExtent::Partial => HeadCoverage::Opaque,
-        }
+impl Default for CoveredValues {
+    fn default() -> Self {
+        Self::Open(LiteralValues::default())
     }
 }
 
-impl MatchDomain {
-    pub(super) fn check_patterns(
-        &self,
-        arms: &[eglur_hir::MatchArm],
-        patterns: &[PatternCheck],
-    ) -> CheckedMatchPatterns {
-        assert_eq!(arms.len(), patterns.len(), "all arms passed pattern typing");
-        let impossible = self.impossible;
-        let universe = self.constructors.as_ref().map(|roles| roles.each_ref());
-        let mut carrier_arms =
-            (self.carrier && universe.is_some()).then(|| Vec::with_capacity(arms.len()));
-        let mut total = universe.is_some() && impossible == [true, true];
-        let mut variants = BTreeSet::new();
-        if let Some(roles) = universe {
-            for (role, impossible) in roles.into_iter().zip(impossible) {
+impl CoveredValues {
+    fn observe(&mut self, extent: PatternExtent<LiteralHead>, guarded: bool) -> HeadCoverage {
+        let Self::Open(values) = self else {
+            return HeadCoverage::AlreadyCovered;
+        };
+        let head = match extent {
+            PatternExtent::Literal(literal) if guarded && values.contains(literal.value) => {
+                HeadCoverage::AlreadyCovered
+            }
+            _ if guarded => HeadCoverage::Partial,
+            PatternExtent::Literal(literal) => values.insert(literal),
+            PatternExtent::All => HeadCoverage::Whole,
+            PatternExtent::Partial => HeadCoverage::Opaque,
+        };
+        if head == HeadCoverage::Whole {
+            *self = Self::Whole;
+        }
+        head
+    }
+}
+
+struct CoveragePrefix {
+    bare: CoveredValues,
+    variants: BTreeMap<CanonicalTarget, CoveredValues>,
+    total: bool,
+    known_scalar_remainder: bool,
+    first_unreachable: Option<PatternId>,
+    carriers: Option<Vec<CarrierArm>>,
+}
+
+impl CoveragePrefix {
+    fn new(domain: &MatchDomain) -> Self {
+        let mut variants = BTreeMap::new();
+        if let Some(roles) = &domain.constructors {
+            for (role, impossible) in roles.iter().zip(domain.impossible) {
                 if impossible {
-                    variants.insert(role.clone());
+                    variants.insert(role.clone(), CoveredValues::Whole);
                 }
+            }
+        }
+        Self {
+            bare: CoveredValues::default(),
+            variants,
+            total: domain.constructors.is_some() && domain.impossible == [true, true],
+            known_scalar_remainder: domain.known_literal_domain,
+            first_unreachable: None,
+            carriers: (domain.carrier && domain.constructors.is_some()).then(Vec::new),
+        }
+    }
+
+    fn covers_variant(&self, variant: &CanonicalTarget) -> bool {
+        matches!(self.variants.get(variant), Some(CoveredValues::Whole))
+    }
+
+    fn observe(
+        &mut self,
+        domain: &MatchDomain,
+        arm: &eglur_hir::MatchArm,
+        pattern: PatternCheck,
+    ) -> bool {
+        let roles = domain.constructors.as_ref();
+        if let (Some(roles), Some(facts)) = (roles, &mut self.carriers) {
+            let present_covered =
+                matches!(self.variants.get(&roles[0]), Some(CoveredValues::Whole));
+            if let Some(fact) = pattern.carrier_arm(roles.each_ref(), present_covered) {
+                facts.push(fact);
+            } else {
+                self.carriers = None;
             }
         }
 
-        let mut heads = UnconditionalHeads::default();
-        let mut known_scalar_remainder = self.known_literal_domain;
-        let mut first_unreachable = None;
-        for (arm, pattern) in arms.iter().zip(patterns) {
-            let constructor = pattern.constructor.as_ref();
-            let head = heads.observe(pattern, arm.guard.is_some());
-            if total
-                || constructor.is_some_and(|v| variants.contains(v))
-                || head == HeadCoverage::Repeated
-            {
-                first_unreachable.get_or_insert(arm.pattern);
-            }
-            if let (Some(roles), Some(facts)) = (universe, &mut carrier_arms) {
-                if let Some(fact) = pattern.carrier_arm(roles, &variants) {
-                    facts.push(fact);
-                } else {
-                    carrier_arms = None;
-                }
-            }
-            match head {
-                HeadCoverage::Whole => {
-                    if let Some(variant) = constructor {
-                        variants.insert(variant.clone());
-                        total |= universe
-                            .is_some_and(|roles| roles.into_iter().all(|v| variants.contains(v)));
-                    } else {
-                        total = true;
-                    }
-                }
-                HeadCoverage::Opaque => known_scalar_remainder = false,
-                HeadCoverage::Repeated | HeadCoverage::Partial => {}
-            }
+        let bare = pattern.constructor.is_none();
+        let values = match pattern.constructor {
+            Some(variant) => self.variants.entry(variant).or_default(),
+            None => &mut self.bare,
+        };
+        let head = values.observe(pattern.extent, arm.guard.is_some());
+        let shadowed = self.total || head == HeadCoverage::AlreadyCovered;
+        if shadowed {
+            self.first_unreachable.get_or_insert(arm.pattern);
         }
-        let coverage = if let Some(pattern) = first_unreachable {
+        match head {
+            HeadCoverage::Whole => {
+                self.total |=
+                    bare || roles.is_some_and(|rs| rs.iter().all(|v| self.covers_variant(v)));
+            }
+            HeadCoverage::Opaque => self.known_scalar_remainder = false,
+            HeadCoverage::AlreadyCovered | HeadCoverage::Partial => {}
+        }
+        shadowed
+    }
+
+    fn finish(self, domain: &MatchDomain) -> CheckedMatchPatterns {
+        let coverage = if let Some(pattern) = self.first_unreachable {
             Coverage::Unreachable(pattern)
-        } else if total {
+        } else if self.total {
             Coverage::Exhaustive
-        } else if universe.is_some() || known_scalar_remainder {
+        } else if domain.constructors.is_some() || self.known_scalar_remainder {
             Coverage::NonExhaustive
         } else {
             Coverage::Unknown
         };
         CheckedMatchPatterns {
-            carriers: carrier_arms,
+            carriers: self.carriers,
             coverage,
         }
     }
@@ -231,6 +250,8 @@ impl RemainingInputs {
 
 pub(super) struct ArmSearch {
     pub(super) domain: MatchDomain,
+    coverage: CoveragePrefix,
+    all_patterns_checked: bool,
     remaining: [RemainingInputs; 2],
     matched: [HeadMatch; 2],
     uncertain_entry: bool,
@@ -240,6 +261,8 @@ impl ArmSearch {
     pub(super) fn new(domain: MatchDomain) -> Self {
         let [first, second] = domain.impossible;
         Self {
+            coverage: CoveragePrefix::new(&domain),
+            all_patterns_checked: true,
             remaining: [
                 RemainingInputs::new(first),
                 RemainingInputs::new(second || domain.constructors.is_none()),
@@ -251,11 +274,20 @@ impl ArmSearch {
     }
 
     pub(super) fn skip_unchecked_pattern(&mut self) {
+        self.all_patterns_checked = false;
+        self.clear_matches();
+    }
+
+    fn clear_matches(&mut self) {
         self.matched = [HeadMatch::Miss; 2];
         self.uncertain_entry = false;
     }
 
-    pub(super) fn enter(&mut self, pattern: &PatternCheck) -> NormalContinuation {
+    pub(super) fn enter(
+        &mut self,
+        arm: &eglur_hir::MatchArm,
+        pattern: PatternCheck,
+    ) -> NormalContinuation {
         self.matched = std::array::from_fn(|i| {
             let head = match (&self.domain.constructors, &pattern.constructor) {
                 (Some(roles), Some(v)) if *v != roles[i] => HeadMatch::Miss,
@@ -268,6 +300,12 @@ impl ArmSearch {
             };
             self.remaining[i].intersect(head)
         });
+        let shadowed_by_prefix = self.coverage.observe(&self.domain, arm, pattern);
+        if shadowed_by_prefix {
+            // A guard in a shadowed arm cannot stop the search for later arms.
+            self.clear_matches();
+            return NormalContinuation::Absent;
+        }
         let can_enter = self.matched != [HeadMatch::Miss; 2];
         self.uncertain_entry = can_enter
             && self
@@ -310,6 +348,11 @@ impl ArmSearch {
     pub(super) fn uncertain_entry(&self) -> bool {
         self.uncertain_entry
     }
+
+    pub(super) fn finish(self) -> Option<CheckedMatchPatterns> {
+        self.all_patterns_checked
+            .then(|| self.coverage.finish(&self.domain))
+    }
 }
 
 #[cfg(test)]
@@ -328,10 +371,10 @@ mod tests {
                 }))
             })
             .collect();
-        let mut heads = UnconditionalHeads::default();
+        let mut head = CoveredValues::default();
         for pattern in &patterns {
-            assert!(heads.observe(pattern, false) == HeadCoverage::Partial);
+            assert!(head.observe(pattern.extent, false) == HeadCoverage::Partial);
         }
-        assert!(heads.observe(&patterns[0], true) == HeadCoverage::Repeated);
+        assert!(head.observe(patterns[0].extent, true) == HeadCoverage::AlreadyCovered);
     }
 }

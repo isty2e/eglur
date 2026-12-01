@@ -87,6 +87,41 @@ fn duplicate_integer_payloads_do_not_mask_consumption_in_a_guard() {
 }
 
 #[test]
+fn shadowed_enum_arm_preserves_nested_carrier_validation() {
+    for (guard, code, site) in [("true", GAP, "Some(v)"), ("take(move v)", GUARD, "move v")] {
+        let source = format!(
+            "enum Tag {{ Byte(u8)\nEnd }}\n\
+             fn f(tag: Tag, r: Opt[Own[i64]]) -> i64 = match tag {{\n\
+             Tag::Byte(0) => {{ drop_own move r\nyield 0 }},\n\
+             Tag::Byte(0) => match move r {{ Some(v) if {guard} => {{ drop_own move v\nyield 1 }} }},\n\
+             _ => {{ drop_own move r\nyield 2 }} }}"
+        );
+        assert_eq!(diagnostics(&source), [(code.into(), site.into())]);
+    }
+}
+
+#[test]
+fn only_reachable_enum_arms_must_balance_outer_ownership() {
+    let choose = |guard: &str| {
+        format!(
+            "enum Tag {{ Byte(u8)\nEnd }}\n\
+         fn f(tag: Tag, r: Own[i64], flag: Bool) -> Unit = match tag {{\n\
+         Tag::Byte(0){guard} => {{ drop_own move r }}, Tag::Byte(0_0) => (),\n\
+         _ => {{ drop_own move r }} }}"
+        )
+    };
+    assert_eq!(
+        diagnostics(&choose("")),
+        [(DEAD.into(), "Tag::Byte(0_0)".into())]
+    );
+    let guarded = diagnostics(&choose(" if flag"));
+    assert_eq!(
+        guarded.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(),
+        ["OWNERSHIP_PATH_UNBALANCED"]
+    );
+}
+
+#[test]
 fn poisoned_match_value_does_not_hide_independent_sibling_roots() {
     let source = "fn f(r: Opt[Own[i64]], x: Opt[i64]) -> Unit {\n\
         let ignored = match move r { Some(v) if take(move v) => { drop_own move v\nyield 0 } }\n\

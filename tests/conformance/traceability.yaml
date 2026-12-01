@@ -1352,7 +1352,7 @@ coverage:
     asserted_in:
       - id: core-conditionals
         file: core/conditionals.yaml
-        test_ids: [CFL-all-some-payload-values-make-a-later-some-arm-unreachable, CFL-duplicate-literal-match-arm-is-compile-error, CFL-equal-decoded-strings-shadow-later-arms, CFL-explicit-impossible-payload-arm-is-unreachable, CFL-repeated-boolean-payload-is-unreachable-in-a-wider-error-type, CFL-shadowed-variant-match-arm-is-compile-error, CFL-unreachable-match-arm-is-compile-error]
+        test_ids: [CFL-all-some-payload-values-make-a-later-some-arm-unreachable, CFL-duplicate-literal-match-arm-is-compile-error, CFL-equal-decoded-strings-shadow-later-arms, CFL-explicit-impossible-payload-arm-is-unreachable, CFL-repeated-boolean-payload-is-unreachable-in-a-wider-error-type, CFL-shadowed-enum-payload-does-not-select-result-type, CFL-shadowed-variant-match-arm-is-compile-error, CFL-unreachable-match-arm-is-compile-error]
     mentioned_only_in: []
   - code: MEMBER_NOT_FOUND
     severity: error

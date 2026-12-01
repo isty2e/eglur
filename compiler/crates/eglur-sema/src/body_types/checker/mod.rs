@@ -653,14 +653,14 @@ impl<L> PatternCheck<L> {
     fn carrier_arm(
         &self,
         [present, absent]: [&CanonicalTarget; 2],
-        covered: &BTreeSet<CanonicalTarget>,
+        present_covered: bool,
     ) -> Option<CarrierArm> {
         let target = self.constructor.as_ref();
         if !self.is_irrefutable() && target != Some(present) && target != Some(absent) {
             return None;
         }
         let may_select_present =
-            !covered.contains(present) && (self.is_irrefutable() || target == Some(present));
+            !present_covered && (self.is_irrefutable() || target == Some(present));
         let binding = match self.binding {
             Some(RootPatternBinding::Whole(id)) => Some(id),
             Some(RootPatternBinding::Payload(id)) if target == Some(present) => Some(id),
