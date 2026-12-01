@@ -94,7 +94,7 @@ fn match_sources_complete_only_the_final_union_after_all_arms() {
                 checker.check_all().unwrap();
                 let inputs = match mode {
                     "healthy" => 0,
-                    "mismatch" => count - 1,
+                    "mismatch" => 1,
                     _ => count,
                 };
                 assert_eq!(

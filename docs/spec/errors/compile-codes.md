@@ -1692,6 +1692,9 @@ Data contract summary:
 2. `right_type`: the canonical type of the earliest later arm that cannot join
    it.
 
+The primary span MUST identify the result expression of the arm that supplies
+`right_type`.
+
 
 ### `PATTERN_TYPE_MISMATCH`
 

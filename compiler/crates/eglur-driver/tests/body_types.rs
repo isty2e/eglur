@@ -13,6 +13,9 @@ use eglur_sema::{
 #[path = "body_types/application.rs"]
 mod application;
 
+#[path = "body_types/branch_results.rs"]
+mod branch_results;
+
 #[path = "body_types/branch_traversal.rs"]
 mod branch_traversal;
 
@@ -36,6 +39,9 @@ mod invocation_traversal;
 
 #[path = "body_types/inference_inputs.rs"]
 mod inference_inputs;
+
+#[path = "body_types/integer_patterns.rs"]
+mod integer_patterns;
 
 #[path = "body_types/numeric_traversal.rs"]
 mod numeric_traversal;

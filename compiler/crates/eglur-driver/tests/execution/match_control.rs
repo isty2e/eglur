@@ -1,6 +1,28 @@
 use super::*;
 
 #[test]
+fn exhaustive_u8_match_selects_the_arm_for_every_input() {
+    use std::fmt::Write;
+
+    let mut source = String::from("import std::test::emit!\nfn pick(x: u8) -> i64 = match x {\n");
+    for value in (u8::MIN..=u8::MAX).rev() {
+        writeln!(source, "  {value} => {},", 256 + u16::from(value)).unwrap();
+    }
+    source.push_str("}\nfn main!() -> Unit {\n");
+    for value in u8::MIN..=u8::MAX {
+        writeln!(source, "  emit!(to_str(pick({value})))").unwrap();
+    }
+    source.push_str("}\n");
+
+    let (program, catalog, profile) = compile_single(&source);
+    let result = completed(&program, &catalog, &profile);
+    let expected: Vec<_> = (256..512)
+        .map(|n| eglur_driver::RuntimeEvent::Emitted(n.to_string().into()))
+        .collect();
+    assert_eq!(result.events(), expected.as_slice());
+}
+
+#[test]
 fn a_constructor_miss_bypasses_even_a_guard_that_would_return_from_the_function() {
     for (args, number, selected) in [
         ("Some(1), true, false", "1", Some("selected")),
@@ -21,6 +43,29 @@ fn a_constructor_miss_bypasses_even_a_guard_that_would_return_from_the_function(
         assert_eq!(ok_str(result.value()), number);
         let events = selected.map(|label| eglur_driver::RuntimeEvent::Emitted(label.into()));
         assert_eq!(result.events(), events.as_slice());
+    }
+}
+
+#[test]
+fn a_stopping_integer_guard_exits_for_its_value_only() {
+    for (input, expected) in [
+        ("Some(0)", "7"),
+        ("Some(1)", "11"),
+        ("Some(2)", "12"),
+        ("None", "9"),
+    ] {
+        let source = format!(
+            "fn test(n: i64) -> Bool = true\n\
+             fn choose(x: Opt[i64]) -> i64 = match x {{\n\
+               None => 9, Some(0) if test({{ return 7 }}) => 8, Some(0) => false,\n\
+               Some(1) => 11, Some(_) => 12 }}\n\
+             fn main!() -> Res[Str, Str] = Ok(to_str(choose({input})))\n"
+        );
+        let (program, catalog, profile) = compile_single(&source);
+        assert_eq!(
+            ok_str(completed(&program, &catalog, &profile).value()),
+            expected
+        );
     }
 }
 

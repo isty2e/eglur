@@ -1,0 +1,344 @@
+use super::session;
+use eglur_driver::{CompileAttempt, ProgramMode, SupportProfile, TrustedCatalog};
+
+const UNREACHABLE: &str = "MATCH_UNREACHABLE_ARM";
+
+fn check(source: &str, expected: Option<(&str, &str)>) {
+    let mut session = session(source);
+    let catalog = TrustedCatalog::first_slice().unwrap();
+    session
+        .resolve_for(
+            ProgramMode::Executable,
+            &SupportProfile::semantic_core_v1(),
+            Some(&catalog),
+        )
+        .unwrap();
+    let attempt = CompileAttempt::finalize(session.seal(None).unwrap(), None).unwrap();
+    let Some((code, last_site)) = expected else {
+        assert!(
+            matches!(attempt, CompileAttempt::Succeeded(_)),
+            "{source}\n{}",
+            attempt.render_human()
+        );
+        return;
+    };
+    let CompileAttempt::Rejected(rejected) = attempt else {
+        panic!(
+            "expected rejection, got {:?}: {source}",
+            attempt.disposition()
+        );
+    };
+    let [diagnostic] = rejected.errors().diagnostics() else {
+        panic!("{source}\n{:?}", rejected.errors());
+    };
+    assert_eq!(diagnostic.code().as_str(), code, "{source}");
+    let span = diagnostic
+        .primary_span()
+        .as_source()
+        .unwrap()
+        .file_span()
+        .range();
+    let site = &source[span.start().as_usize()..span.end().as_usize()];
+    assert_eq!(site.trim(), last_site, "{source}");
+    assert_eq!(
+        span.start().as_usize() + site.len() - site.trim_start().len(),
+        source.rfind(last_site).unwrap(),
+        "{source}"
+    );
+}
+
+fn program(ty: &str, value: &str, arms: &str) -> String {
+    format!("fn main!() -> Unit {{ let x: {ty} = {value}\n_ = match x {{ {arms}, _ => 0 }} }}\n")
+}
+
+#[test]
+fn rejects_the_later_arm_in_the_conformance_fixture() {
+    let suite: serde_yaml::Value = serde_yaml::from_str(include_str!(
+        "../../../../../tests/conformance/core/conditionals.yaml"
+    ))
+    .unwrap();
+    let case = suite["tests"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|case| {
+            case["id"].as_str() == Some("CFL-duplicate-literal-match-arm-is-compile-error")
+        })
+        .unwrap();
+    check(case["code"].as_str().unwrap(), Some((UNREACHABLE, "1")));
+}
+
+#[test]
+fn integer_coverage_uses_values_and_only_unguarded_predecessors() {
+    for (ty, value, first, equal, other) in [
+        ("u64", "10", "1_0", "10", "11"),
+        ("Opt[i64]", "Some(10)", "Some(1_0)", "Some(10)", "Some(11)"),
+        ("Res[i64, i64]", "Ok(10)", "Ok(1_0)", "Ok(10)", "Err(10)"),
+    ] {
+        for guard in ["", " if true"] {
+            let arms = format!("{first} => 0, {other} => 0, {equal}{guard} => 0");
+            check(&program(ty, value, &arms), Some((UNREACHABLE, equal)));
+        }
+        let arms =
+            format!("{first} if true => 0, {equal} if false => 0, {other} => 0, {equal} => 0");
+        check(&program(ty, value, &arms), None);
+    }
+}
+
+#[test]
+fn a_child_literal_does_not_stand_for_a_tuple_or_nested_constructor() {
+    check(
+        &program(
+            "Opt[(i64, i64)]",
+            "Some((1, 2))",
+            "Some((1, 2)) => 0, Some((3, 2)) => 0",
+        ),
+        None,
+    );
+    check(
+        &program(
+            "Opt[Res[i64, i64]]",
+            "Some(Ok(1))",
+            "Some(Ok(1)) => 0, Some(Err(1)) => 0",
+        ),
+        None,
+    );
+    let source = format!(
+        "enum Item {{ Pair(i64, i64) }}\n{}",
+        program(
+            "Item",
+            "Item::Pair(1, 2)",
+            "Item::Pair(1, 2) => 0, Item::Pair(1, 3) => 0, Item::Pair(1, ..) => 0, Item::Pair(2, 1) => 0"
+        )
+    );
+    check(&source, None);
+}
+
+#[test]
+fn grouping_and_binding_preserve_an_exact_payload_pattern() {
+    let source = program(
+        "Opt[i64]",
+        "Some(10)",
+        "v @ Some((1_0)) => 0, Some(10) => 0",
+    );
+    check(&source, Some((UNREACHABLE, "Some(10)")));
+}
+
+#[test]
+fn invalid_literal_precedes_shadowed_arm_diagnostics() {
+    check(
+        &program("i8", "0", "1 => 0, 1 => 0, 128 => 0"),
+        Some(("INT_OVERFLOW", "128")),
+    );
+}
+
+fn ordered(ty: &str, input: &str, arms: &str) -> String {
+    format!(
+        "fn test(n: i64) -> Bool = true\nfn n() -> i64 = 2\n\
+         fn choose(x: {ty}) -> i64 = match x {{ {arms} }}\n\
+         fn main!() -> Unit {{ _ = choose({input}) }}\n"
+    )
+}
+
+#[test]
+fn stopped_integer_guards_remove_only_the_equal_head_from_result_typing() {
+    for (ty, input, first, stopped, same, other) in [
+        ("u64", "10", "2", "1_0", "10", "11"),
+        (
+            "Opt[i64]",
+            "Some(10)",
+            "None",
+            "Some(1_0)",
+            "Some(10)",
+            "Some(11)",
+        ),
+        (
+            "Res[i64, i64]",
+            "Ok(10)",
+            "Err(2)",
+            "Ok(1_0)",
+            "Ok(10)",
+            "Err(10)",
+        ),
+    ] {
+        for (later, expected) in [
+            (same, None),
+            (other, Some(("MATCH_ARM_TYPE_MISMATCH", "false"))),
+        ] {
+            let arms = format!(
+                "{first} => n(), {stopped} if test({{ return 7 }}) => n(), {later} => false, _ => n()"
+            );
+            check(&ordered(ty, input, &arms), expected);
+        }
+    }
+
+    let arms = "Some(2) => n(), Some(0) if test({ return 7 }) => n(), None => false, _ => n()";
+    check(
+        &ordered("Opt[i64]", "None", arms),
+        Some(("MATCH_ARM_TYPE_MISMATCH", "false")),
+    );
+}
+
+#[test]
+fn stopped_integer_guards_preserve_written_validation_and_unconditional_coverage() {
+    for (arms, code, site) in [
+        (
+            "None => n(), Some(0) if test({ return 7 }) => n()",
+            "MATCH_NON_EXHAUSTIVE",
+            "None",
+        ),
+        (
+            "None => n(), Some(0) if test({ return 7 }) => n(), Some(0) if 123 => n(), _ => n()",
+            "MATCH_GUARD_TYPE_MISMATCH",
+            "123",
+        ),
+        (
+            "None => n(), Some(0) if test({ return 7 }) => n(), Some(0) => n().0, _ => n()",
+            "TUPLE_PROJECTION_NON_TUPLE",
+            "n().0",
+        ),
+        (
+            "None => n(), Some(0) if test(7) => n(), Some(0) => false, _ => n()",
+            "MATCH_ARM_TYPE_MISMATCH",
+            "false",
+        ),
+    ] {
+        check(&ordered("Opt[i64]", "Some(0)", arms), Some((code, site)));
+    }
+}
+
+#[test]
+fn wildcard_result_changes_only_when_the_last_integer_can_no_longer_reach_it() {
+    use std::fmt::Write;
+
+    for (count, expected) in [
+        (255, Some(("MATCH_ARM_TYPE_MISMATCH", "false"))),
+        (256, None),
+    ] {
+        let mut arms = String::from("None => n(), ");
+        for value in 0..count {
+            let guard = if value % 2 == 0 {
+                " if test({ return 7 })"
+            } else {
+                ""
+            };
+            write!(arms, "Some({value}){guard} => n(), ").unwrap();
+        }
+        arms.push_str("Some(0) if test({ return 7 }) => n(), Some(_) => false");
+        check(&ordered("Opt[u8]", "Some(0)", &arms), expected);
+    }
+}
+
+fn finite_match(ty: &str, prefix: &str, heads: impl Iterator<Item = String>, tail: &str) -> String {
+    use std::fmt::Write;
+
+    let mut source = format!("fn pick(x: {ty}) -> i64 = match x {{ {prefix}");
+    for head in heads {
+        write!(source, "{head} => 42, ").unwrap();
+    }
+    write!(source, "{tail} }}\nfn main!() -> Unit = ()\n").unwrap();
+    source
+}
+
+#[test]
+fn all_distinct_unguarded_values_cover_an_integer_or_constructor_payload() {
+    for (ty, prefix, constructor, fallback) in [
+        ("u8", "", "", "leftover"),
+        ("Opt[u8]", "None => 42, ", "Some", "Some(_)"),
+        ("Res[u8, u8]", "Err(_) => 42, ", "Ok", "Ok(_)"),
+    ] {
+        let heads = (0..=255).map(|n| {
+            if constructor.is_empty() {
+                n.to_string()
+            } else {
+                format!("{constructor}({n})")
+            }
+        });
+        check(&finite_match(ty, prefix, heads.clone(), ""), None);
+        for value in ["42", "false"] {
+            let tail = format!("{fallback} => {value}");
+            check(
+                &finite_match(ty, prefix, heads.clone(), &tail),
+                Some((UNREACHABLE, fallback)),
+            );
+        }
+    }
+}
+
+#[test]
+fn a_missing_or_guarded_value_leaves_a_reachable_remainder() {
+    let heads = (0..255).map(|n| format!("Some({n})"));
+    let probe = |tail| finite_match("Opt[u8]", "None => 42, ", heads.clone(), tail);
+    for tail in ["", "Some(255) if true => 42"] {
+        check(&probe(tail), Some(("MATCH_NON_EXHAUSTIVE", "None")));
+    }
+    check(&probe("Some(255) if true => 42, Some(_) => 42"), None);
+    check(
+        &probe("Some(2_54) => 42, Some(_) => 42"),
+        Some((UNREACHABLE, "Some(2_54)")),
+    );
+    check(
+        &finite_match("u8", "0_0 => 42, ", (1..255).map(|n| n.to_string()), ""),
+        Some(("MATCH_NON_EXHAUSTIVE", "0_0")),
+    );
+}
+
+#[test]
+fn integer_coverage_is_local_to_the_constructor_and_exact_integer_domain() {
+    let heads = (0..=255).map(|n| format!("Ok({n})"));
+    check(
+        &finite_match("Res[u8, u8]", "", heads.clone(), "Err(_) => 42"),
+        None,
+    );
+    check(
+        &finite_match("Res[u8, u8]", "", heads, "Ok(_) => false, Err(_) => 42"),
+        Some((UNREACHABLE, "Ok(_)")),
+    );
+    let split = (0..=255).map(|n| {
+        if n % 2 == 0 {
+            format!("Ok({n})")
+        } else {
+            format!("Err({n})")
+        }
+    });
+    check(&finite_match("Res[u8, u8]", "", split, "_ => 42"), None);
+    check(
+        &finite_match("u64", "", (0..=255).map(|n| n.to_string()), "_ => 42"),
+        None,
+    );
+
+    let heads = (0..=255).map(|n| format!("Err({n})"));
+    let probe = |tail| {
+        finite_match(
+            "Res[Bool, Union[i64, Str]]",
+            "Ok(_) => 42, ",
+            heads.clone(),
+            tail,
+        )
+    };
+    check(&probe("Err(_) => 42"), None);
+    check(
+        &probe("Err(2_55) if true => 42, Err(_) => 42"),
+        Some((UNREACHABLE, "Err(2_55)")),
+    );
+}
+
+#[test]
+fn an_invalid_head_does_not_apply_its_guard_exit_to_the_previous_head() {
+    let source = ordered(
+        "Opt[i64]",
+        "Some(0)",
+        "None => n(), Some(0) if test(7) => n(), Some(true) if test({ return 7 }) => n(), Some(0) => false, _ => n()",
+    );
+    let mut session = session(&source);
+    session
+        .resolve(
+            &SupportProfile::semantic_core_v1(),
+            Some(&TrustedCatalog::first_slice().unwrap()),
+        )
+        .unwrap();
+    assert_eq!(
+        super::diagnostic_codes(&session.into_diagnostics(None)),
+        ["PATTERN_TYPE_MISMATCH", "MATCH_ARM_TYPE_MISMATCH"]
+    );
+}

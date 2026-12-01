@@ -144,30 +144,4 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             .push(ControlTransfer::new(source, kind, target, exited_regions));
         Ok(true)
     }
-
-    pub(super) fn branch_common_type(
-        &self,
-        left: TypeId,
-        right: TypeId,
-    ) -> Result<Option<TypeId>, BodyTypingError> {
-        if left == right {
-            return Ok(Some(left));
-        }
-        if matches!(
-            self.signatures.types().kind(left)?,
-            TypeKind::RawPointer { .. }
-        ) || matches!(
-            self.signatures.types().kind(right)?,
-            TypeKind::RawPointer { .. }
-        ) {
-            return Ok(None);
-        }
-        if self.signatures.types().is_assignable(right, left)? {
-            return Ok(Some(left));
-        }
-        if self.signatures.types().is_assignable(left, right)? {
-            return Ok(Some(right));
-        }
-        Ok(None)
-    }
 }

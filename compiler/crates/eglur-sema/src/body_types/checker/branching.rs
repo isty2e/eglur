@@ -1,6 +1,8 @@
 use super::*;
 
+mod results;
 mod search;
+use results::BranchResults;
 use search::ArmSearch;
 pub(super) use search::Coverage;
 pub(super) use search::MatchDomain;
@@ -69,7 +71,7 @@ pub(super) struct IfFrame {
     request: TypeRequest,
     next_branch: usize,
     condition_continuation: NormalContinuation,
-    common: Option<TypeId>,
+    results: BranchResults,
     any_normal_branch: bool,
     poison: Option<Poison>,
     unperformed: bool,
@@ -100,7 +102,7 @@ pub(super) struct MatchFrame {
     next_arm: usize,
     scrutinee_type: Option<TypeId>,
     scrutinee_continuation: NormalContinuation,
-    common: Option<TypeId>,
+    results: BranchResults,
     any_normal_arm: bool,
     patterns: Vec<PatternCheck>,
     search: Option<ArmSearch>,
@@ -125,7 +127,7 @@ impl MatchFrame {
             expression: self.expression.arms[self.next_arm].value,
             request: self
                 .request
-                .definitive_child(self.common.or(self.request.expected_type())),
+                .definitive_child(self.results.prefix().or(self.request.expected_type())),
             frame: self,
         }
     }
@@ -276,7 +278,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             request,
             next_branch: 0,
             condition_continuation: NormalContinuation::Absent,
-            common: None,
+            results: BranchResults::Empty,
             poison: None,
             unperformed: false,
             deferred: false,
@@ -333,7 +335,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 expression,
                 request: frame
                     .request
-                    .definitive_child(frame.common.or(frame.request.expected_type())),
+                    .definitive_child(frame.results.prefix().or(frame.request.expected_type())),
                 frame,
             });
         }
@@ -350,7 +352,8 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             self.primitive(PrimitiveType::Unit)?
         } else {
             frame
-                .common
+                .results
+                .prefix()
                 .unwrap_or_else(|| self.signatures.types().never())
         };
         let branch_continuation = if frame.any_normal_branch {
@@ -376,32 +379,18 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             Outcome::Known(branch) if !branch.normal_continuation.is_present() => {}
             Outcome::Known(branch) => {
                 frame.any_normal_branch = true;
-                if frame.expression.else_branch.is_some() {
-                    if let Some(left) = frame.common {
-                        if let Some(joined) = self.branch_common_type(left, branch.ty)? {
-                            frame.common = Some(joined);
-                        } else {
-                            let found = self.type_error(
-                                source,
-                                frame.origin,
-                                "IF_BRANCH_TYPE_MISMATCH",
-                                "if branch result types mismatch",
-                                BTreeMap::from([
-                                    (
-                                        Box::<str>::from("left_type"),
-                                        DiagnosticDataValue::from(self.format_type(left)?),
-                                    ),
-                                    (
-                                        Box::<str>::from("right_type"),
-                                        DiagnosticDataValue::from(self.format_type(branch.ty)?),
-                                    ),
-                                ]),
-                            )?;
-                            self.merge_poison(&mut frame.poison, &found)?;
-                        }
-                    } else {
-                        frame.common = Some(branch.ty);
-                    }
+                if frame.expression.else_branch.is_some()
+                    && let Some(mismatch) =
+                        frame.results.include(self.signatures.types(), branch.ty)?
+                {
+                    let found = self.type_error(
+                        source,
+                        frame.origin,
+                        "IF_BRANCH_TYPE_MISMATCH",
+                        "if branch result types mismatch",
+                        mismatch.data(self)?,
+                    )?;
+                    self.merge_poison(&mut frame.poison, &found)?;
                 }
             }
             Outcome::Poisoned(found) => self.merge_poison(&mut frame.poison, &found)?,
@@ -429,7 +418,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             next_arm: 0,
             scrutinee_type: None,
             scrutinee_continuation: NormalContinuation::Absent,
-            common: None,
+            results: BranchResults::Empty,
             any_normal_arm: false,
             poison: PendingPoison::default(),
             unperformed: false,
@@ -532,7 +521,8 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             return Ok(BranchPlan::Complete(Outcome::Deferred));
         }
         let ty = frame
-            .common
+            .results
+            .prefix()
             .unwrap_or_else(|| self.signatures.types().never());
         let arm_continuation = if frame.any_normal_arm {
             NormalContinuation::Present
@@ -566,6 +556,11 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             NormalContinuation::Present
         };
         let mut constructors = None;
+        if !matches!(pattern, Outcome::Known(_))
+            && let Some(search) = &mut frame.search
+        {
+            search.skip_unchecked_pattern();
+        }
         match pattern {
             Outcome::Known(pattern) => {
                 self.install_match_bindings(module, arm.pattern)?;
@@ -696,33 +691,18 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                         .is_some_and(ArmSearch::uncertain_entry) => {}
             Outcome::Known(value) => {
                 frame.any_normal_arm = true;
-                if let Some(left) = frame.common {
-                    if let Some(joined) = self.branch_common_type(left, value.ty)? {
-                        frame.common = Some(joined);
-                    } else {
-                        let found = self.type_error(
+                if let Some(mismatch) = frame.results.include(self.signatures.types(), value.ty)? {
+                    let found = self.type_error(
+                        source,
+                        self.expression_origin(
                             source,
-                            self.expression_origin(
-                                source,
-                                frame.expression.arms[frame.next_arm].value,
-                            )?,
-                            "MATCH_ARM_TYPE_MISMATCH",
-                            "match arm result types mismatch",
-                            BTreeMap::from([
-                                (
-                                    Box::<str>::from("left_type"),
-                                    DiagnosticDataValue::from(self.format_type(left)?),
-                                ),
-                                (
-                                    Box::<str>::from("right_type"),
-                                    DiagnosticDataValue::from(self.format_type(value.ty)?),
-                                ),
-                            ]),
-                        )?;
-                        frame.poison.include(&found)?;
-                    }
-                } else {
-                    frame.common = Some(value.ty);
+                            frame.expression.arms[frame.next_arm].value,
+                        )?,
+                        "MATCH_ARM_TYPE_MISMATCH",
+                        "match arm result types mismatch",
+                        mismatch.data(self)?,
+                    )?;
+                    frame.poison.include(&found)?;
                 }
             }
             Outcome::Poisoned(found) => frame.poison.include(&found)?,

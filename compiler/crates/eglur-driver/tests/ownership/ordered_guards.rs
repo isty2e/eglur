@@ -264,3 +264,21 @@ fn a_false_guard_preserves_the_move_but_a_pattern_miss_skips_it() {
     );
     checked(&make("2", "1"), &["OWNERSHIP_PATH_UNBALANCED"]);
 }
+
+#[test]
+fn an_integer_guard_that_returns_discharges_only_its_own_path() {
+    let make = |some_other: &str, none: &str| {
+        format!(
+            "fn test(n: i64) -> Bool = true\n\
+             fn f(input: Opt[i64], x: Own[i64]) -> i64 = match input {{\n\
+             Some(0) if test({{ drop_own move x\nreturn 7 }}) => 0,\n\
+             Some(0) => 1, Some(_) => {some_other}, None => {none} }}\n\
+             fn main!() -> Unit {{ let n = 0\n_ = f(Some(0), own n) }}\n"
+        )
+    };
+    let once = "{ drop_own move x\nyield 2 }";
+    let twice = "{ drop_own move x\ndrop_own move x\nyield 2 }";
+    checked(&make(once, once), &[]);
+    checked(&make(once, "3"), &["OWNERSHIP_PATH_UNBALANCED"]);
+    checked(&make(twice, once), &["OWNERSHIP_DOUBLE_MOVE"]);
+}

@@ -874,6 +874,115 @@ tests:
       - unreachable
       - arm
       data_keys: []
+- id: CFL-all-u8-values-match-without-a-wildcard
+  category: control_flow
+  title: all u8 values match without a wildcard
+  code: |
+    fn pick(x: u8) -> i64 = match x {
+      0 => 0, 1 => 0, 2 => 0, 3 => 0, 4 => 0, 5 => 0, 6 => 0, 7 => 0,
+      8 => 0, 9 => 0, 10 => 0, 11 => 0, 12 => 0, 13 => 0, 14 => 0, 15 => 0,
+      16 => 0, 17 => 0, 18 => 0, 19 => 0, 20 => 0, 21 => 0, 22 => 0, 23 => 0,
+      24 => 0, 25 => 0, 26 => 0, 27 => 0, 28 => 0, 29 => 0, 30 => 0, 31 => 0,
+      32 => 0, 33 => 0, 34 => 0, 35 => 0, 36 => 0, 37 => 0, 38 => 0, 39 => 0,
+      40 => 0, 41 => 0, 42 => 0, 43 => 0, 44 => 0, 45 => 0, 46 => 0, 47 => 0,
+      48 => 0, 49 => 0, 50 => 0, 51 => 0, 52 => 0, 53 => 0, 54 => 0, 55 => 0,
+      56 => 0, 57 => 0, 58 => 0, 59 => 0, 60 => 0, 61 => 0, 62 => 0, 63 => 0,
+      64 => 0, 65 => 0, 66 => 0, 67 => 0, 68 => 0, 69 => 0, 70 => 0, 71 => 0,
+      72 => 0, 73 => 0, 74 => 0, 75 => 0, 76 => 0, 77 => 0, 78 => 0, 79 => 0,
+      80 => 0, 81 => 0, 82 => 0, 83 => 0, 84 => 0, 85 => 0, 86 => 0, 87 => 0,
+      88 => 0, 89 => 0, 90 => 0, 91 => 0, 92 => 0, 93 => 0, 94 => 0, 95 => 0,
+      96 => 0, 97 => 0, 98 => 0, 99 => 0, 100 => 0, 101 => 0, 102 => 0, 103 => 0,
+      104 => 0, 105 => 0, 106 => 0, 107 => 0, 108 => 0, 109 => 0, 110 => 0, 111 => 0,
+      112 => 0, 113 => 0, 114 => 0, 115 => 0, 116 => 0, 117 => 0, 118 => 0, 119 => 0,
+      120 => 0, 121 => 0, 122 => 0, 123 => 0, 124 => 0, 125 => 0, 126 => 0, 127 => 0,
+      128 => 0, 129 => 0, 130 => 0, 131 => 0, 132 => 0, 133 => 0, 134 => 0, 135 => 0,
+      136 => 0, 137 => 0, 138 => 0, 139 => 0, 140 => 0, 141 => 0, 142 => 0, 143 => 0,
+      144 => 0, 145 => 0, 146 => 0, 147 => 0, 148 => 0, 149 => 0, 150 => 0, 151 => 0,
+      152 => 0, 153 => 0, 154 => 0, 155 => 0, 156 => 0, 157 => 0, 158 => 0, 159 => 0,
+      160 => 0, 161 => 0, 162 => 0, 163 => 0, 164 => 0, 165 => 0, 166 => 0, 167 => 0,
+      168 => 0, 169 => 0, 170 => 0, 171 => 0, 172 => 0, 173 => 0, 174 => 0, 175 => 0,
+      176 => 0, 177 => 0, 178 => 0, 179 => 0, 180 => 0, 181 => 0, 182 => 0, 183 => 0,
+      184 => 0, 185 => 0, 186 => 0, 187 => 0, 188 => 0, 189 => 0, 190 => 0, 191 => 0,
+      192 => 0, 193 => 0, 194 => 0, 195 => 0, 196 => 0, 197 => 0, 198 => 0, 199 => 0,
+      200 => 0, 201 => 0, 202 => 0, 203 => 0, 204 => 0, 205 => 0, 206 => 0, 207 => 0,
+      208 => 0, 209 => 0, 210 => 0, 211 => 0, 212 => 0, 213 => 0, 214 => 0, 215 => 0,
+      216 => 0, 217 => 0, 218 => 0, 219 => 0, 220 => 0, 221 => 0, 222 => 0, 223 => 0,
+      224 => 0, 225 => 0, 226 => 0, 227 => 0, 228 => 0, 229 => 0, 230 => 0, 231 => 0,
+      232 => 0, 233 => 0, 234 => 0, 235 => 0, 236 => 0, 237 => 0, 238 => 0, 239 => 0,
+      240 => 0, 241 => 0, 242 => 0, 243 => 0, 244 => 0, 245 => 0, 246 => 0, 247 => 0,
+      248 => 0, 249 => 0, 250 => 0, 251 => 0, 252 => 0, 253 => 0, 254 => 0,
+      255 if false => 1,
+      2_55 => 2,
+    }
+
+    fn main!() -> Res[Str, Str] = Ok(to_str(pick(255)))
+  expect:
+    value:
+      kind: Ok
+      repr: '"2"'
+- id: CFL-all-some-payload-values-make-a-later-some-arm-unreachable
+  category: control_flow
+  title: all Some payload values make a later Some arm unreachable
+  code: |
+    fn pick(x: Opt[u8]) -> i64 = match x {
+      Some(0) => 0, Some(1) => 0, Some(2) => 0, Some(3) => 0, Some(4) => 0, Some(5) => 0,
+      Some(6) => 0, Some(7) => 0, Some(8) => 0, Some(9) => 0, Some(10) => 0, Some(11) => 0,
+      Some(12) => 0, Some(13) => 0, Some(14) => 0, Some(15) => 0, Some(16) => 0, Some(17) => 0,
+      Some(18) => 0, Some(19) => 0, Some(20) => 0, Some(21) => 0, Some(22) => 0, Some(23) => 0,
+      Some(24) => 0, Some(25) => 0, Some(26) => 0, Some(27) => 0, Some(28) => 0, Some(29) => 0,
+      Some(30) => 0, Some(31) => 0, Some(32) => 0, Some(33) => 0, Some(34) => 0, Some(35) => 0,
+      Some(36) => 0, Some(37) => 0, Some(38) => 0, Some(39) => 0, Some(40) => 0, Some(41) => 0,
+      Some(42) => 0, Some(43) => 0, Some(44) => 0, Some(45) => 0, Some(46) => 0, Some(47) => 0,
+      Some(48) => 0, Some(49) => 0, Some(50) => 0, Some(51) => 0, Some(52) => 0, Some(53) => 0,
+      Some(54) => 0, Some(55) => 0, Some(56) => 0, Some(57) => 0, Some(58) => 0, Some(59) => 0,
+      Some(60) => 0, Some(61) => 0, Some(62) => 0, Some(63) => 0, Some(64) => 0, Some(65) => 0,
+      Some(66) => 0, Some(67) => 0, Some(68) => 0, Some(69) => 0, Some(70) => 0, Some(71) => 0,
+      Some(72) => 0, Some(73) => 0, Some(74) => 0, Some(75) => 0, Some(76) => 0, Some(77) => 0,
+      Some(78) => 0, Some(79) => 0, Some(80) => 0, Some(81) => 0, Some(82) => 0, Some(83) => 0,
+      Some(84) => 0, Some(85) => 0, Some(86) => 0, Some(87) => 0, Some(88) => 0, Some(89) => 0,
+      Some(90) => 0, Some(91) => 0, Some(92) => 0, Some(93) => 0, Some(94) => 0, Some(95) => 0,
+      Some(96) => 0, Some(97) => 0, Some(98) => 0, Some(99) => 0, Some(100) => 0, Some(101) => 0,
+      Some(102) => 0, Some(103) => 0, Some(104) => 0, Some(105) => 0, Some(106) => 0, Some(107) => 0,
+      Some(108) => 0, Some(109) => 0, Some(110) => 0, Some(111) => 0, Some(112) => 0, Some(113) => 0,
+      Some(114) => 0, Some(115) => 0, Some(116) => 0, Some(117) => 0, Some(118) => 0, Some(119) => 0,
+      Some(120) => 0, Some(121) => 0, Some(122) => 0, Some(123) => 0, Some(124) => 0, Some(125) => 0,
+      Some(126) => 0, Some(127) => 0, Some(128) => 0, Some(129) => 0, Some(130) => 0, Some(131) => 0,
+      Some(132) => 0, Some(133) => 0, Some(134) => 0, Some(135) => 0, Some(136) => 0, Some(137) => 0,
+      Some(138) => 0, Some(139) => 0, Some(140) => 0, Some(141) => 0, Some(142) => 0, Some(143) => 0,
+      Some(144) => 0, Some(145) => 0, Some(146) => 0, Some(147) => 0, Some(148) => 0, Some(149) => 0,
+      Some(150) => 0, Some(151) => 0, Some(152) => 0, Some(153) => 0, Some(154) => 0, Some(155) => 0,
+      Some(156) => 0, Some(157) => 0, Some(158) => 0, Some(159) => 0, Some(160) => 0, Some(161) => 0,
+      Some(162) => 0, Some(163) => 0, Some(164) => 0, Some(165) => 0, Some(166) => 0, Some(167) => 0,
+      Some(168) => 0, Some(169) => 0, Some(170) => 0, Some(171) => 0, Some(172) => 0, Some(173) => 0,
+      Some(174) => 0, Some(175) => 0, Some(176) => 0, Some(177) => 0, Some(178) => 0, Some(179) => 0,
+      Some(180) => 0, Some(181) => 0, Some(182) => 0, Some(183) => 0, Some(184) => 0, Some(185) => 0,
+      Some(186) => 0, Some(187) => 0, Some(188) => 0, Some(189) => 0, Some(190) => 0, Some(191) => 0,
+      Some(192) => 0, Some(193) => 0, Some(194) => 0, Some(195) => 0, Some(196) => 0, Some(197) => 0,
+      Some(198) => 0, Some(199) => 0, Some(200) => 0, Some(201) => 0, Some(202) => 0, Some(203) => 0,
+      Some(204) => 0, Some(205) => 0, Some(206) => 0, Some(207) => 0, Some(208) => 0, Some(209) => 0,
+      Some(210) => 0, Some(211) => 0, Some(212) => 0, Some(213) => 0, Some(214) => 0, Some(215) => 0,
+      Some(216) => 0, Some(217) => 0, Some(218) => 0, Some(219) => 0, Some(220) => 0, Some(221) => 0,
+      Some(222) => 0, Some(223) => 0, Some(224) => 0, Some(225) => 0, Some(226) => 0, Some(227) => 0,
+      Some(228) => 0, Some(229) => 0, Some(230) => 0, Some(231) => 0, Some(232) => 0, Some(233) => 0,
+      Some(234) => 0, Some(235) => 0, Some(236) => 0, Some(237) => 0, Some(238) => 0, Some(239) => 0,
+      Some(240) => 0, Some(241) => 0, Some(242) => 0, Some(243) => 0, Some(244) => 0, Some(245) => 0,
+      Some(246) => 0, Some(247) => 0, Some(248) => 0, Some(249) => 0, Some(250) => 0, Some(251) => 0,
+      Some(252) => 0, Some(253) => 0, Some(254) => 0, Some(255) => 0,
+      Some(_) => 1, // @primary covered-some
+      None => 2,
+    }
+
+    fn main!() -> Res[Str, Str] = Ok(to_str(pick(None)))
+  expect:
+    compile_error:
+      code: MATCH_UNREACHABLE_ARM
+      message_contains:
+      - match
+      - unreachable
+      - arm
+      data_keys: []
+      primary_span:
+        marker: covered-some
 - id: CFL-duplicate-literal-match-arm-is-compile-error
   category: control_flow
   title: duplicate literal match arm is compile error
@@ -924,7 +1033,7 @@ tests:
       let x = Some(1)
       let y = match x {
         Some(v) => v,
-        None => "none",
+        None => "none", // @primary match-arm-result
       }
       yield Ok(to_str(y))
     }
@@ -941,6 +1050,8 @@ tests:
       data_equals:
         left_type: i64
         right_type: Str
+      primary_span:
+        marker: match-arm-result
 - id: CFL-tri-true-selects-then-branch-when-unknown-arm-is-present
   category: control_flow
   title: Tri::True selects then branch when unknown arm is present

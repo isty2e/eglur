@@ -71,6 +71,22 @@ fn written_ownership_precedes_only_its_match_coverage() {
 }
 
 #[test]
+fn duplicate_integer_payloads_do_not_mask_consumption_in_a_guard() {
+    for (guard, code, site) in [
+        ("true", DEAD, "Err(1_0)"),
+        ("take(move x)", GUARD, "move x"),
+    ] {
+        let source = format!(
+            "fn f(r: Res[Own[i64], i64]) -> i64 = match move r {{\n\
+             Err(10) => 0, Err(1_0) => 1,\n\
+             Ok(x) if {guard} => {{ drop_own move x\nyield 2 }},\n\
+             Ok(x) => {{ drop_own move x\nyield 3 }}, Err(_) => 4 }}"
+        );
+        assert_eq!(diagnostics(&source), [(code.into(), site.into())]);
+    }
+}
+
+#[test]
 fn poisoned_match_value_does_not_hide_independent_sibling_roots() {
     let source = "fn f(r: Opt[Own[i64]], x: Opt[i64]) -> Unit {\n\
         let ignored = match move r { Some(v) if take(move v) => { drop_own move v\nyield 0 } }\n\

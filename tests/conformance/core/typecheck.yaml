@@ -6378,9 +6378,9 @@ tests:
 
     fn bad!(choose: Bool) -> i64 {
       yield unsafe {
-        let values = match choose { // @primary pointer-match-arm-mismatch
+        let values = match choose {
           true => c_i64_values(),
-          false => c_f64_values(),
+          false => c_f64_values(), // @primary pointer-match-arm-mismatch
         }
         _ = values
         yield 0
