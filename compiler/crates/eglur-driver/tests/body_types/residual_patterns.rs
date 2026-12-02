@@ -168,6 +168,19 @@ fn ordinary_residuals_without_inhabitance_require_it_only_for_unsettled_heads() 
         ("Res[Outer[i64], Never]", "_ => 1", Unsupported, None),
         ("Opt[Outer[Never]]", "_ => 1", Succeeded, None),
         (
+            "Opt[Outer[std::io::TextError]]",
+            "None => 0, Some(_) => 1",
+            Unsupported,
+            None,
+        ),
+        ("Opt[Outer[std::io::TextError]]", "_ => 0", Succeeded, None),
+        (
+            "Res[i64, std::io::TextError]",
+            "Ok(_) => 0, Err(_) => 1",
+            Unsupported,
+            None,
+        ),
+        (
             "Opt[Outer[Never]]",
             "Some(_) if 123 => 1, _ => 0",
             Rejected,

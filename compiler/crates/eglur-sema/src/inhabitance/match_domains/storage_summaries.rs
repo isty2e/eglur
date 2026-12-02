@@ -11,7 +11,7 @@ use Possibility::{Impossible, Possible, Unclassified};
 
 // On the three-value chain, a min/max expression in one variable is a clamp.
 // Its endpoints also represent a constant when they coincide.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 struct Transfer {
     parameter: Option<DefId>,
     low: Possibility,
@@ -51,11 +51,24 @@ impl Transfer {
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum TypeContext {
+    Storage,
+    Argument,
+    Catalog,
+}
+
+#[derive(Clone, Copy)]
+enum CatalogView {
+    Opaque,
+    Expanded,
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum Term {
-    Storage(TypeId),
-    Argument(TypeId),
+    Type(TypeId, TypeContext),
     Declaration(DefId),
     Variant(DefId),
+    CatalogVariant(TypeId, usize),
 }
 
 #[derive(Clone, Copy)]
@@ -94,22 +107,40 @@ enum Formula {
     Leaf(Transfer),
     Fold(Fold, Vec<Term>),
     Apply { owner: DefId, inputs: Vec<Term> },
+    CatalogFact(Term),
 }
 
 impl Formula {
+    fn fields(fields: Option<Vec<TypeId>>, context: TypeContext) -> Self {
+        match fields {
+            Some(fields) => Self::Fold(
+                Fold::Product,
+                fields
+                    .into_iter()
+                    .map(|ty| Term::Type(ty, context))
+                    .collect(),
+            ),
+            None => Self::Leaf(Transfer::constant(Unclassified)),
+        }
+    }
+
     fn inputs(&self) -> &[Term] {
         match self {
             Self::Leaf(_) => &[],
             Self::Fold(_, inputs) | Self::Apply { inputs, .. } => inputs,
+            Self::CatalogFact(term) => std::slice::from_ref(term),
         }
     }
 }
 
 #[derive(Default)]
 pub(super) struct StorageSummaries {
-    // A cycle makes its dependent templates ineligible, even when an operand
-    // would mask the cycle. A changed-argument cut belongs to the caller's path.
+    // A changed-argument source cut belongs to the caller's path. A catalog
+    // payload and a source argument with the same TypeId have distinct terms.
     completed: HashMap<Term, Option<Transfer>>,
+    // A closed enum can change which parameter a unary summary depends on.
+    // Keep the source-only transfer if it differs, until actuals are applied.
+    opaque_overrides: HashMap<Term, Option<Transfer>>,
 }
 
 impl StorageSummaries {
@@ -119,7 +150,7 @@ impl StorageSummaries {
         facts: &InhabitanceFacts,
         root: TypeId,
     ) -> Result<Possibility, InhabitanceError> {
-        let root = Term::Storage(root);
+        let root = Term::Type(root, TypeContext::Storage);
         if !self.completed.contains_key(&root) {
             let frame = |term: Term| -> Result<_, InhabitanceError> {
                 Ok((term, term.formula(signatures, facts)?, 0))
@@ -134,29 +165,72 @@ impl StorageSummaries {
                     }
                 } else {
                     let (term, formula, _) = stack.pop().expect("current formula");
-                    self.completed
-                        .insert(term, self.evaluate(formula, signatures));
+                    self.complete(term, &formula, signatures);
                     active.remove(&term);
                 }
             }
         }
         // An unsubstituted parameter of the enclosing function is a
         // language-level Unknown and therefore possibly inhabited in a match.
-        Ok(self.completed[&root].map_or(Unclassified, |transfer| transfer.high))
+        let expanded = self.completed[&root].map_or(Unclassified, |transfer| transfer.high);
+        if let Some(Some(opaque)) = self.opaque_overrides.get(&root)
+            && opaque.high != Unclassified
+        {
+            debug_assert!(expanded == Unclassified || expanded == opaque.high);
+            return Ok(opaque.high);
+        }
+        Ok(expanded)
     }
 
-    fn evaluate(&self, formula: Formula, signatures: &DeclarationSignatures) -> Option<Transfer> {
-        let input = |term: &Term| self.completed.get(term).copied().flatten();
+    fn complete(&mut self, term: Term, formula: &Formula, signatures: &DeclarationSignatures) {
+        let expanded = self.evaluate(formula, signatures, CatalogView::Expanded);
+        if matches!(formula, Formula::CatalogFact(_))
+            || (!self.opaque_overrides.is_empty()
+                && formula
+                    .inputs()
+                    .iter()
+                    .any(|t| self.opaque_overrides.contains_key(t)))
+        {
+            let opaque = self.evaluate(formula, signatures, CatalogView::Opaque);
+            if opaque != expanded {
+                self.opaque_overrides.insert(term, opaque);
+            }
+        }
+        self.completed.insert(term, expanded);
+    }
+
+    fn evaluate(
+        &self,
+        formula: &Formula,
+        signatures: &DeclarationSignatures,
+        catalog: CatalogView,
+    ) -> Option<Transfer> {
+        let input = |term: &Term| {
+            if let CatalogView::Opaque = catalog
+                && let Some(value) = self.opaque_overrides.get(term)
+            {
+                return *value;
+            }
+            self.completed.get(term).copied().flatten()
+        };
         match formula {
-            Formula::Leaf(value) => Some(value),
+            Formula::Leaf(value) => Some(*value),
             Formula::Fold(fold, terms) => fold.evaluate(terms.iter().map(input)),
+            // Catalog terms cannot reach source terms, so this proof has finished.
+            // Its cycle cut leaves just this operand unknown in the source.
+            Formula::CatalogFact(term) => Some(match catalog {
+                CatalogView::Opaque => Transfer::constant(Unclassified),
+                CatalogView::Expanded => {
+                    self.completed[term].unwrap_or(Transfer::constant(Unclassified))
+                }
+            }),
             Formula::Apply { owner, inputs } => {
                 let (callee, arguments) = inputs.split_first()?;
                 let transfer = input(callee)?;
                 let Some(parameter) = transfer.parameter else {
                     return Some(transfer);
                 };
-                let target = CanonicalTarget::Source(owner);
+                let target = CanonicalTarget::Source(*owner);
                 let FactState::Known(
                     DeclarationSignature::Struct {
                         generic_parameters, ..
@@ -184,9 +258,6 @@ impl Term {
         facts: &InhabitanceFacts,
     ) -> Result<Formula, InhabitanceError> {
         let constant = |value| Formula::Leaf(Transfer::constant(value));
-        let aggregate = |op, parts: &[TypeId], term: fn(TypeId) -> Self| {
-            Formula::Fold(op, parts.iter().copied().map(term).collect())
-        };
         match self {
             Self::Declaration(id) => match signatures.declaration(&CanonicalTarget::Source(id)) {
                 FactState::Known(DeclarationSignature::Struct { storage_fields, .. }) => {
@@ -194,10 +265,7 @@ impl Term {
                         .iter()
                         .map(|f| field_type(signatures, f))
                         .collect::<Result<Option<Vec<_>>, _>>()?;
-                    Ok(fields.map_or_else(
-                        || constant(Unclassified),
-                        |fields| aggregate(Fold::Product, &fields, Self::Storage),
-                    ))
+                    Ok(Formula::fields(fields, TypeContext::Storage))
                 }
                 FactState::Known(DeclarationSignature::Enum { variants, .. }) => {
                     let variants = variants
@@ -216,12 +284,17 @@ impl Term {
             },
             Self::Variant(id) => {
                 let fields = variant_members(signatures, &CanonicalTarget::Source(id))?;
-                Ok(fields.map_or_else(
-                    || constant(Unclassified),
-                    |fields| aggregate(Fold::Product, &fields, Self::Storage),
+                Ok(Formula::fields(fields, TypeContext::Storage))
+            }
+            Self::CatalogVariant(ty, index) => {
+                let variants = closed_catalog_variants(signatures, signatures.types().kind(ty)?)?
+                    .expect("catalog variant terms come from an immutable closed enum signature");
+                Ok(Formula::fields(
+                    variant_members(signatures, &variants[index])?,
+                    TypeContext::Catalog,
                 ))
             }
-            Self::Storage(ty) | Self::Argument(ty) => {
+            Self::Type(ty, context) => {
                 let kind = signatures.types().kind(ty)?;
                 if let TypeKind::GenericParameter(GenericParameterId::Source(id)) = kind {
                     return Ok(Formula::Leaf(Transfer::between(
@@ -233,16 +306,17 @@ impl Term {
                 if let Some(value) = MatchDomains::shallow_possibility(signatures, facts, kind) {
                     return Ok(constant(value));
                 }
-                let child = if matches!(self, Self::Argument(_)) {
-                    Self::Argument
-                } else {
-                    Self::Storage
+                let aggregate = |op, parts: &[TypeId]| {
+                    Formula::Fold(
+                        op,
+                        parts.iter().map(|&ty| Self::Type(ty, context)).collect(),
+                    )
                 };
                 Ok(match kind {
-                    TypeKind::Tuple(parts) => aggregate(Fold::Product, parts, child),
-                    TypeKind::ErrorUnion(parts) => aggregate(Fold::Sum, parts, child),
+                    TypeKind::Tuple(parts) => aggregate(Fold::Product, parts),
+                    TypeKind::ErrorUnion(parts) => aggregate(Fold::Sum, parts),
                     TypeKind::Reference { referent, .. } => {
-                        aggregate(Fold::Product, std::slice::from_ref(referent), child)
+                        aggregate(Fold::Product, std::slice::from_ref(referent))
                     }
                     TypeKind::Nominal {
                         head: NominalHead::Intrinsic(head),
@@ -251,22 +325,37 @@ impl Term {
                         let args = signatures.types().substitution(*substitution)?;
                         match head {
                             IntrinsicNominal::Opt => constant(Possible),
-                            IntrinsicNominal::Res => aggregate(Fold::Sum, args, child),
+                            IntrinsicNominal::Res => aggregate(Fold::Sum, args),
                             IntrinsicNominal::Box | IntrinsicNominal::Own => {
-                                aggregate(Fold::Product, args, child)
+                                aggregate(Fold::Product, args)
                             }
                         }
                     }
                     TypeKind::Nominal {
                         head: NominalHead::Declaration(CanonicalTarget::Source(id)),
                         substitution,
-                    } if matches!(self, Self::Storage(_)) => {
+                    } if context == TypeContext::Storage => {
                         let args = signatures.types().substitution(*substitution)?;
                         let inputs = std::iter::once(Self::Declaration(*id))
-                            .chain(args.iter().copied().map(Self::Argument))
+                            .chain(args.iter().map(|&ty| Self::Type(ty, TypeContext::Argument)))
                             .collect();
                         Formula::Apply { owner: *id, inputs }
                     }
+                    TypeKind::Nominal {
+                        head: NominalHead::Declaration(CanonicalTarget::External(_)),
+                        ..
+                    } => match closed_catalog_variants(signatures, kind)? {
+                        Some(_) if context != TypeContext::Catalog => {
+                            Formula::CatalogFact(Self::Type(ty, TypeContext::Catalog))
+                        }
+                        Some(variants) => Formula::Fold(
+                            Fold::Sum,
+                            (0..variants.len())
+                                .map(|i| Self::CatalogVariant(ty, i))
+                                .collect(),
+                        ),
+                        None => constant(Unclassified),
+                    },
                     // Opening a source nominal in an actual argument could
                     // re-enter a head hidden by an intervening declaration.
                     _ => constant(Unclassified),
@@ -274,4 +363,29 @@ impl Term {
             }
         }
     }
+}
+
+// With no formal or actual parameters, a trusted enum's fields do not depend
+// on the source path that reached it. Recursive members still take the cycle cut.
+fn closed_catalog_variants<'a>(
+    signatures: &'a DeclarationSignatures,
+    kind: &TypeKind,
+) -> Result<Option<&'a [CanonicalTarget]>, InhabitanceError> {
+    let TypeKind::Nominal {
+        head: NominalHead::Declaration(owner @ CanonicalTarget::External(_)),
+        substitution,
+    } = kind
+    else {
+        return Ok(None);
+    };
+    if signatures.types().substitution(*substitution)?.is_empty()
+        && let FactState::Known(DeclarationSignature::Enum {
+            generic_parameters,
+            variants,
+        }) = signatures.declaration(owner)
+        && generic_parameters.is_empty()
+    {
+        return Ok(Some(variants));
+    }
+    Ok(None)
 }
