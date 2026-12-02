@@ -60,7 +60,7 @@ fn variant(label: &str, payload: TrustedEnumPayload) -> TrustedEnumVariant {
     }
 }
 
-fn check(catalog: &TrustedCatalog, functions: &str, expected: CompileDisposition) {
+fn compile(catalog: &TrustedCatalog, functions: &str) -> CompileAttempt {
     let source = format!(
         "import std::test::Choice\nstruct Inner[T] {{ field v: T }}\nstruct Outer[T] {{ field v: Inner[T] }}\n{functions}\nfn main!() -> Unit = ()"
     );
@@ -73,7 +73,11 @@ fn check(catalog: &TrustedCatalog, functions: &str, expected: CompileDisposition
             Some(catalog),
         )
         .unwrap();
-    let result = CompileAttempt::finalize(session.seal(None).unwrap(), None).unwrap();
+    CompileAttempt::finalize(session.seal(None).unwrap(), None).unwrap()
+}
+
+fn check(catalog: &TrustedCatalog, functions: &str, expected: CompileDisposition) {
+    let result = compile(catalog, functions);
     assert_eq!(
         result.disposition(),
         expected,
@@ -126,6 +130,23 @@ fn catalog_enum_storage_uses_the_sum_of_variant_products() {
             vec![dead, variant("Live", TrustedEnumPayload::Absent)],
             "None => 0, Some(_) => 1",
         ),
+        (
+            vec![variant(
+                "Error",
+                TrustedEnumPayload::Tuple(Box::new([nominal(external_id(TEXT_ERROR), [])])),
+            )],
+            "None => 0, Some(_) => 1",
+        ),
+        (
+            vec![variant(
+                "Error",
+                TrustedEnumPayload::Tuple(Box::new([
+                    nominal(external_id(TEXT_ERROR), []),
+                    TrustedTypeExpr::Never,
+                ])),
+            )],
+            "None => 0",
+        ),
     ] {
         let catalog = choice(vec![], variants);
         let direct = format!("fn direct(x: Opt[Choice]) -> i64 = match x {{ {arms} }}");
@@ -134,6 +155,9 @@ fn catalog_enum_storage_uses_the_sum_of_variant_products() {
             nested.clone(),
             format!("{direct}\n{nested}"),
             format!("{nested}\n{direct}"),
+            format!(
+                "struct Field[T] {{ field item: Choice\nfield t: T }}\nstruct Holder[T] {{ field inner: Field[T] }}\nfn stored(x: Opt[Holder[i64]]) -> i64 = match x {{ {arms} }}"
+            ),
         ] {
             check(&catalog, &functions, CompileDisposition::Succeeded);
         }
@@ -141,7 +165,7 @@ fn catalog_enum_storage_uses_the_sum_of_variant_products() {
 }
 
 #[test]
-fn catalog_enum_storage_does_not_open_recursive_or_generic_actuals() {
+fn nested_recursive_or_generic_catalog_enums_remain_unclassified() {
     let recursive = intrinsic(IntrinsicNominal::Box, [nominal(external_id(CHOICE), [])]);
     for (catalog, ty) in [
         (
@@ -175,5 +199,75 @@ fn catalog_enum_storage_does_not_open_recursive_or_generic_actuals() {
         ] {
             check(&catalog, &functions, CompileDisposition::Unsupported);
         }
+    }
+}
+
+#[test]
+fn recursive_catalog_fields_preserve_independent_source_facts() {
+    let recursive = intrinsic(IntrinsicNominal::Box, [nominal(external_id(CHOICE), [])]);
+    let catalog = choice(
+        vec![],
+        vec![variant(
+            "Next",
+            TrustedEnumPayload::Tuple(Box::new([recursive])),
+        )],
+    );
+    let envelope = "struct Envelope[T] { field inner: Mask[T] }";
+    for (fields, ty, arms) in [
+        ("field token: T\nfield chain: Choice", "Never", "None => 0"),
+        ("field chain: Choice\nfield token: T", "Never", "None => 0"),
+        (
+            "field either: Res[T, Choice]",
+            "i64",
+            "None => 0, Some(_) => 1",
+        ),
+        (
+            "field either: Res[Choice, T]",
+            "i64",
+            "None => 0, Some(_) => 1",
+        ),
+    ] {
+        let source = format!(
+            "struct Mask[T] {{ {fields} }}\n{envelope}\nfn pick(x: Opt[Envelope[{ty}]]) -> i64 = match x {{ {arms} }}"
+        );
+        check(&catalog, &source, CompileDisposition::Succeeded);
+    }
+}
+
+#[test]
+fn the_same_type_in_a_catalog_cycle_and_in_source_has_order_independent_coverage() {
+    let boxed = intrinsic(IntrinsicNominal::Box, [nominal(external_id(CHOICE), [])]);
+    let either = intrinsic(
+        IntrinsicNominal::Res,
+        [TrustedTypeExpr::Primitive(PrimitiveType::I64), boxed],
+    );
+    let catalog = choice(
+        vec![],
+        vec![variant(
+            "Next",
+            TrustedEnumPayload::Tuple(Box::new([either])),
+        )],
+    );
+    let known = "fn known(x: Opt[Outer[Res[i64, Box[Choice]]]]) -> i64 = match x { None => 0 }";
+    let undecided =
+        "fn undecided(x: Opt[Outer[Choice]]) -> i64 = match x { None => 0, Some(_) => 1 }";
+    check(&catalog, known, CompileDisposition::Rejected);
+    check(&catalog, undecided, CompileDisposition::Unsupported);
+    for source in [
+        format!("{known}\n{undecided}"),
+        format!("{undecided}\n{known}"),
+    ] {
+        let result = compile(&catalog, &source);
+        let CompileAttempt::Unsupported(attempt) = result else {
+            panic!("{source}\n{}", result.render_human());
+        };
+        let diagnostics = attempt.diagnostics().diagnostics();
+        assert!(
+            diagnostics
+                .iter()
+                .map(|d| d.code().as_str())
+                .eq(["MATCH_NON_EXHAUSTIVE"]),
+            "{source}\n{diagnostics:?}"
+        );
     }
 }

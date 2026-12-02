@@ -51,9 +51,15 @@ impl Transfer {
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum TypeContext {
+    Storage,
+    Argument,
+    Catalog,
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum Term {
-    Storage(TypeId),
-    Argument(TypeId),
+    Type(TypeId, TypeContext),
     Declaration(DefId),
     Variant(DefId),
     CatalogVariant(TypeId, usize),
@@ -95,12 +101,19 @@ enum Formula {
     Leaf(Transfer),
     Fold(Fold, Vec<Term>),
     Apply { owner: DefId, inputs: Vec<Term> },
+    CatalogFact(Term),
 }
 
 impl Formula {
-    fn fields(fields: Option<Vec<TypeId>>, child: fn(TypeId) -> Term) -> Self {
+    fn fields(fields: Option<Vec<TypeId>>, context: TypeContext) -> Self {
         match fields {
-            Some(fields) => Self::Fold(Fold::Product, fields.into_iter().map(child).collect()),
+            Some(fields) => Self::Fold(
+                Fold::Product,
+                fields
+                    .into_iter()
+                    .map(|ty| Term::Type(ty, context))
+                    .collect(),
+            ),
             None => Self::Leaf(Transfer::constant(Unclassified)),
         }
     }
@@ -109,14 +122,15 @@ impl Formula {
         match self {
             Self::Leaf(_) => &[],
             Self::Fold(_, inputs) | Self::Apply { inputs, .. } => inputs,
+            Self::CatalogFact(term) => std::slice::from_ref(term),
         }
     }
 }
 
 #[derive(Default)]
 pub(super) struct StorageSummaries {
-    // A cycle makes its dependent templates ineligible, even when an operand
-    // would mask the cycle. A changed-argument cut belongs to the caller's path.
+    // A changed-argument source cut belongs to the caller's path. A catalog
+    // payload and a source argument with the same TypeId have distinct terms.
     completed: HashMap<Term, Option<Transfer>>,
 }
 
@@ -127,7 +141,7 @@ impl StorageSummaries {
         facts: &InhabitanceFacts,
         root: TypeId,
     ) -> Result<Possibility, InhabitanceError> {
-        let root = Term::Storage(root);
+        let root = Term::Type(root, TypeContext::Storage);
         if !self.completed.contains_key(&root) {
             let frame = |term: Term| -> Result<_, InhabitanceError> {
                 Ok((term, term.formula(signatures, facts)?, 0))
@@ -158,6 +172,11 @@ impl StorageSummaries {
         match formula {
             Formula::Leaf(value) => Some(value),
             Formula::Fold(fold, terms) => fold.evaluate(terms.iter().map(input)),
+            // Catalog terms cannot reach source terms, so this proof has finished.
+            // Its cycle cut leaves just this operand unknown in the source.
+            Formula::CatalogFact(term) => {
+                Some(self.completed[&term].unwrap_or(Transfer::constant(Unclassified)))
+            }
             Formula::Apply { owner, inputs } => {
                 let (callee, arguments) = inputs.split_first()?;
                 let transfer = input(callee)?;
@@ -192,9 +211,6 @@ impl Term {
         facts: &InhabitanceFacts,
     ) -> Result<Formula, InhabitanceError> {
         let constant = |value| Formula::Leaf(Transfer::constant(value));
-        let aggregate = |op, parts: &[TypeId], term: fn(TypeId) -> Self| {
-            Formula::Fold(op, parts.iter().copied().map(term).collect())
-        };
         match self {
             Self::Declaration(id) => match signatures.declaration(&CanonicalTarget::Source(id)) {
                 FactState::Known(DeclarationSignature::Struct { storage_fields, .. }) => {
@@ -202,7 +218,7 @@ impl Term {
                         .iter()
                         .map(|f| field_type(signatures, f))
                         .collect::<Result<Option<Vec<_>>, _>>()?;
-                    Ok(Formula::fields(fields, Self::Storage))
+                    Ok(Formula::fields(fields, TypeContext::Storage))
                 }
                 FactState::Known(DeclarationSignature::Enum { variants, .. }) => {
                     let variants = variants
@@ -221,17 +237,17 @@ impl Term {
             },
             Self::Variant(id) => {
                 let fields = variant_members(signatures, &CanonicalTarget::Source(id))?;
-                Ok(Formula::fields(fields, Self::Storage))
+                Ok(Formula::fields(fields, TypeContext::Storage))
             }
             Self::CatalogVariant(ty, index) => {
                 let variants = closed_catalog_variants(signatures, signatures.types().kind(ty)?)?
                     .expect("catalog variant terms come from an immutable closed enum signature");
                 Ok(Formula::fields(
                     variant_members(signatures, &variants[index])?,
-                    Self::Argument,
+                    TypeContext::Catalog,
                 ))
             }
-            Self::Storage(ty) | Self::Argument(ty) => {
+            Self::Type(ty, context) => {
                 let kind = signatures.types().kind(ty)?;
                 if let TypeKind::GenericParameter(GenericParameterId::Source(id)) = kind {
                     return Ok(Formula::Leaf(Transfer::between(
@@ -243,16 +259,17 @@ impl Term {
                 if let Some(value) = MatchDomains::shallow_possibility(signatures, facts, kind) {
                     return Ok(constant(value));
                 }
-                let child = if matches!(self, Self::Argument(_)) {
-                    Self::Argument
-                } else {
-                    Self::Storage
+                let aggregate = |op, parts: &[TypeId]| {
+                    Formula::Fold(
+                        op,
+                        parts.iter().map(|&ty| Self::Type(ty, context)).collect(),
+                    )
                 };
                 Ok(match kind {
-                    TypeKind::Tuple(parts) => aggregate(Fold::Product, parts, child),
-                    TypeKind::ErrorUnion(parts) => aggregate(Fold::Sum, parts, child),
+                    TypeKind::Tuple(parts) => aggregate(Fold::Product, parts),
+                    TypeKind::ErrorUnion(parts) => aggregate(Fold::Sum, parts),
                     TypeKind::Reference { referent, .. } => {
-                        aggregate(Fold::Product, std::slice::from_ref(referent), child)
+                        aggregate(Fold::Product, std::slice::from_ref(referent))
                     }
                     TypeKind::Nominal {
                         head: NominalHead::Intrinsic(head),
@@ -261,19 +278,19 @@ impl Term {
                         let args = signatures.types().substitution(*substitution)?;
                         match head {
                             IntrinsicNominal::Opt => constant(Possible),
-                            IntrinsicNominal::Res => aggregate(Fold::Sum, args, child),
+                            IntrinsicNominal::Res => aggregate(Fold::Sum, args),
                             IntrinsicNominal::Box | IntrinsicNominal::Own => {
-                                aggregate(Fold::Product, args, child)
+                                aggregate(Fold::Product, args)
                             }
                         }
                     }
                     TypeKind::Nominal {
                         head: NominalHead::Declaration(CanonicalTarget::Source(id)),
                         substitution,
-                    } if matches!(self, Self::Storage(_)) => {
+                    } if context == TypeContext::Storage => {
                         let args = signatures.types().substitution(*substitution)?;
                         let inputs = std::iter::once(Self::Declaration(*id))
-                            .chain(args.iter().copied().map(Self::Argument))
+                            .chain(args.iter().map(|&ty| Self::Type(ty, TypeContext::Argument)))
                             .collect();
                         Formula::Apply { owner: *id, inputs }
                     }
@@ -281,6 +298,9 @@ impl Term {
                         head: NominalHead::Declaration(CanonicalTarget::External(_)),
                         ..
                     } => match closed_catalog_variants(signatures, kind)? {
+                        Some(_) if context != TypeContext::Catalog => {
+                            Formula::CatalogFact(Self::Type(ty, TypeContext::Catalog))
+                        }
                         Some(variants) => Formula::Fold(
                             Fold::Sum,
                             (0..variants.len())
