@@ -587,14 +587,14 @@ struct LiteralHead {
     exact_domain: bool,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum PatternValue {
     Bool(bool),
     Integer(IntegerValue),
     String(PatternStringId),
 }
 
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct PatternStringId(usize);
 
 #[derive(Default)]

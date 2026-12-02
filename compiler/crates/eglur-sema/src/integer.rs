@@ -1,7 +1,7 @@
 use crate::{CheckedNumericOperator, NumericFaultCause, PrimitiveType};
 
 /// Exact scalar integer, validated against its fixed-width or domain-scalar range.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct IntegerValue {
     primitive: PrimitiveType,
     value: i128,

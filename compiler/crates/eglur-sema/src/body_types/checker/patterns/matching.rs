@@ -1,5 +1,9 @@
 use super::*;
 
+mod product;
+pub(in super::super) use product::ProductRow;
+use product::ProductRowCapture;
+
 #[derive(Default)]
 struct CarrierBindings {
     enclosing: Option<OriginId>,
@@ -19,25 +23,31 @@ impl CarrierBindings {
     }
 }
 
-pub(in super::super) struct ValidatedLiteral<'hir> {
+#[derive(Clone, Copy)]
+struct ValidatedLiteral<'hir> {
     literal: &'hir Literal,
     integer: Option<IntegerValue>,
     exact_domain: bool,
 }
 
-impl PatternCheck<ValidatedLiteral<'_>> {
-    /// Index only the literal that survives structural validation of the whole arm.
+pub(in super::super) struct ValidatedMatchPattern<'hir> {
+    head: PatternCheck<ValidatedLiteral<'hir>>,
+    product: ProductRowCapture<'hir>,
+}
+
+impl ValidatedMatchPattern<'_> {
     pub(in super::super) fn for_search(
         self,
         strings: &mut MatchStrings,
         file: FileId,
         use_nested: bool,
-    ) -> Result<PatternCheck, BodyTypingError> {
-        Ok(PatternCheck {
-            constructor: self.constructor,
-            extent: self.extent.for_search(strings, file)?,
-            requires_never: self.requires_never,
-            nested: match self.nested {
+    ) -> Result<(PatternCheck, Option<ProductRow>), BodyTypingError> {
+        let row = self.product.finish(&self.head, strings, file)?;
+        let head = PatternCheck {
+            constructor: self.head.constructor,
+            extent: self.head.extent.for_search(strings, file)?,
+            requires_never: self.head.requires_never,
+            nested: match self.head.nested {
                 Some(pattern) if use_nested => Some(NestedConstructor {
                     head: pattern.head,
                     extent: pattern.extent.for_search(strings, file)?,
@@ -45,8 +55,9 @@ impl PatternCheck<ValidatedLiteral<'_>> {
                 }),
                 _ => None,
             },
-            binding: self.binding,
-        })
+            binding: self.head.binding,
+        };
+        Ok((head, row))
     }
 }
 
@@ -61,28 +72,37 @@ impl PatternExtent<ValidatedLiteral<'_>> {
             PatternExtent::Partial => PatternExtent::Partial,
             PatternExtent::WithKnownMiss => PatternExtent::WithKnownMiss,
             PatternExtent::Literal(head) => {
-                let literal = head.literal;
-                let invalid = || BodyTypingError::InvalidPatternLiteral {
-                    file,
-                    origin: literal.origin(),
-                };
-                let value = match literal.kind() {
-                    LiteralKind::Integer => head.integer.map(PatternValue::Integer),
-                    LiteralKind::Bool => Some(PatternValue::Bool(
-                        literal.bool_value().ok_or_else(invalid)?,
-                    )),
-                    LiteralKind::String => Some(PatternValue::String(
-                        strings.intern(literal.string_value().ok_or_else(invalid)?),
-                    )),
-                    _ => None,
-                };
-                value.map_or(PatternExtent::Partial, |value| {
-                    PatternExtent::Literal(LiteralHead {
-                        value,
-                        exact_domain: head.exact_domain,
+                head.value(strings, file)?
+                    .map_or(PatternExtent::Partial, |value| {
+                        PatternExtent::Literal(LiteralHead {
+                            value,
+                            exact_domain: head.exact_domain,
+                        })
                     })
-                })
             }
+        })
+    }
+}
+
+impl ValidatedLiteral<'_> {
+    fn value(
+        self,
+        strings: &mut MatchStrings,
+        file: FileId,
+    ) -> Result<Option<PatternValue>, BodyTypingError> {
+        let invalid = || BodyTypingError::InvalidPatternLiteral {
+            file,
+            origin: self.literal.origin(),
+        };
+        Ok(match self.literal.kind() {
+            LiteralKind::Integer => self.integer.map(PatternValue::Integer),
+            LiteralKind::Bool => Some(PatternValue::Bool(
+                self.literal.bool_value().ok_or_else(invalid)?,
+            )),
+            LiteralKind::String => Some(PatternValue::String(
+                strings.intern(self.literal.string_value().ok_or_else(invalid)?),
+            )),
+            _ => None,
         })
     }
 }
@@ -92,6 +112,7 @@ enum PatternPlan<'hir> {
     Child {
         pattern: PatternId,
         expected: TypeId,
+        field: Option<usize>,
         continuation: PatternContinuation<'hir>,
     },
 }
@@ -155,7 +176,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         context: BodyContext<'_, 'body>,
         pattern_id: PatternId,
         expected: TypeId,
-    ) -> Result<Outcome<PatternCheck<ValidatedLiteral<'body>>>, BodyFlow> {
+    ) -> Result<Outcome<ValidatedMatchPattern<'body>>, BodyFlow> {
         context
             .body
             .pattern(pattern_id)
@@ -169,9 +190,17 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         let mut pending = (pattern_id, expected);
         let mut continuations = Vec::new();
         let never = self.signatures.types().never();
+        let mut row = ProductRowCapture::new(matches!(
+            self.signatures.types().kind(expected)?,
+            TypeKind::Nominal {
+                head: NominalHead::Declaration(CanonicalTarget::Source(_)),
+                ..
+            }
+        ));
         loop {
             let mut plan =
                 self.prepare_match_pattern(context, pending.0, pending.1, owners.as_mut())?;
+            row.visit(&plan);
             if pending.1 == never
                 && let PatternPlan::Complete(Outcome::Known(part)) = &mut plan
             {
@@ -182,14 +211,18 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     PatternPlan::Child {
                         pattern,
                         expected,
+                        field,
                         continuation,
                     } => {
-                        continuations.push(continuation);
+                        if let Some(slot) = field {
+                            row.enter_field(slot);
+                        }
+                        continuations.push((continuation, field.is_some()));
                         pending = (pattern, expected);
                         break;
                     }
                     PatternPlan::Complete(outcome) => {
-                        let Some(continuation) = continuations.pop() else {
+                        let Some((continuation, in_field)) = continuations.pop() else {
                             if matches!(outcome, Outcome::Known(_))
                                 && let Some(poison) = self.match_binding_error(
                                     context,
@@ -199,8 +232,13 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                             {
                                 return Ok(Outcome::Poisoned(poison));
                             }
-                            return Ok(outcome);
+                            return Ok(
+                                outcome.map(|head| ValidatedMatchPattern { head, product: row })
+                            );
                         };
+                        if in_field {
+                            row.leave_field();
+                        }
                         plan = self.resume_match_pattern(continuation, outcome, owners.as_mut())?;
                     }
                 }
@@ -302,6 +340,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 Ok(PatternPlan::Child {
                     pattern: *pattern,
                     expected,
+                    field: None,
                     continuation: PatternContinuation::Alias {
                         binding,
                         expected,
@@ -312,6 +351,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             PatternKind::Group(pattern) => Ok(PatternPlan::Child {
                 pattern: *pattern,
                 expected,
+                field: None,
                 continuation: PatternContinuation::Group,
             }),
             PatternKind::Literal(literal) => {
@@ -447,6 +487,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         Ok(PatternPlan::Child {
             pattern,
             expected: types[type_index],
+            field: Some(type_index),
             continuation: PatternContinuation::Tuple {
                 cursor,
                 types,
@@ -622,6 +663,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 Ok(PatternPlan::Child {
                     pattern,
                     expected: child_type,
+                    field: Some(type_index),
                     continuation: if arity == 1 {
                         PatternContinuation::UnaryVariant(contract.declaration)
                     } else {
@@ -695,6 +737,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 Ok(PatternPlan::Child {
                     pattern,
                     expected: types[type_index],
+                    field: Some(type_index),
                     continuation: PatternContinuation::Tuple {
                         cursor,
                         types,
@@ -726,6 +769,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 Ok(PatternPlan::Child {
                     pattern,
                     expected,
+                    field: Some(type_index),
                     continuation: PatternContinuation::Variant {
                         cursor,
                         templates,

@@ -6,6 +6,7 @@ mod matching;
 
 pub(super) use bindings::PatternBindingScratch;
 use construction::PatternConstructorShape;
+pub(super) use matching::ProductRow;
 
 #[cfg(test)]
 mod construction_tests;
