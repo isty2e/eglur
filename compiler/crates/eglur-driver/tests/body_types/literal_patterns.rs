@@ -90,20 +90,25 @@ fn bool_is_exhausted_only_in_its_own_domain_and_strings_always_have_more_values(
 }
 
 #[test]
-fn rejects_the_later_arm_in_the_conformance_fixture() {
+fn rejects_the_later_arm_in_the_conformance_fixtures() {
     let suite: serde_yaml::Value = serde_yaml::from_str(include_str!(
         "../../../../../tests/conformance/core/conditionals.yaml"
     ))
     .unwrap();
-    let case = suite["tests"]
-        .as_sequence()
-        .unwrap()
-        .iter()
-        .find(|case| {
-            case["id"].as_str() == Some("CFL-duplicate-literal-match-arm-is-compile-error")
-        })
-        .unwrap();
-    check(case["code"].as_str().unwrap(), Some((UNREACHABLE, "1")));
+    let cases = suite["tests"].as_sequence().unwrap();
+    for (id, pattern) in [
+        ("CFL-duplicate-literal-match-arm-is-compile-error", "1"),
+        (
+            "CFL-repeated-product-pattern-is-unreachable",
+            "Tag::Pair(true, _)",
+        ),
+    ] {
+        let case = cases
+            .iter()
+            .find(|case| case["id"].as_str() == Some(id))
+            .unwrap();
+        check(case["code"].as_str().unwrap(), Some((UNREACHABLE, pattern)));
+    }
 }
 
 #[test]
@@ -358,6 +363,106 @@ fn source_enum_coverage_uses_the_instantiated_payload_product() {
 }
 
 #[test]
+fn source_product_duplicates_use_the_whole_validated_row() {
+    let source = |arms: &str| {
+        format!(
+            "enum Tag {{ Pair(Bool, Bool)\nOther(Bool, Bool)\nEnd }}\n{}",
+            pick("Tag", arms)
+        )
+    };
+    let row = "Tag::Pair(true, _)";
+    for (earlier, later) in [
+        (row, row),
+        ("Tag::Pair(true, ..)", "Tag::Pair((true), value)"),
+        ("whole @ Tag::Pair(true, false)", "Tag::Pair(true, false)"),
+    ] {
+        for guard in ["", " if flag"] {
+            check(
+                &source(&format!(
+                    "{earlier} => 0, Tag::Other(true, _) => 3, {later}{guard} => false, _ => 2"
+                )),
+                Some((UNREACHABLE, later)),
+            );
+        }
+        check(
+            &source(&format!("{earlier} if flag => 0, {later} => 1, _ => 2")),
+            None,
+        );
+    }
+    for other in [
+        "Tag::Pair(_, true)",
+        "Tag::Pair(false, _)",
+        "Tag::Other(true, _)",
+    ] {
+        check(&source(&format!("{row} => 0, {other} => 1, _ => 2")), None);
+    }
+}
+
+#[test]
+fn product_equality_uses_typed_literals_and_nested_field_positions() {
+    let source = |arms: &str| {
+        format!(
+            "enum Tag {{ Row((i64, Str), Opt[Bool])\nEnd }}\n{}",
+            pick("Tag", arms)
+        )
+    };
+    let first = r#"Tag::Row((1_0, "a"), Some(true))"#;
+    let equal = r#"Tag::Row((10, "\u{61}"), Some(true))"#;
+    check(
+        &source(&format!("{first} => 0, {equal} => 1, _ => 2")),
+        Some((UNREACHABLE, equal)),
+    );
+    for other in [
+        r#"Tag::Row((10, "b"), Some(true))"#,
+        r#"Tag::Row((11, "a"), Some(true))"#,
+        r#"Tag::Row((10, "a"), None)"#,
+        r#"Tag::Row((10, "a"), Some(false))"#,
+    ] {
+        check(
+            &source(&format!("{first} => 0, {other} => 1, _ => 2")),
+            None,
+        );
+    }
+}
+
+#[test]
+fn product_equality_distinguishes_an_inner_field_from_the_next_outer_field() {
+    let source = format!(
+        "enum Tag {{ Row((Bool, Bool), Bool)\nEnd }}\n{}",
+        pick(
+            "Tag",
+            "Tag::Row((true, _), true) => 0, Tag::Row((true, true), _) => 1, _ => 2"
+        )
+    );
+    check(&source, None);
+}
+
+#[test]
+fn a_product_with_an_unclassified_field_is_not_keyed_by_its_other_fields() {
+    let source = format!(
+        "enum Tag {{ Row(f64, Bool)\nEnd }}\n{}",
+        pick(
+            "Tag",
+            "Tag::Row(1.0, true) => 0, Tag::Row(2.0, true) => 1, _ => 2"
+        )
+    );
+    check(&source, None);
+}
+
+#[test]
+fn invalid_patterns_and_guards_still_precede_duplicate_product_diagnostics() {
+    let source = |arms: &str| format!("enum Tag {{ Row(i8, Bool)\nEnd }}\n{}", pick("Tag", arms));
+    check(
+        &source("Tag::Row(1, _) => 0, Tag::Row(1, _) => 1, Tag::Row(128, _) => 2, _ => 3"),
+        Some(("INT_OVERFLOW", "128")),
+    );
+    check(
+        &source("Tag::Row(1, _) => 0, Tag::Row(1, _) if 7 => 1, _ => 2"),
+        Some(("MATCH_GUARD_TYPE_MISMATCH", "7")),
+    );
+}
+
+#[test]
 fn opaque_source_payload_patterns_are_not_evidence_of_a_gap() {
     let source = |arms: &str| {
         format!(
@@ -408,8 +513,12 @@ fn a_literal_in_one_product_arm_leaves_an_input_for_the_fallback() {
     ] {
         check(&program(arms), None);
     }
+    check(
+        &program("Tag::Pair(true, _) => { return 0 }, Tag::Pair(true, _) => 1, Tag::End => false"),
+        Some((UNREACHABLE, "Tag::Pair(true, _)")),
+    );
     let ambiguous = attempt(&program(
-        "Tag::Pair(true, _) => { return 0 }, Tag::Pair(true, _) => 1, Tag::End => false",
+        "Tag::Pair(true, _) => { return 0 }, Tag::Pair(_, true) => 1, Tag::End => false",
     ));
     assert!(
         matches!(ambiguous, CompileAttempt::Unsupported(_)),

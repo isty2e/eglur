@@ -576,7 +576,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     .search
                     .as_ref()
                     .is_some_and(ArmSearch::checks_nested_option);
-                let pattern =
+                let (pattern, row) =
                     pattern.for_search(&mut frame.strings, context.source.file(), use_nested)?;
                 self.install_match_bindings(module, arm.pattern)?;
                 let refine_guard = arm.guard.is_some()
@@ -591,7 +591,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     self.check_match_leaf(&mut frame.search, leaf)?;
                 }
                 if let Some(search) = &mut frame.search {
-                    entry = entry.strict(search.enter(arm, pattern));
+                    entry = entry.strict(search.enter(arm, pattern, row));
                     constructors = search.whole_constructors();
                     if entry.is_present() && search.uncertain_entry() {
                         self.demand_unimplemented(

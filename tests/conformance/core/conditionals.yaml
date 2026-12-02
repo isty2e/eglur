@@ -1004,6 +1004,32 @@ tests:
       - unreachable
       - arm
       data_keys: []
+- id: CFL-repeated-product-pattern-is-unreachable
+  category: control_flow
+  title: Repeated product pattern is unreachable
+  code: |
+    enum Tag {
+      Pair(Bool, Bool)
+      End
+    }
+
+    fn pick(value: Tag) -> i64 = match value {
+      Tag::Pair(true, _) => 0,
+      Tag::Pair(true, _) => 1, // @primary repeated-row
+      _ => 2,
+    }
+
+    fn main!() -> Res[Str, Str] = Ok("x")
+  expect:
+    compile_error:
+      code: MATCH_UNREACHABLE_ARM
+      message_contains:
+      - match
+      - unreachable
+      - arm
+      data_keys: []
+      primary_span:
+        marker: repeated-row
 - id: CFL-both-boolean-values-cover-bool
   category: control_flow
   title: both Boolean values cover Bool

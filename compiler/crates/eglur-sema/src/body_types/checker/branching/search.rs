@@ -176,6 +176,7 @@ impl CoveredValues {
 struct CoveragePrefix {
     bare: CoveredValues,
     variants: BTreeMap<CanonicalTarget, CoveredValues>,
+    product_rows: std::collections::HashSet<patterns::ProductRow>,
     whole_source_variants: usize,
     opaque_source_variants: usize,
     unresolved_source_overlap: bool,
@@ -199,6 +200,7 @@ impl CoveragePrefix {
         Self {
             bare: CoveredValues::default(),
             variants,
+            product_rows: Default::default(),
             whole_source_variants: 0,
             opaque_source_variants: 0,
             unresolved_source_overlap: false,
@@ -250,6 +252,7 @@ impl CoveragePrefix {
         arm: &eglur_hir::MatchArm,
         pattern: PatternCheck,
         overlap: bool,
+        product: Option<patterns::ProductRow>,
     ) -> bool {
         if let MatchDomain::Source(en) = domain
             && pattern
@@ -278,7 +281,19 @@ impl CoveragePrefix {
             None => &mut self.bare,
         };
         let was_uncertain = values.may_cover_remainder();
-        let head = values.observe(pattern.extent, arm.guard.is_some());
+        let guarded = arm.guard.is_some();
+        let duplicate = product.is_some_and(|row| {
+            if guarded {
+                self.product_rows.contains(&row)
+            } else {
+                !self.product_rows.insert(row)
+            }
+        });
+        let head = if duplicate {
+            HeadCoverage::AlreadyCovered
+        } else {
+            values.observe(pattern.extent, guarded)
+        };
         let now_uncertain = values.may_cover_remainder();
         if !bare && matches!(domain, MatchDomain::Source(_)) && was_uncertain != now_uncertain {
             if now_uncertain {
@@ -582,6 +597,7 @@ impl ArmSearch {
         &mut self,
         arm: &eglur_hir::MatchArm,
         pattern: PatternCheck,
+        product: Option<patterns::ProductRow>,
     ) -> NormalContinuation {
         let (heads, shadowed_by_prefix, overlap) = match &mut self.coverage {
             SearchCoverage::Flat(domain, prefix) => {
@@ -605,7 +621,7 @@ impl ArmSearch {
                     }) == Possibility::Unclassified;
                 }
                 let overlap = prefix.source_entry_uncertain(domain, &pattern);
-                let shadowed = prefix.observe(domain, arm, pattern, overlap);
+                let shadowed = prefix.observe(domain, arm, pattern, overlap, product);
                 (heads, shadowed, overlap)
             }
             SearchCoverage::NestedOption(nested) => nested.observe(arm, &pattern),

@@ -8764,6 +8764,24 @@
       "origin": {
         "kind": "inline_conformance",
         "suite_id": "core-conditionals",
+        "test_id": "CFL-repeated-product-pattern-is-unreachable"
+      },
+      "public_examples": [],
+      "source": {
+        "kind": "utf8",
+        "text": "enum Tag {\n  Pair(Bool, Bool)\n  End\n}\n\nfn pick(value: Tag) -> i64 = match value {\n  Tag::Pair(true, _) => 0,\n  Tag::Pair(true, _) => 1, // @primary repeated-row\n  _ => 2,\n}\n\nfn main!() -> Res[Str, Str] = Ok(\"x\")\n"
+      }
+    },
+    {
+      "entrypoint": "compilation_unit",
+      "expectation": {
+        "diagnostic_code": null,
+        "kind": "success",
+        "primary_span": null
+      },
+      "origin": {
+        "kind": "inline_conformance",
+        "suite_id": "core-conditionals",
         "test_id": "CFL-res-never-never-allows-empty-match"
       },
       "public_examples": [],
@@ -40271,6 +40289,6 @@
       }
     }
   ],
-  "input_digest": "sha256:711fc286ba41bffe33706e62a4f5579afb792170f418cb16118018794a37651f",
+  "input_digest": "sha256:c837f7ae37f248dada56b953c2113debc766426585f1e77e0e33d357d6c3f963",
   "schema_version": "0.1"
 }
