@@ -11,7 +11,7 @@ use Possibility::{Impossible, Possible, Unclassified};
 
 // On the three-value chain, a min/max expression in one variable is a clamp.
 // Its endpoints also represent a constant when they coincide.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 struct Transfer {
     parameter: Option<DefId>,
     low: Possibility,
@@ -55,6 +55,12 @@ enum TypeContext {
     Storage,
     Argument,
     Catalog,
+}
+
+#[derive(Clone, Copy)]
+enum CatalogView {
+    Opaque,
+    Expanded,
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -132,6 +138,9 @@ pub(super) struct StorageSummaries {
     // A changed-argument source cut belongs to the caller's path. A catalog
     // payload and a source argument with the same TypeId have distinct terms.
     completed: HashMap<Term, Option<Transfer>>,
+    // A closed enum can change which parameter a unary summary depends on.
+    // Keep the source-only transfer if it differs, until actuals are applied.
+    opaque_overrides: HashMap<Term, Option<Transfer>>,
 }
 
 impl StorageSummaries {
@@ -156,34 +165,72 @@ impl StorageSummaries {
                     }
                 } else {
                     let (term, formula, _) = stack.pop().expect("current formula");
-                    self.completed
-                        .insert(term, self.evaluate(formula, signatures));
+                    self.complete(term, &formula, signatures);
                     active.remove(&term);
                 }
             }
         }
         // An unsubstituted parameter of the enclosing function is a
         // language-level Unknown and therefore possibly inhabited in a match.
-        Ok(self.completed[&root].map_or(Unclassified, |transfer| transfer.high))
+        let expanded = self.completed[&root].map_or(Unclassified, |transfer| transfer.high);
+        if let Some(Some(opaque)) = self.opaque_overrides.get(&root)
+            && opaque.high != Unclassified
+        {
+            debug_assert!(expanded == Unclassified || expanded == opaque.high);
+            return Ok(opaque.high);
+        }
+        Ok(expanded)
     }
 
-    fn evaluate(&self, formula: Formula, signatures: &DeclarationSignatures) -> Option<Transfer> {
-        let input = |term: &Term| self.completed.get(term).copied().flatten();
+    fn complete(&mut self, term: Term, formula: &Formula, signatures: &DeclarationSignatures) {
+        let expanded = self.evaluate(formula, signatures, CatalogView::Expanded);
+        if matches!(formula, Formula::CatalogFact(_))
+            || (!self.opaque_overrides.is_empty()
+                && formula
+                    .inputs()
+                    .iter()
+                    .any(|t| self.opaque_overrides.contains_key(t)))
+        {
+            let opaque = self.evaluate(formula, signatures, CatalogView::Opaque);
+            if opaque != expanded {
+                self.opaque_overrides.insert(term, opaque);
+            }
+        }
+        self.completed.insert(term, expanded);
+    }
+
+    fn evaluate(
+        &self,
+        formula: &Formula,
+        signatures: &DeclarationSignatures,
+        catalog: CatalogView,
+    ) -> Option<Transfer> {
+        let input = |term: &Term| {
+            if let CatalogView::Opaque = catalog
+                && let Some(value) = self.opaque_overrides.get(term)
+            {
+                return *value;
+            }
+            self.completed.get(term).copied().flatten()
+        };
         match formula {
-            Formula::Leaf(value) => Some(value),
+            Formula::Leaf(value) => Some(*value),
             Formula::Fold(fold, terms) => fold.evaluate(terms.iter().map(input)),
             // Catalog terms cannot reach source terms, so this proof has finished.
             // Its cycle cut leaves just this operand unknown in the source.
-            Formula::CatalogFact(term) => {
-                Some(self.completed[&term].unwrap_or(Transfer::constant(Unclassified)))
-            }
+            Formula::CatalogFact(term) => Some(match catalog {
+                CatalogView::Opaque => Transfer::constant(Unclassified),
+                CatalogView::Expanded => {
+                    self.completed[term].unwrap_or(Transfer::constant(Unclassified))
+                }
+            }),
             Formula::Apply { owner, inputs } => {
                 let (callee, arguments) = inputs.split_first()?;
                 let transfer = input(callee)?;
                 let Some(parameter) = transfer.parameter else {
                     return Some(transfer);
                 };
-                let target = CanonicalTarget::Source(owner);
+                let target = CanonicalTarget::Source(*owner);
                 let FactState::Known(
                     DeclarationSignature::Struct {
                         generic_parameters, ..

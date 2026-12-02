@@ -31,6 +31,38 @@ fn catalog_payload_in_nested_generic_fields_preserves_match_diagnostics() {
 }
 
 #[test]
+fn catalog_refinement_preserves_nested_generic_match_proofs() {
+    let declarations = concat!(
+        "import std::io::TextError\n",
+        "struct Leaf[A, B] { field left: Res[A, TextError]\nfield right: B }\n",
+        "struct Branch[A, B] { field value: Res[A, Leaf[A, B]] }\n",
+        "struct Tree[A, B] { field branch: Branch[A, B] }\n",
+        "struct Stored[A, B] { field leaf: Leaf[A, B] }",
+    );
+    let arms = "None => 0, Some(_) => 1";
+    let tree = "Opt[Tree[i64, i64]]";
+    check(&format!("{declarations}\n{}", pick(tree, arms)), None);
+
+    let from_source = format!("fn tree(x: {tree}) -> i64 = match x {{ {arms} }}");
+    let missing = pick(tree, "None => 0");
+    for prior in ["", from_source.as_str()] {
+        check(
+            &format!("{declarations}\n{prior}\n{missing}"),
+            Some(("MATCH_NON_EXHAUSTIVE", "None")),
+        );
+    }
+
+    let from_catalog =
+        format!("fn stored(x: Opt[Stored[Never, i64]]) -> i64 = match x {{ {arms} }}");
+    for (first, second) in [(&from_source, &from_catalog), (&from_catalog, &from_source)] {
+        check(
+            &format!("{declarations}\n{first}\n{second}\nfn main!() -> Unit = ()"),
+            None,
+        );
+    }
+}
+
+#[test]
 fn nested_generic_fields_preserve_and_exclude_residual_heads() {
     for (ty, arms, error) in [
         ("Opt[Outer[i64]]", "None => 0, Some(_) => 1", None),

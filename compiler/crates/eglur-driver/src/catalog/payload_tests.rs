@@ -235,6 +235,36 @@ fn recursive_catalog_fields_preserve_independent_source_facts() {
 }
 
 #[test]
+fn catalog_refinement_preserves_a_nested_empty_product() {
+    let catalog = choice(vec![], vec![]);
+    let declarations = concat!(
+        "struct Leaf[A, B] { field value: Res[(A, Choice), B] }\n",
+        "struct Branch[A, B] { field left: A\nfield right: Leaf[A, B] }\n",
+        "struct Tree[A, B] { field branch: Branch[A, B] }",
+    );
+    let source = |arms| {
+        format!("{declarations}\nfn pick(x: Opt[Tree[Never, i64]]) -> i64 = match x {{ {arms} }}")
+    };
+    check(
+        &catalog,
+        &source("None => 0"),
+        CompileDisposition::Succeeded,
+    );
+    let result = compile(&catalog, &source("None => 0, Some(_) => 1"));
+    let CompileAttempt::Rejected(rejected) = result else {
+        panic!("{}", result.render_human());
+    };
+    assert!(
+        rejected
+            .errors()
+            .diagnostics()
+            .iter()
+            .map(|d| d.code().as_str())
+            .eq(["MATCH_UNREACHABLE_ARM"])
+    );
+}
+
+#[test]
 fn the_same_type_in_a_catalog_cycle_and_in_source_has_order_independent_coverage() {
     let boxed = intrinsic(IntrinsicNominal::Box, [nominal(external_id(CHOICE), [])]);
     let either = intrinsic(
