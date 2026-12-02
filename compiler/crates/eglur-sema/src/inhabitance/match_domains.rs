@@ -16,6 +16,7 @@ pub(crate) enum Possibility {
     Possible,
 }
 
+#[derive(Clone)]
 pub(crate) enum PayloadDomain {
     Value(Possibility),
     Option { some: Possibility },

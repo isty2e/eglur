@@ -126,10 +126,11 @@ variant patterns remain unsupported.
 A match on a source enum can omit the wildcard when unguarded arms cover every
 possible variant. For a `Choice[T]` with variants `Value(T)` and `End`, a match
 on `Choice[Never]` needs only `Choice::End`; on `Choice[Bool]` it also needs
-to cover `Choice::Value`. For `Opt[Opt[i64]]`, the three unguarded patterns
-`None`, `Some(None)`, and `Some(Some(n))` cover every input.
-The checker can leave coverage undecided when it needs
-to expand a nested payload type or combine overlapping payload patterns.
+to cover `Choice::Value`. For ordinary values of nested `Opt` and `Res` types,
+the checker distinguishes two constructor levels. For example, the unguarded
+arms `Some(Ok(_))`, `Some(Err(_))`, and `None` cover `Opt[Res[i64, i64]]`.
+Deeper or overlapping payload patterns can leave coverage undecided. Omitting
+`None` in this example still leaves a gap, regardless of the `Some` patterns.
 
 The ownership pass checks straight-line code, `if` branches, `result` and
 `checked` exits, and `match` on ordinary values and owned `Opt` or `Res`

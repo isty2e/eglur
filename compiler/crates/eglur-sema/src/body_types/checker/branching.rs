@@ -6,6 +6,7 @@ use results::BranchResults;
 pub(super) use search::ArmSearch;
 pub(super) use search::Coverage;
 pub(super) use search::MatchDomain;
+pub(super) use search::ResidualBranch;
 
 #[cfg(test)]
 mod poison_tests;
@@ -450,7 +451,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             });
         }
         let validate = !frame.poison.has_poison() && !frame.unperformed && !frame.deferred;
-        if validate
+        while validate
             && let Some(leaf) = frame
                 .search
                 .as_ref()
@@ -553,8 +554,9 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
     ) -> Result<BranchPlan, BodyFlow> {
         let BodyContext { module, body, .. } = context;
         let arm = &frame.expression.arms[frame.next_arm];
+        let use_nested = frame.search.as_ref().is_some_and(ArmSearch::checks_nested);
         let pattern = if let Some(expected) = frame.scrutinee_type {
-            self.type_match_pattern(context, arm.pattern, expected)?
+            self.type_match_pattern(context, arm.pattern, expected, use_nested)?
         } else {
             Outcome::Unperformed
         };
@@ -572,10 +574,6 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         }
         match pattern {
             Outcome::Known(pattern) => {
-                let use_nested = frame
-                    .search
-                    .as_ref()
-                    .is_some_and(ArmSearch::checks_nested_option);
                 let (pattern, row) =
                     pattern.for_search(&mut frame.strings, context.source.file(), use_nested)?;
                 self.install_match_bindings(module, arm.pattern)?;
@@ -583,7 +581,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     && self.recorder.supports(CompileCapability::Typecheck(
                         TypecheckCapability::AnalyzeInhabitance,
                     ));
-                if let Some(leaf) = frame
+                while let Some(leaf) = frame
                     .search
                     .as_ref()
                     .and_then(|search| search.pending_leaf(&pattern, refine_guard))
@@ -591,7 +589,11 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     self.check_match_leaf(&mut frame.search, leaf)?;
                 }
                 if let Some(search) = &mut frame.search {
-                    entry = entry.strict(search.enter(arm, pattern, row));
+                    let witness = match search.pending_witness(&pattern) {
+                        Some(witness) => self.match_witness(witness)?,
+                        None => (Possibility::Unclassified, false),
+                    };
+                    entry = entry.strict(search.enter(arm, pattern, row, witness));
                     constructors = search.whole_constructors();
                     if entry.is_present() && search.uncertain_entry() {
                         self.demand_unimplemented(
@@ -639,11 +641,11 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             TypecheckCapability::AnalyzeInhabitance,
         )) {
             if let Some(search) = search {
-                search.check_leaf(self.match_domains.payload(
-                    self.signatures,
-                    self.inhabitance,
+                search.check_leaf(
                     ty,
-                )?);
+                    self.match_domains
+                        .payload(self.signatures, self.inhabitance, ty)?,
+                );
             }
         } else {
             *search = None;

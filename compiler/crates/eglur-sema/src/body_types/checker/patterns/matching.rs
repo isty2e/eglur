@@ -56,6 +56,7 @@ impl ValidatedMatchPattern<'_> {
                 _ => None,
             },
             binding: self.head.binding,
+            witness: self.head.witness,
         };
         Ok((head, row))
     }
@@ -176,6 +177,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         context: BodyContext<'_, 'body>,
         pattern_id: PatternId,
         expected: TypeId,
+        capture_witness: bool,
     ) -> Result<Outcome<ValidatedMatchPattern<'body>>, BodyFlow> {
         context
             .body
@@ -198,6 +200,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             }
         ));
         loop {
+            let mut expected_type = pending.1;
             let mut plan =
                 self.prepare_match_pattern(context, pending.0, pending.1, owners.as_mut())?;
             row.visit(&plan);
@@ -217,12 +220,26 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                         if let Some(slot) = field {
                             row.enter_field(slot);
                         }
-                        continuations.push((continuation, field.is_some()));
+                        continuations.push((continuation, field.is_some(), expected_type));
                         pending = (pattern, expected);
                         break;
                     }
-                    PatternPlan::Complete(outcome) => {
-                        let Some((continuation, in_field)) = continuations.pop() else {
+                    PatternPlan::Complete(mut outcome) => {
+                        if capture_witness
+                            && let Outcome::Known(check) = &mut outcome
+                            && check.witness.is_none()
+                            && matches!(
+                                check.extent,
+                                PatternExtent::All | PatternExtent::Literal(_)
+                            )
+                        {
+                            check.witness = Some(match &check.constructor {
+                                Some(head) => PatternWitness::Variant(expected_type, head.clone()),
+                                None => PatternWitness::Value(expected_type),
+                            });
+                        }
+                        let Some((continuation, in_field, parent_type)) = continuations.pop()
+                        else {
                             if matches!(outcome, Outcome::Known(_))
                                 && let Some(poison) = self.match_binding_error(
                                     context,
@@ -239,6 +256,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                         if in_field {
                             row.leave_field();
                         }
+                        expected_type = parent_type;
                         plan = self.resume_match_pattern(continuation, outcome, owners.as_mut())?;
                     }
                 }
@@ -835,27 +853,10 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             }
             _ => None,
         };
-        let roles = self
-            .match_variant_universe(scrutinee)?
-            .map(|r| r.map(Clone::clone));
         let residual = self.failure_carrier(scrutinee)?;
-        if let Some(roles) = &roles
-            && let Some(FailureCarrier {
-                family: FailureFamily::Opt,
-                payload: inner,
-                ..
-            }) = residual
-            && let Some(FailureCarrier {
-                family: FailureFamily::Opt,
-                payload: leaf,
-                ..
-            }) = self.failure_carrier(inner)?
-        {
-            return Ok(Some(branching::ArmSearch::nested_option(
-                roles.clone(),
-                leaf,
-            )));
-        }
+        let roles = residual
+            .and_then(|r| self.residual_match_roles(r.family))
+            .map(|r| r.map(Clone::clone));
         let domain = if roles.is_some() || owned_payloads.is_some() {
             let supported = self.recorder.supports(CompileCapability::Typecheck(
                 TypecheckCapability::AnalyzeInhabitance,
@@ -876,6 +877,11 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     }
                 }
             } else if let Some(residual) = residual {
+                if let Some(roles) = &roles
+                    && let Some(search) = self.nested_residual_search(residual, roles)?
+                {
+                    return Ok(Some(search));
+                }
                 for (head, ty) in heads
                     .iter_mut()
                     .zip([Some(residual.payload), residual.error])
@@ -919,6 +925,112 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         Ok(Some(branching::ArmSearch::new(domain)))
     }
 
+    fn nested_residual_search(
+        &mut self,
+        carrier: FailureCarrier,
+        roles: &[CanonicalTarget; 2],
+    ) -> Result<Option<branching::ArmSearch>, BodyFlow> {
+        let payloads = [Some(carrier.payload), carrier.error];
+        let mut splits = [None, None];
+        for (split, ty) in splits.iter_mut().zip(payloads) {
+            if let Some(ty) = ty
+                && let Some(inner) = self.failure_carrier(ty)?
+                && let Some(roles) = self.residual_match_roles(inner.family)
+            {
+                *split = Some((roles.map(Clone::clone), inner));
+            }
+        }
+        if splits.iter().all(Option::is_none) {
+            return Ok(None);
+        }
+
+        let mut leaf = |ty: Option<TypeId>| -> Result<_, BodyFlow> {
+            ty.map(|ty| {
+                let (shallow, _) = self.match_domains.residual_head(
+                    self.signatures,
+                    self.inhabitance,
+                    ty,
+                    false,
+                )?;
+                Ok((ty, shallow))
+            })
+            .transpose()
+        };
+        let mut branches = [
+            branching::ResidualBranch::Single(None),
+            branching::ResidualBranch::Single(None),
+        ];
+        for ((branch, split), ty) in branches.iter_mut().zip(splits).zip(payloads) {
+            *branch = match split {
+                Some((roles, inner)) => branching::ResidualBranch::Split(
+                    roles,
+                    [leaf(Some(inner.payload))?, leaf(inner.error)?],
+                ),
+                None => branching::ResidualBranch::Single(leaf(ty)?),
+            };
+        }
+        let option_roles = self
+            .residual_match_roles(FailureFamily::Opt)
+            .map(|rs| rs.map(Clone::clone));
+        Ok(Some(branching::ArmSearch::nested(
+            roles.clone(),
+            branches,
+            option_roles,
+        )))
+    }
+
+    pub(in super::super) fn match_witness(
+        &mut self,
+        witness: &PatternWitness,
+    ) -> Result<(Possibility, bool), BodyFlow> {
+        let analyze = self.recorder.supports(CompileCapability::Typecheck(
+            TypecheckCapability::AnalyzeInhabitance,
+        ));
+        let ty = match witness {
+            PatternWitness::Value(ty) => *ty,
+            PatternWitness::Variant(ty, head) => {
+                if let Some(carrier) = self.failure_carrier(*ty)?
+                    && let Some([left, right]) = self.residual_match_roles(carrier.family)
+                {
+                    if head == left {
+                        carrier.payload
+                    } else if head == right {
+                        let Some(error) = carrier.error else {
+                            return Ok((Possibility::Possible, false));
+                        };
+                        error
+                    } else {
+                        return Ok((Possibility::Unclassified, false));
+                    }
+                } else if analyze
+                    && let Some(domain) =
+                        self.match_domains.source_enums.get(self.signatures, *ty)?
+                {
+                    return Ok((
+                        if domain.is_impossible(head) {
+                            Possibility::Impossible
+                        } else {
+                            Possibility::Possible
+                        },
+                        true,
+                    ));
+                } else if let TypeKind::Nominal {
+                    head: NominalHead::Declaration(owner),
+                    ..
+                } = self.signatures.types().kind(*ty)?
+                    && matches!(self.signatures.declaration(owner), FactState::Known(DeclarationSignature::Enum { variants, .. }) if variants.as_ref() == std::slice::from_ref(head))
+                {
+                    *ty
+                } else {
+                    return Ok((Possibility::Unclassified, false));
+                }
+            }
+        };
+        Ok(self
+            .match_domains
+            .residual_head(self.signatures, self.inhabitance, ty, analyze)?)
+    }
+
     pub(in super::super) fn validate_match_coverage(
         &mut self,
         source: &SemanticSource<'_>,
@@ -951,24 +1063,18 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         &self,
         scrutinee: TypeId,
     ) -> Result<Option<[&CanonicalTarget; 2]>, BodyFlow> {
-        let TypeKind::Nominal { head, .. } = self.signatures.types().kind(scrutinee)? else {
-            return Ok(None);
+        Ok(self
+            .failure_carrier(scrutinee)?
+            .and_then(|carrier| self.residual_match_roles(carrier.family)))
+    }
+
+    fn residual_match_roles(&self, family: FailureFamily) -> Option<[&CanonicalTarget; 2]> {
+        let [left, right] = match family {
+            FailureFamily::Opt => [LanguageItem::OptSome, LanguageItem::OptNone],
+            FailureFamily::Res => [LanguageItem::ResOk, LanguageItem::ResErr],
         };
-        let intrinsic = |present, absent| {
-            let items = self.signatures.language_items();
-            Some([items.declaration(present)?, items.declaration(absent)?])
-        };
-        let variants = match head {
-            NominalHead::Intrinsic(IntrinsicNominal::Opt) => {
-                intrinsic(LanguageItem::OptSome, LanguageItem::OptNone)
-            }
-            NominalHead::Intrinsic(IntrinsicNominal::Res) => {
-                intrinsic(LanguageItem::ResOk, LanguageItem::ResErr)
-            }
-            NominalHead::Declaration(_) => None,
-            NominalHead::Intrinsic(IntrinsicNominal::Own | IntrinsicNominal::Box) => None,
-        };
-        Ok(variants)
+        let items = self.signatures.language_items();
+        Some([items.declaration(left)?, items.declaration(right)?])
     }
 
     pub(in super::super) fn pattern_origin(

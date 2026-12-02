@@ -155,6 +155,25 @@ fn exhaustive_source_enum_checks_ownership_on_each_live_arm() {
 }
 
 #[test]
+fn nested_result_paths_must_each_discharge_the_outer_owner() {
+    let source = |failure: &str| {
+        format!(
+            "fn f(x: Opt[Res[i64, i64]], r: Own[i64]) -> Unit = match x {{\n\
+         Some(Ok(_)) => {{ drop_own move r }}, Some(Err(_)) => {failure}, None => {{ drop_own move r }} }}"
+        )
+    };
+    assert!(matches!(
+        attempt(&source("{ drop_own move r }"), None).1,
+        CompileAttempt::Succeeded(_)
+    ));
+    let failures = diagnostics(&source("()"));
+    assert_eq!(
+        failures.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(),
+        ["OWNERSHIP_PATH_UNBALANCED"]
+    );
+}
+
+#[test]
 fn nested_option_paths_do_not_share_outer_ownership_consumption() {
     let source = |empty: &str| {
         format!(
