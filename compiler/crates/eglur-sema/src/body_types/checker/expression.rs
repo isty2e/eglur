@@ -413,6 +413,9 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
     ) -> Result<Outcome<TypedExpression>, BodyFlow> {
         let primitive = match literal.kind() {
             LiteralKind::Integer => return self.type_integer_literal(source, literal, request),
+            LiteralKind::Float if request.expected == TypeExpectation::Disputed => {
+                return Ok(Outcome::Deferred);
+            }
             LiteralKind::Float => match request.expected_type() {
                 Some(expected)
                     if matches!(

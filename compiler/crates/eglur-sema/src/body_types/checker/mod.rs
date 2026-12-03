@@ -447,12 +447,19 @@ impl BlockStep {
 
 #[derive(Clone)]
 struct TypeRequest {
-    expected: Option<TypeId>,
+    expected: TypeExpectation,
     custody: ExpectationCustody,
     work: Option<crate::AnalysisRootTicket>,
     allow_deferred: bool,
     default_integer: bool,
     value_required: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypeExpectation {
+    Absent,
+    Known(TypeId),
+    Disputed,
 }
 
 #[derive(Clone, Copy)]
@@ -558,6 +565,13 @@ struct PatternCheck<L = LiteralHead> {
     nested: Option<NestedConstructor<L>>,
     requires_never: bool,
     binding: Option<RootPatternBinding>,
+    witness: Option<PatternWitness>,
+}
+
+// A unary constructor preserves the existence of a matching payload, not its coverage.
+enum PatternWitness {
+    Value(TypeId),
+    Variant(TypeId, CanonicalTarget),
 }
 
 struct NestedConstructor<L> {
@@ -625,6 +639,7 @@ impl<L> PatternCheck<L> {
             nested: None,
             requires_never: false,
             binding: None,
+            witness: None,
         }
     }
 
@@ -695,6 +710,7 @@ impl<L> PatternCheck<L> {
             extent,
             nested,
             requires_never: payload.requires_never,
+            witness: payload.witness,
             binding: match payload.binding {
                 Some(RootPatternBinding::Whole(id)) => Some(RootPatternBinding::Payload(id)),
                 _ => None,
@@ -957,7 +973,7 @@ impl TypeRequest {
             None => (None, ExpectationCustody::Caller, None),
         };
         Self {
-            expected,
+            expected: expected.map_or(TypeExpectation::Absent, TypeExpectation::Known),
             custody,
             work,
             allow_deferred: false,
@@ -968,7 +984,7 @@ impl TypeRequest {
 
     const fn discarded() -> Self {
         Self {
-            expected: None,
+            expected: TypeExpectation::Absent,
             custody: ExpectationCustody::Caller,
             work: None,
             allow_deferred: false,
@@ -979,7 +995,7 @@ impl TypeRequest {
 
     const fn probe(custody: ExpectationCustody) -> Self {
         Self {
-            expected: None,
+            expected: TypeExpectation::Absent,
             custody,
             work: None,
             allow_deferred: true,

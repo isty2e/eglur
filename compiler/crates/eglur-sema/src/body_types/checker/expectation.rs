@@ -85,12 +85,22 @@ impl ExpectedType {
 
 impl TypeRequest {
     pub(super) fn expected(&self) -> Option<ExpectedType> {
-        self.expected
+        self.expected_type()
             .map(|ty| ExpectedType::new(ty, self.custody).with_work(self.work.clone()))
     }
 
     pub(super) fn expected_type(&self) -> Option<TypeId> {
-        self.expected
+        match self.expected {
+            TypeExpectation::Known(ty) => Some(ty),
+            TypeExpectation::Absent | TypeExpectation::Disputed => None,
+        }
+    }
+
+    pub(super) fn disputed_child(&self) -> Self {
+        Self {
+            expected: TypeExpectation::Disputed,
+            ..Self::probe(self.custody).with_work(self.work.clone())
+        }
     }
 
     pub(super) fn custody(&self) -> ExpectationCustody {
@@ -100,7 +110,11 @@ impl TypeRequest {
     /// Changes the expected type without discarding custody or inference flags.
     pub(super) fn retarget(&self, expected: Option<TypeId>) -> Self {
         Self {
-            expected,
+            expected: match expected {
+                Some(ty) => TypeExpectation::Known(ty),
+                None if self.expected == TypeExpectation::Disputed => TypeExpectation::Disputed,
+                None => TypeExpectation::Absent,
+            },
             ..self.clone()
         }
     }
@@ -120,6 +134,9 @@ impl TypeRequest {
 
     /// Starts definitive checking while retaining an existing whole demand.
     pub(super) fn definitive_child(&self, expected: Option<TypeId>) -> Self {
+        if expected.is_none() && self.expected == TypeExpectation::Disputed {
+            return self.clone();
+        }
         Self::local(expected)
             .with_custody(self.custody)
             .with_work(self.work.clone())

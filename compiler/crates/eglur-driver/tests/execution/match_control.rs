@@ -21,6 +21,27 @@ fn main!() -> Unit {
 }
 
 #[test]
+fn mixed_residual_match_executes_each_constructor_path() {
+    let source = r#"
+import std::test::emit!
+type Choice = Opt[Res[Str, Str]]
+fn pick(x: Choice) -> Str = match x {
+  Some(Err(e)) => e, None => "neither", Some(Ok(v)) => v
+}
+fn main!() -> Unit {
+  emit!(pick(Some(Ok("ok"))))
+  emit!(pick(Some(Err("err"))))
+  emit!(pick(None))
+}
+"#;
+    let (program, catalog, profile) = compile_single(source);
+    assert_eq!(
+        completed(&program, &catalog, &profile).events(),
+        ["ok", "err", "neither"].map(|s| eglur_driver::RuntimeEvent::Emitted(s.into()))
+    );
+}
+
+#[test]
 fn nested_option_match_executes_the_selected_constructor_path() {
     let source = r#"
 import std::test::emit!

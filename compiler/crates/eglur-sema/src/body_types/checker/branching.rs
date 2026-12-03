@@ -2,10 +2,11 @@ use super::*;
 
 mod results;
 mod search;
-use results::BranchResults;
+use results::{BranchResults, MatchResults};
 pub(super) use search::ArmSearch;
 pub(super) use search::Coverage;
 pub(super) use search::MatchDomain;
+pub(super) use search::ResidualBranch;
 
 #[cfg(test)]
 mod poison_tests;
@@ -102,8 +103,7 @@ pub(super) struct MatchFrame {
     next_arm: usize,
     scrutinee_type: Option<TypeId>,
     scrutinee_continuation: NormalContinuation,
-    results: BranchResults,
-    any_normal_arm: bool,
+    results: MatchResults,
     strings: MatchStrings,
     search: Option<ArmSearch>,
     entries: Vec<MatchArmControl>,
@@ -121,15 +121,30 @@ impl MatchFrame {
     }
 
     fn body_plan(self: Box<Self>, path: NormalContinuation) -> BranchPlan {
+        let outer = self.request.expected_type();
+        let request = if self.results.disputed_context(outer) {
+            self.request.disputed_child()
+        } else {
+            self.request
+                .definitive_child(self.results.prefix().or(outer))
+        };
         BranchPlan::MatchBody {
             region: self.region(),
             path,
             expression: self.expression.arms[self.next_arm].value,
-            request: self
-                .request
-                .definitive_child(self.results.prefix().or(self.request.expected_type())),
+            request,
             frame: self,
         }
+    }
+
+    fn finish_patterns(&mut self) -> Option<search::CheckedMatchPatterns> {
+        let search = self.search.take()?;
+        let missing = search.missing_entry_proof();
+        let mut checked = search.finish()?;
+        if self.results.has_alternative() && matches!(checked.coverage, Coverage::Exhaustive) {
+            checked.coverage = Coverage::Unknown(missing);
+        }
+        Some(checked)
     }
 }
 
@@ -418,8 +433,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             next_arm: 0,
             scrutinee_type: None,
             scrutinee_continuation: NormalContinuation::Absent,
-            results: BranchResults::Empty,
-            any_normal_arm: false,
+            results: MatchResults::default(),
             poison: PendingPoison::default(),
             unperformed: false,
             deferred: false,
@@ -451,6 +465,17 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         }
         let validate = !frame.poison.has_poison() && !frame.unperformed && !frame.deferred;
         if validate
+            && frame.results.failure_undecided
+            && let Some(search) = &frame.search
+        {
+            self.demand_unimplemented(
+                search.missing_entry_proof(),
+                source,
+                self.pattern_origin(source, frame.expression.arms[0].pattern)?,
+            );
+            return Ok(BranchPlan::Complete(Outcome::Unperformed));
+        }
+        while validate
             && let Some(leaf) = frame
                 .search
                 .as_ref()
@@ -479,7 +504,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         if (validate || recovering)
             && !frame.unperformed
             && !frame.deferred
-            && let Some(checked) = frame.search.take().and_then(ArmSearch::finish)
+            && let Some(checked) = frame.finish_patterns()
         {
             if validate {
                 match self.validate_match_coverage(
@@ -529,20 +554,12 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         if frame.deferred {
             return Ok(BranchPlan::Complete(Outcome::Deferred));
         }
-        let ty = frame
-            .results
-            .prefix()
-            .unwrap_or_else(|| self.signatures.types().never());
-        let arm_continuation = if frame.any_normal_arm {
-            NormalContinuation::Present
-        } else {
-            NormalContinuation::Absent
+        let (ty, continuation) = match frame.results.prefix() {
+            Some(ty) => (ty, frame.scrutinee_continuation),
+            None => (self.signatures.types().never(), NormalContinuation::Absent),
         };
         Ok(BranchPlan::Complete(Outcome::Known(
-            self.value_expression_with_continuation(
-                ty,
-                frame.scrutinee_continuation.strict(arm_continuation),
-            ),
+            self.value_expression_with_continuation(ty, continuation),
         )))
     }
 
@@ -553,8 +570,9 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
     ) -> Result<BranchPlan, BodyFlow> {
         let BodyContext { module, body, .. } = context;
         let arm = &frame.expression.arms[frame.next_arm];
+        let use_nested = frame.search.as_ref().is_some_and(ArmSearch::checks_nested);
         let pattern = if let Some(expected) = frame.scrutinee_type {
-            self.type_match_pattern(context, arm.pattern, expected)?
+            self.type_match_pattern(context, arm.pattern, expected, use_nested)?
         } else {
             Outcome::Unperformed
         };
@@ -572,10 +590,6 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         }
         match pattern {
             Outcome::Known(pattern) => {
-                let use_nested = frame
-                    .search
-                    .as_ref()
-                    .is_some_and(ArmSearch::checks_nested_option);
                 let (pattern, row) =
                     pattern.for_search(&mut frame.strings, context.source.file(), use_nested)?;
                 self.install_match_bindings(module, arm.pattern)?;
@@ -583,7 +597,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     && self.recorder.supports(CompileCapability::Typecheck(
                         TypecheckCapability::AnalyzeInhabitance,
                     ));
-                if let Some(leaf) = frame
+                while let Some(leaf) = frame
                     .search
                     .as_ref()
                     .and_then(|search| search.pending_leaf(&pattern, refine_guard))
@@ -591,16 +605,12 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     self.check_match_leaf(&mut frame.search, leaf)?;
                 }
                 if let Some(search) = &mut frame.search {
-                    entry = entry.strict(search.enter(arm, pattern, row));
+                    let witness = match search.pending_witness(&pattern) {
+                        Some(witness) => self.match_witness(witness)?,
+                        None => (Possibility::Unclassified, false),
+                    };
+                    entry = entry.strict(search.enter(arm, pattern, row, witness));
                     constructors = search.whole_constructors();
-                    if entry.is_present() && search.uncertain_entry() {
-                        self.demand_unimplemented(
-                            TypecheckCapability::AnalyzePatternCoverage,
-                            context.source,
-                            self.pattern_origin(context.source, arm.pattern)?,
-                        );
-                        frame.unperformed = true;
-                    }
                     if arm.guard.is_none() {
                         search.keep_misses();
                     }
@@ -639,11 +649,11 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             TypecheckCapability::AnalyzeInhabitance,
         )) {
             if let Some(search) = search {
-                search.check_leaf(self.match_domains.payload(
-                    self.signatures,
-                    self.inhabitance,
+                search.check_leaf(
                     ty,
-                )?);
+                    self.match_domains
+                        .payload(self.signatures, self.inhabitance, ty)?,
+                );
             }
         } else {
             *search = None;
@@ -731,30 +741,17 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             Outcome::Known(value)
                 if !guard_continuation.is_present()
                     || !value.normal_continuation.is_present()
-                    || frame.scrutinee_type.is_some() && frame.search.is_none()
-                    || frame.search.as_ref().is_some_and(|search| {
-                        search.uncertain_entry() || search.unclassified_entry()
-                    }) => {}
-            Outcome::Known(value)
-                if frame
+                    || frame.scrutinee_type.is_some() && frame.search.is_none() => {}
+            Outcome::Known(value) => {
+                let conditional = frame
                     .search
                     .as_ref()
-                    .is_some_and(ArmSearch::unresolved_overlap) =>
-            {
-                // A possible arm with the established result type cannot change the join.
-                if frame.results.prefix() != Some(value.ty) {
-                    let pattern = frame.expression.arms[frame.next_arm].pattern;
-                    self.demand_unimplemented(
-                        TypecheckCapability::AnalyzePatternCoverage,
-                        source,
-                        self.pattern_origin(source, pattern)?,
-                    );
-                    frame.unperformed = true;
-                }
-            }
-            Outcome::Known(value) => {
-                frame.any_normal_arm = true;
-                if let Some(mismatch) = frame.results.include(self.signatures.types(), value.ty)? {
+                    .is_some_and(ArmSearch::conditional_result);
+                if let Some(mismatch) =
+                    frame
+                        .results
+                        .include(self.signatures.types(), value.ty, conditional)?
+                {
                     let found = self.type_error(
                         source,
                         self.expression_origin(
@@ -770,6 +767,13 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             }
             Outcome::Poisoned(found) => frame.poison.include(&found)?,
             Outcome::Unperformed | Outcome::NotApplicable => frame.unperformed = true,
+            Outcome::Deferred
+                if frame
+                    .results
+                    .disputed_context(frame.request.expected_type()) =>
+            {
+                frame.results.defer_contextual_value();
+            }
             Outcome::Deferred => frame.deferred = true,
         }
         frame.next_arm += 1;
