@@ -77,6 +77,43 @@ fn a_leaf_constructor_can_leave_inputs_for_a_nested_fallback() {
 }
 
 #[test]
+fn nested_structural_overlap_does_not_change_mandatory_checks() {
+    let source = |arms: &str| format!("enum E {{ A(i64)\nB }}\n{}", pick("Opt[Res[E, i64]]", arms));
+    let broad = "Some(Ok(E::A(_)))";
+    let narrow = "Some(Ok(E::A(1)))";
+    check(
+        &source(&format!("{broad} => 1, {narrow} => 2, _ => 0")),
+        None,
+    );
+    check(
+        &source(&format!("{broad} => 1, {narrow} => false, _ => 0")),
+        Some(("MATCH_ARM_TYPE_MISMATCH", "false")),
+    );
+    check(
+        &source(&format!("{broad} => 1, {narrow} => 2")),
+        Some(("MATCH_NON_EXHAUSTIVE", broad)),
+    );
+    check(
+        &source(&format!("{narrow} => 1, {narrow} if flag => false, _ => 0")),
+        Some((UNREACHABLE, narrow)),
+    );
+}
+
+#[test]
+fn a_nested_structural_duplicate_has_no_normal_entry_only_after_a_stopping_guard() {
+    let pattern = "Some(Ok(E::A(1)))";
+    let source = |guard: &str| {
+        let arms = format!("{pattern} if {guard} => 1, {pattern} => false, _ => 0");
+        format!(
+            "enum E {{ A(i64)\nB }}\nfn test(n: i64) -> Bool = true\n{}",
+            pick("Opt[Res[E, i64]]", &arms)
+        )
+    };
+    check(&source("test({ return 7 })"), None);
+    check(&source("flag"), Some(("MATCH_ARM_TYPE_MISMATCH", "false")));
+}
+
+#[test]
 fn impossible_siblings_do_not_make_a_fallback_reachable() {
     for (decl, ty, sole) in [
         ("", "Opt[Never]", "None"),

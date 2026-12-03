@@ -1,4 +1,6 @@
 use super::*;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 #[derive(Eq, Hash, PartialEq)]
 enum RowPart<L> {
@@ -10,6 +12,91 @@ enum RowPart<L> {
 
 #[derive(Eq, Hash, PartialEq)]
 pub(in crate::body_types::checker) struct ProductRow(Box<[RowPart<PatternValue>]>);
+
+impl ProductRow {
+    // A whole constrained field may be absent in the earlier pattern. Never
+    // skip a constructor or a literal inside a field that both patterns test.
+    fn strictly_covers(&self, later: &Self) -> bool {
+        if self.0.len() >= later.0.len() {
+            return false;
+        }
+        let mut required = self.0.iter().peekable();
+        let mut extra_depth = 0usize;
+        for part in &later.0 {
+            if extra_depth == 0 && required.next_if_eq(&part).is_some() {
+                continue;
+            }
+            match part {
+                RowPart::Field(_) => extra_depth += 1,
+                RowPart::EndField if extra_depth != 0 => extra_depth -= 1,
+                _ if extra_depth != 0 => {}
+                _ => return false,
+            }
+        }
+        required.next().is_none()
+    }
+}
+
+#[derive(Default)]
+pub(in crate::body_types::checker) struct ProductPatterns {
+    unguarded: HashSet<Rc<ProductRow>>,
+    // One witness per constructor keeps advisory work bounded by the later
+    // pattern's size, even when a match contains many unrelated earlier arms.
+    witnesses: HashMap<Option<CanonicalTarget>, (Rc<ProductRow>, PatternId)>,
+    stopped: HashSet<Rc<ProductRow>>,
+    guarded: Option<Rc<ProductRow>>,
+}
+
+#[derive(Default)]
+pub(in crate::body_types::checker) struct ProductOverlap {
+    pub(in crate::body_types::checker) repeated: bool,
+    pub(in crate::body_types::checker) stopped: bool,
+    pub(in crate::body_types::checker) covered_by: Option<PatternId>,
+}
+
+impl ProductPatterns {
+    pub(in crate::body_types::checker) fn observe(
+        &mut self,
+        row: Option<ProductRow>,
+        head: Option<&CanonicalTarget>,
+        arm: &eglur_hir::MatchArm,
+    ) -> ProductOverlap {
+        self.guarded = None;
+        let Some(row) = row else {
+            return ProductOverlap::default();
+        };
+        let repeated = self.unguarded.contains(&row);
+        let stopped = self.stopped.contains(&row);
+        let head = head.cloned();
+        let covered_by = self
+            .witnesses
+            .get(&head)
+            .and_then(|(earlier, pattern)| earlier.strictly_covers(&row).then_some(*pattern));
+
+        if !repeated {
+            let row = Rc::new(row);
+            if arm.guard.is_none() {
+                self.unguarded.insert(Rc::clone(&row));
+                if !stopped && covered_by.is_none() {
+                    self.witnesses.insert(head, (row, arm.pattern));
+                }
+            } else if !stopped {
+                self.guarded = Some(row);
+            }
+        }
+        ProductOverlap {
+            repeated,
+            stopped,
+            covered_by,
+        }
+    }
+
+    pub(in crate::body_types::checker) fn stop_guard(&mut self) {
+        if let Some(row) = self.guarded.take() {
+            self.stopped.insert(row);
+        }
+    }
+}
 
 /// The validation walk emits a flat row of tests. Fields with no tests (including
 /// bindings and omitted rest fields) impose no constraint and leave no trace.
@@ -77,7 +164,7 @@ impl<'hir> ProductRowCapture<'hir> {
         file: FileId,
     ) -> Result<Option<ProductRow>, BodyTypingError> {
         let Some(parts) = self.0 else { return Ok(None) };
-        if check.constructor.is_none()
+        if parts.is_empty()
             || matches!(check.extent, PatternExtent::All | PatternExtent::Literal(_))
         {
             return Ok(None);

@@ -1601,9 +1601,10 @@ Message contract summary:
 
 Severity: `error`
 
-Trigger: a `match` arm is unreachable because previous arms cover all remaining
-possibilities or because its pattern can match only structurally impossible
-variants.
+Trigger: a `match` arm repeats an earlier unguarded pattern, follows complete
+coverage of its input or constructor case, or matches only structurally
+impossible variants. Other structural containment can draw a compiler warning
+under [the match rules](../language/control-flow.md), not this error.
 
 Message contract summary:
 

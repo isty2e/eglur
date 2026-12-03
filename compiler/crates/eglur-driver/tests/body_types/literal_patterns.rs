@@ -463,6 +463,98 @@ fn invalid_patterns_and_guards_still_precede_duplicate_product_diagnostics() {
 }
 
 #[test]
+fn proper_product_containment_is_a_warning_and_not_a_result_or_coverage_fact() {
+    let tag = |arms: &str| {
+        format!(
+            "enum Tag {{ Pair(Bool, Bool)\nEnd }}\n{}",
+            pick("Tag", arms)
+        )
+    };
+    let broad = "Tag::Pair(true, _)";
+    let narrow = "Tag::Pair(true, false)";
+    for guard in ["", " if flag"] {
+        let source = tag(&format!("{broad} => 0, {narrow}{guard} => 1, _ => 2"));
+        let outcome = attempt(&source);
+        let CompileAttempt::Succeeded(success) = &outcome else {
+            panic!("{}", outcome.render_human())
+        };
+        let [warning] = success.diagnostics().diagnostics() else {
+            panic!("{}", outcome.render_human())
+        };
+        assert_eq!(warning.severity(), eglur_diagnostics::Severity::Warning);
+        assert_eq!(warning.code().as_str(), "MATCH_SHADOWED_ARM");
+        let range = warning
+            .primary_span()
+            .as_source()
+            .unwrap()
+            .file_span()
+            .range();
+        assert_eq!(
+            source[range.start().as_usize()..range.end().as_usize()].trim(),
+            narrow
+        );
+        let [witness] = warning.related() else {
+            panic!("missing earlier pattern")
+        };
+        let range = witness.span().file_span().range();
+        assert_eq!(
+            source[range.start().as_usize()..range.end().as_usize()].trim(),
+            broad
+        );
+        assert!(outcome.render_human().contains("MATCH_SHADOWED_ARM"));
+        assert!(outcome.compiler_result().unwrap().succeeded());
+    }
+
+    for arms in [
+        format!("{narrow} => 1, {broad} => 0, _ => 2"),
+        format!("{broad} if flag => 0, {narrow} => 1, _ => 2"),
+        format!("{broad} => 0, Tag::Pair(false, true) => 1, _ => 2"),
+    ] {
+        let CompileAttempt::Succeeded(success) = attempt(&tag(&arms)) else {
+            panic!("{arms}")
+        };
+        assert!(success.diagnostics().diagnostics().is_empty(), "{arms}");
+    }
+    check(
+        &tag(&format!("{broad} => 0, {narrow} => false, _ => 2")),
+        Some(("MATCH_ARM_TYPE_MISMATCH", "false")),
+    );
+
+    // Whether the earlier witness is retained across the disjoint middle arm
+    // cannot change the result of type checking.
+    let prefix = format!("{broad} => 0, Tag::Pair(false, true) => 1");
+    check(&tag(&format!("{prefix}, {narrow} => 2, _ => 3")), None);
+    check(
+        &tag(&format!("{prefix}, {narrow} => false, _ => 3")),
+        Some(("MATCH_ARM_TYPE_MISMATCH", "false")),
+    );
+
+    let CompileAttempt::Rejected(rejected) = attempt(&tag(&format!("{broad} => 0, {narrow} => 1")))
+    else {
+        panic!("missing Tag::End must reject the match");
+    };
+    assert_eq!(
+        rejected.errors().first_error().code().as_str(),
+        "MATCH_NON_EXHAUSTIVE"
+    );
+}
+
+#[test]
+fn bare_tuple_patterns_distinguish_equality_from_containment() {
+    let first = "(true, _) => 0";
+    let tuple = |next: &str| pick("(Bool, Bool)", &format!("{first}, {next}, _ => 2"));
+    check(
+        &tuple("(true, x) => false"),
+        Some((UNREACHABLE, "(true, x)")),
+    );
+    check(&tuple("(true, false) => 1"), None);
+    check(
+        &tuple("(true, false) => false"),
+        Some(("MATCH_ARM_TYPE_MISMATCH", "false")),
+    );
+}
+
+#[test]
 fn opaque_source_payload_patterns_are_not_evidence_of_a_gap() {
     let source = |arms: &str| {
         format!(
@@ -481,17 +573,14 @@ fn opaque_source_payload_patterns_are_not_evidence_of_a_gap() {
         &source("Tag::Pair(true, _) => 0"),
         Some(("MATCH_NON_EXHAUSTIVE", "Tag::Pair(true, _)")),
     );
-    for tail in [
-        "Tag::Pair(_, _) => 3, Tag::End => 2",
-        "Tag::End => 2, _ => false",
-    ] {
-        let result = attempt(&source(&format!("{pair}, {tail}")));
-        assert!(
-            matches!(result, CompileAttempt::Unsupported(_)),
-            "{}",
-            result.render_human()
-        );
-    }
+    check(
+        &source(&format!("{pair}, Tag::Pair(_, _) => 3, Tag::End => 2")),
+        None,
+    );
+    check(
+        &source(&format!("{pair}, Tag::End => 2, _ => false")),
+        Some(("MATCH_ARM_TYPE_MISMATCH", "false")),
+    );
     check(&source("Tag::Pair(true, _) => 0, _ => 2"), None);
     check(
         &source("Tag::Pair(true, _) => 0, Tag::Pair(_, _) => 0, Tag::End => 0, _ => 0"),
@@ -517,13 +606,9 @@ fn a_literal_in_one_product_arm_leaves_an_input_for_the_fallback() {
         &program("Tag::Pair(true, _) => { return 0 }, Tag::Pair(true, _) => 1, Tag::End => false"),
         Some((UNREACHABLE, "Tag::Pair(true, _)")),
     );
-    let ambiguous = attempt(&program(
-        "Tag::Pair(true, _) => { return 0 }, Tag::Pair(_, true) => 1, Tag::End => false",
-    ));
-    assert!(
-        matches!(ambiguous, CompileAttempt::Unsupported(_)),
-        "{}",
-        ambiguous.render_human()
+    check(
+        &program("Tag::Pair(true, _) => { return 0 }, Tag::Pair(_, true) => 1, Tag::End => false"),
+        Some(("MATCH_ARM_TYPE_MISMATCH", "false")),
     );
     check(
         &program("Tag::Pair(true, _) => { return 0 }, Tag::Pair(_, _) => 1, Tag::End => false"),

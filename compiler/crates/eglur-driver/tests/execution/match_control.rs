@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn contained_product_pattern_keeps_first_match() {
+    let suite: serde_yaml::Value = serde_yaml::from_str(include_str!(
+        "../../../../../tests/conformance/core/conditionals.yaml"
+    ))
+    .unwrap();
+    let case = suite["tests"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|case| case["id"].as_str() == Some("CFL-contained-product-pattern-keeps-first-match"))
+        .expect("missing contained product pattern fixture");
+
+    let (program, catalog, profile) = compile_single(case["code"].as_str().unwrap());
+    let result = completed(&program, &catalog, &profile);
+    assert_eq!(result.process_status(), 0);
+    assert_eq!(ok_str(result.value()), "first");
+}
+
+#[test]
 fn residual_matches_execute_with_only_the_possible_arm() {
     let source = r#"
 import std::test::emit!

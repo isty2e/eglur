@@ -1,8 +1,8 @@
 use super::*;
 
 mod product;
-pub(in super::super) use product::ProductRow;
 use product::ProductRowCapture;
+pub(in super::super) use product::{ProductPatterns, ProductRow};
 
 #[derive(Default)]
 struct CarrierBindings {
@@ -194,10 +194,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         let never = self.signatures.types().never();
         let mut row = ProductRowCapture::new(matches!(
             self.signatures.types().kind(expected)?,
-            TypeKind::Nominal {
-                head: NominalHead::Declaration(CanonicalTarget::Source(_)),
-                ..
-            }
+            TypeKind::Nominal { .. } | TypeKind::Tuple(_)
         ));
         loop {
             let mut expected_type = pending.1;

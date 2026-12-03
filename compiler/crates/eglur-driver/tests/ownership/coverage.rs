@@ -137,6 +137,23 @@ fn only_reachable_enum_arms_must_balance_outer_ownership() {
 }
 
 #[test]
+fn an_advisory_shadow_cannot_discharge_an_outer_owner() {
+    let source = "enum Tag { Pair(Bool, Bool)\nEnd }\n\
+        fn f(tag: Tag, r: Own[i64]) -> Unit = match tag {\n\
+        Tag::Pair(true, _) => { drop_own move r },\n\
+        Tag::Pair(true, false) => (),\n\
+        _ => { drop_own move r } }";
+    let (_, attempt) = attempt(source, None);
+    let CompileAttempt::Rejected(rejected) = attempt else {
+        panic!("a warning must not exempt the second result from ownership checks")
+    };
+    assert_eq!(
+        rejected.errors().first_error().code().as_str(),
+        "OWNERSHIP_PATH_UNBALANCED"
+    );
+}
+
+#[test]
 fn exhaustive_source_enum_checks_ownership_on_each_live_arm() {
     let source = |end: &str| {
         format!(

@@ -30,9 +30,18 @@ pub(super) fn check(source: &str, expected: Option<(&str, &str)>) {
             attempt.disposition()
         );
     };
-    let [diagnostic] = rejected.errors().diagnostics() else {
-        panic!("{source}\n{:?}", rejected.errors());
-    };
+    let diagnostic = rejected.errors().first_error();
+    assert_eq!(
+        rejected
+            .errors()
+            .diagnostics()
+            .iter()
+            .filter(|d| d.severity() == eglur_diagnostics::Severity::Error)
+            .count(),
+        1,
+        "{source}\n{:?}",
+        rejected.errors()
+    );
     assert_eq!(diagnostic.code().as_str(), code, "{source}");
     let span = diagnostic
         .primary_span()

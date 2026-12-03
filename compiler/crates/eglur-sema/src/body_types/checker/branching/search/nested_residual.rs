@@ -81,7 +81,7 @@ pub(super) struct NestedResidualCoverage {
     rows: Box<[Row]>,
     analyzed: bool,
     first_unreachable: Option<PatternId>,
-    unresolved_overlap: bool,
+    unclassified_entry: bool,
 }
 
 impl NestedResidualCoverage {
@@ -116,7 +116,7 @@ impl NestedResidualCoverage {
             rows: rows.into_boxed_slice(),
             analyzed: false,
             first_unreachable: None,
-            unresolved_overlap: false,
+            unclassified_entry: false,
         }
     }
 
@@ -248,9 +248,11 @@ impl NestedResidualCoverage {
         pattern: &PatternCheck,
         remaining: &[RemainingInputs; MAX_RESIDUAL_PATHS],
         (witness, analyzed): (Possibility, bool),
+        duplicate: bool,
+        normal_stopped: bool,
     ) -> ([HeadMatch; MAX_RESIDUAL_PATHS], Possibility, Possibility) {
         self.analyzed |= analyzed;
-        if pattern.requires_never || witness == Possibility::Impossible {
+        if duplicate || pattern.requires_never || witness == Possibility::Impossible {
             self.first_unreachable.get_or_insert(arm.pattern);
             return (
                 [HeadMatch::Miss; MAX_RESIDUAL_PATHS],
@@ -268,7 +270,7 @@ impl NestedResidualCoverage {
                 if row.covered.observe(extent, arm.guard.is_some()) != HeadCoverage::AlreadyCovered
                 {
                     entry = entry.max(witness);
-                    if rest.intersect(extent.into()) != HeadMatch::Miss {
+                    if !normal_stopped && rest.intersect(extent.into()) != HeadMatch::Miss {
                         normal = normal.max(if rest.state == Remainder::Uncertain {
                             witness.min(Possibility::Unclassified)
                         } else {
@@ -278,7 +280,7 @@ impl NestedResidualCoverage {
                 }
             }
         }
-        self.unresolved_overlap |=
+        self.unclassified_entry |=
             entry == Possibility::Unclassified || normal == Possibility::Unclassified;
         if entry == Possibility::Impossible {
             self.first_unreachable.get_or_insert(arm.pattern);
@@ -316,7 +318,7 @@ impl NestedResidualCoverage {
             .rows
             .iter()
             .all(|r| matches!(r.covered, CoveredValues::Whole))
-            && !self.unresolved_overlap
+            && !self.unclassified_entry
         {
             Coverage::Exhaustive
         } else {
@@ -340,12 +342,7 @@ impl Row {
         } else {
             Possibility::Possible
         };
-        let prefix = if self.covered.overlap_unknown(extent) {
-            Possibility::Unclassified
-        } else {
-            Possibility::Possible
-        };
-        self.leaf.possibility().min(possible).min(prefix)
+        self.leaf.possibility().min(possible)
     }
 
     fn gap(&self) -> Possibility {

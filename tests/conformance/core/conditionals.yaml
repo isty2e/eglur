@@ -1030,6 +1030,53 @@ tests:
       data_keys: []
       primary_span:
         marker: repeated-row
+- id: CFL-contained-product-pattern-keeps-first-match
+  category: control_flow
+  title: A partially constrained constructor arm wins over a later, narrower arm
+  code: |
+    enum Tag {
+      Pair(Bool, Bool)
+      End
+    }
+
+    fn pick(value: Tag) -> Str = match value {
+      Tag::Pair(true, _) => "first",
+      Tag::Pair(true, false) => "second",
+      _ => "fallback",
+    }
+
+    fn main!() -> Res[Str, Str] = Ok(pick(Tag::Pair(true, false)))
+  expect:
+    value:
+      kind: Ok
+      repr: '"first"'
+- id: CFL-contained-product-pattern-result-is-typechecked
+  category: control_flow
+  title: A narrower arm still has to agree with the other arm results
+  code: |
+    enum Tag {
+      Pair(Bool, Bool)
+      End
+    }
+
+    fn pick(value: Tag) -> Str = match value {
+      Tag::Pair(true, _) => "first",
+      Tag::Pair(true, false) =>
+        false, // @primary wrong-result
+      _ => "fallback",
+    }
+
+    fn main!() -> Res[Str, Str] = Ok(pick(Tag::Pair(true, false)))
+  expect:
+    compile_error:
+      code: MATCH_ARM_TYPE_MISMATCH
+      message_contains: [match, arm, mismatch]
+      data_keys: [left_type, right_type]
+      data_equals:
+        left_type: Str
+        right_type: Bool
+      primary_span:
+        marker: wrong-result
 - id: CFL-both-boolean-values-cover-bool
   category: control_flow
   title: both Boolean values cover Bool
