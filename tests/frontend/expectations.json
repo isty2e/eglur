@@ -8607,7 +8607,7 @@
       "public_examples": [],
       "source": {
         "kind": "utf8",
-        "text": "enum Empty {}\n\nfn absurd(value: Empty) -> Never = match value {}\nfn require_i64(value: i64) -> i64 = value\n\nfn project(value: Opt[Empty]) -> Str = match value {\n  Some(empty) => require_i64(absurd(empty)),\n  None => \"none\",\n}\n\nfn main!() -> Res[Str, Str] = Ok(project(None))\n"
+        "text": "import std::test::emit!\n\nfn require_i64(value: i64) -> i64 = value\n\nfn project(early: Bool) -> Str = match early {\n  true => require_i64({ return \"early\" }),\n  false => \"normal\",\n}\n\nfn main!() -> Res[Str, Str] {\n  emit!(project(true))\n  yield Ok(project(false))\n}\n"
       }
     },
     {
@@ -40325,6 +40325,6 @@
       }
     }
   ],
-  "input_digest": "sha256:322c09eca6818006b26bf75547f9946798406216b1a79410c69ac53e9d7e21c1",
+  "input_digest": "sha256:3e497f2c83bf1b6a1068fa62b17820d2553585c7f2235944b8475dd85e70053d",
   "schema_version": "0.1"
 }

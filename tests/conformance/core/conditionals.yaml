@@ -1827,23 +1827,27 @@ tests:
       repr: '"x"'
 - id: CFL-no-normal-arm-does-not-widen-match-result
   category: control_flow
-  title: no-normal arm does not widen a match result after expected-type compatibility
+  title: returning from a call argument leaves the other arm to determine the match result type
   code: |
-    enum Empty {}
+    import std::test::emit!
 
-    fn absurd(value: Empty) -> Never = match value {}
     fn require_i64(value: i64) -> i64 = value
 
-    fn project(value: Opt[Empty]) -> Str = match value {
-      Some(empty) => require_i64(absurd(empty)),
-      None => "none",
+    fn project(early: Bool) -> Str = match early {
+      true => require_i64({ return "early" }),
+      false => "normal",
     }
 
-    fn main!() -> Res[Str, Str] = Ok(project(None))
+    fn main!() -> Res[Str, Str] {
+      emit!(project(true))
+      yield Ok(project(false))
+    }
   expect:
     value:
       kind: Ok
-      repr: '"none"'
+      repr: '"normal"'
+    side_effects:
+    - early
 - id: CFL-never-branch-does-not-widen-if-result
   category: control_flow
   title: no-normal branch does not widen an if result
