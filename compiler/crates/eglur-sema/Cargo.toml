@@ -10,6 +10,7 @@ eglur-diagnostics = { path = "../eglur-diagnostics" }
 eglur-hir = { path = "../eglur-hir" }
 eglur-source = { path = "../eglur-source" }
 eglur-syntax = { path = "../eglur-syntax" }
+rustc_apfloat = "=0.2.3"
 sha2 = "=0.11.0"
 
 [lints]

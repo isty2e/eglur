@@ -1218,6 +1218,23 @@ codes:
       required_if_emitted: []
       conditional_required: []
       exact_value_keys: []
+  FLOAT_LITERAL_OVERFLOW:
+    severity: error
+    message:
+      all_of:
+      - float
+      - literal
+      - overflow
+      any_of: []
+      templates: []
+      contextual: []
+    data:
+      required:
+      - dtype
+      required_if_emitted: []
+      conditional_required: []
+      exact_value_keys:
+      - dtype
   FN_RETURN_TYPE_REQUIRED:
     severity: error
     message:

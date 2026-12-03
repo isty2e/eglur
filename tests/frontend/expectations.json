@@ -7702,6 +7702,24 @@
       "origin": {
         "kind": "inline_conformance",
         "suite_id": "core-conditionals",
+        "test_id": "CFL-adjacent-float-patterns-remain-distinct"
+      },
+      "public_examples": [],
+      "source": {
+        "kind": "utf8",
+        "text": "fn pick(x: f32, flag: Bool) -> i64 = match x {\n  1.0 if flag => 0,\n  1.00 => 1,\n  1.00000005960464477539062500000000000000000001 => 2,\n  _ => 3,\n}\n\nfn main!() -> Res[Str, Str] = Ok(\"x\")\n"
+      }
+    },
+    {
+      "entrypoint": "compilation_unit",
+      "expectation": {
+        "diagnostic_code": null,
+        "kind": "success",
+        "primary_span": null
+      },
+      "origin": {
+        "kind": "inline_conformance",
+        "suite_id": "core-conditionals",
         "test_id": "CFL-alias-pattern-binding-cannot-repeat-in-nested-payload"
       },
       "public_examples": [],
@@ -8104,6 +8122,42 @@
       "source": {
         "kind": "utf8",
         "text": "struct Point {\n  field x: i64\n  field y: i64\n}\n\nfn main!() -> Res[Str, Str] {\n  let p = Point{ x: 1, y: 2 }\n  let y = match p {\n    Point{ x, y } => wrapping_add(x, y),\n  }\n  yield Ok(to_str(y))\n}\n"
+      }
+    },
+    {
+      "entrypoint": "compilation_unit",
+      "expectation": {
+        "diagnostic_code": null,
+        "kind": "success",
+        "primary_span": null
+      },
+      "origin": {
+        "kind": "inline_conformance",
+        "suite_id": "core-conditionals",
+        "test_id": "CFL-float-pattern-overflow-before-coverage"
+      },
+      "public_examples": [],
+      "source": {
+        "kind": "utf8",
+        "text": "fn pick(x: f16) -> i64 = match x {\n  65520.0 => 1, // @primary overflowing-pattern\n  _ => 2,\n}\n\nfn main!() -> Res[Str, Str] = Ok(\"x\")\n"
+      }
+    },
+    {
+      "entrypoint": "compilation_unit",
+      "expectation": {
+        "diagnostic_code": null,
+        "kind": "success",
+        "primary_span": null
+      },
+      "origin": {
+        "kind": "inline_conformance",
+        "suite_id": "core-conditionals",
+        "test_id": "CFL-float-product-pattern-repeats-at-target-precision"
+      },
+      "public_examples": [],
+      "source": {
+        "kind": "utf8",
+        "text": "fn pick(x: (f16, Bool)) -> i64 = match x {\n  (1.0, true) => 1,\n  (1.00048828125, true) => 2, // @primary repeated-row\n  _ => 3,\n}\n\nfn main!() -> Res[Str, Str] = Ok(\"x\")\n"
       }
     },
     {
@@ -8607,7 +8661,7 @@
       "public_examples": [],
       "source": {
         "kind": "utf8",
-        "text": "enum Empty {}\n\nfn absurd(value: Empty) -> Never = match value {}\nfn require_i64(value: i64) -> i64 = value\n\nfn project(value: Opt[Empty]) -> Str = match value {\n  Some(empty) => require_i64(absurd(empty)),\n  None => \"none\",\n}\n\nfn main!() -> Res[Str, Str] = Ok(project(None))\n"
+        "text": "import std::test::emit!\n\nfn require_i64(value: i64) -> i64 = value\n\nfn project(early: Bool) -> Str = match early {\n  true => require_i64({ return \"early\" }),\n  false => \"normal\",\n}\n\nfn main!() -> Res[Str, Str] {\n  emit!(project(true))\n  yield Ok(project(false))\n}\n"
       }
     },
     {
@@ -14881,6 +14935,24 @@
       "source": {
         "kind": "utf8",
         "text": "fn main!() -> Res[Str, Str] {\n  let value: i8 = wrapping_mul(64, 2)\n  yield Ok(to_str(value))\n}\n"
+      }
+    },
+    {
+      "entrypoint": "compilation_unit",
+      "expectation": {
+        "diagnostic_code": null,
+        "kind": "success",
+        "primary_span": null
+      },
+      "origin": {
+        "kind": "inline_conformance",
+        "suite_id": "core-numeric",
+        "test_id": "NUM-float-literal-overflows-the-expected-type"
+      },
+      "public_examples": [],
+      "source": {
+        "kind": "utf8",
+        "text": "fn rounded() -> f16 = 65520.0 // @primary overflowing-literal\n\nfn main!() -> Res[Str, Str] = Ok(\"x\")\n"
       }
     },
     {
@@ -40325,6 +40397,6 @@
       }
     }
   ],
-  "input_digest": "sha256:322c09eca6818006b26bf75547f9946798406216b1a79410c69ac53e9d7e21c1",
+  "input_digest": "sha256:0be8844eb228f2ecb6b78153f7498149e8ed5c2b9d48b193f6cd38c7ec755be9",
   "schema_version": "0.1"
 }

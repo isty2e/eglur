@@ -870,3 +870,77 @@ fn an_invalid_head_does_not_apply_its_guard_exit_to_the_previous_head() {
         ["PATTERN_TYPE_MISMATCH", "MATCH_ARM_TYPE_MISMATCH"]
     );
 }
+
+#[test]
+fn float_pattern_equality_uses_the_matched_precision() {
+    for ty in ["f16", "bf16", "f32", "f64"] {
+        check(
+            &pick(ty, "1.0 => 1, 1.00 => 2, _ => 3"),
+            Some((UNREACHABLE, "1.00")),
+        );
+        check(&pick(ty, "1.0 if flag => 1, 1.00 => 2, _ => 3"), None);
+    }
+
+    let tie = "1.00048828125";
+    check(
+        &pick("f16", &format!("1.0 => 1, {tie} if flag => 2, _ => 3")),
+        Some((UNREACHABLE, tie)),
+    );
+    check(&pick("f32", &format!("1.0 => 1, {tie} => 2, _ => 3")), None);
+    check(
+        &pick(
+            "Opt[f16]",
+            "Some(1.0) => 1, Some(1.00048828125) => 2, _ => 3",
+        ),
+        Some((UNREACHABLE, "Some(1.00048828125)")),
+    );
+    check(
+        &pick(
+            "(bf16, Bool)",
+            "(1.0, true) => 1, (1.0001, true) => 2, _ => 3",
+        ),
+        Some((UNREACHABLE, "(1.0001, true)")),
+    );
+    check(
+        &pick("f16", "0.0 => 1, 1.0 => 2"),
+        Some(("MATCH_NON_EXHAUSTIVE", "0.0")),
+    );
+}
+
+#[test]
+fn float_overflow_is_reported_on_expression_and_pattern_tokens() {
+    for source in [
+        "fn value() -> f16 = 65520.0\nfn main!() -> Unit = ()\n",
+        "fn value() -> f16 = -65520.0\nfn main!() -> Unit = ()\n",
+        "fn take(x: f16) -> Unit = ()\nfn main!() -> Unit = take(65520.0)\n",
+    ] {
+        check(source, Some(("FLOAT_LITERAL_OVERFLOW", "65520.0")));
+    }
+
+    check(
+        &pick("f16", "65520.0 => 1, _ => 2"),
+        Some(("FLOAT_LITERAL_OVERFLOW", "65520.0")),
+    );
+    check(
+        "fn value() -> f16 = 65519.0\nfn main!() -> Unit = ()\n",
+        None,
+    );
+}
+
+#[test]
+fn float_overflow_reports_the_canonical_or_default_dtype() {
+    for (source, dtype) in [
+        (
+            "type Half = f16\nfn value() -> Half = 65520.0\nfn main!() -> Unit = ()\n",
+            "f16",
+        ),
+        ("fn main!() -> Unit { let x = 1.0e309 }\n", "f64"),
+    ] {
+        let CompileAttempt::Rejected(rejected) = attempt(source) else {
+            panic!("expected overflow: {source}");
+        };
+        let diagnostic = rejected.errors().first_error();
+        assert_eq!(diagnostic.code().as_str(), "FLOAT_LITERAL_OVERFLOW");
+        assert_eq!(diagnostic.data().get("dtype"), Some(&dtype.into()));
+    }
+}

@@ -175,12 +175,7 @@ impl<'hir> ProductRowCapture<'hir> {
                 RowPart::Constructor(target) => RowPart::Constructor(target),
                 RowPart::Field(slot) => RowPart::Field(slot),
                 RowPart::EndField => RowPart::EndField,
-                RowPart::Literal(lit) => {
-                    let Some(value) = lit.value(strings, file)? else {
-                        return Ok(None);
-                    };
-                    RowPart::Literal(value)
-                }
+                RowPart::Literal(lit) => RowPart::Literal(lit.value.for_search(strings, file)?),
             });
         }
         Ok(Some(ProductRow(row.into_boxed_slice())))

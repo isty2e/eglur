@@ -1827,23 +1827,27 @@ tests:
       repr: '"x"'
 - id: CFL-no-normal-arm-does-not-widen-match-result
   category: control_flow
-  title: no-normal arm does not widen a match result after expected-type compatibility
+  title: returning from a call argument leaves the other arm to determine the match result type
   code: |
-    enum Empty {}
+    import std::test::emit!
 
-    fn absurd(value: Empty) -> Never = match value {}
     fn require_i64(value: i64) -> i64 = value
 
-    fn project(value: Opt[Empty]) -> Str = match value {
-      Some(empty) => require_i64(absurd(empty)),
-      None => "none",
+    fn project(early: Bool) -> Str = match early {
+      true => require_i64({ return "early" }),
+      false => "normal",
     }
 
-    fn main!() -> Res[Str, Str] = Ok(project(None))
+    fn main!() -> Res[Str, Str] {
+      emit!(project(true))
+      yield Ok(project(false))
+    }
   expect:
     value:
       kind: Ok
-      repr: '"none"'
+      repr: '"normal"'
+    side_effects:
+    - early
 - id: CFL-never-branch-does-not-widen-if-result
   category: control_flow
   title: no-normal branch does not widen an if result
@@ -1890,3 +1894,59 @@ tests:
       data_equals:
         left_type: i64
         right_type: Str
+
+- id: CFL-float-product-pattern-repeats-at-target-precision
+  category: control_flow
+  title: Product patterns compare floating literals at the field precision
+  code: |
+    fn pick(x: (f16, Bool)) -> i64 = match x {
+      (1.0, true) => 1,
+      (1.00048828125, true) => 2, // @primary repeated-row
+      _ => 3,
+    }
+
+    fn main!() -> Res[Str, Str] = Ok("x")
+  expect:
+    compile_error:
+      code: MATCH_UNREACHABLE_ARM
+      message_contains: [match, unreachable, arm]
+      data_keys: []
+      primary_span:
+        marker: repeated-row
+
+- id: CFL-float-pattern-overflow-before-coverage
+  category: control_flow
+  title: A floating pattern must be representable after rounding
+  code: |
+    fn pick(x: f16) -> i64 = match x {
+      65520.0 => 1, // @primary overflowing-pattern
+      _ => 2,
+    }
+
+    fn main!() -> Res[Str, Str] = Ok("x")
+  expect:
+    compile_error:
+      code: FLOAT_LITERAL_OVERFLOW
+      message_contains: [float, literal, overflow]
+      data_keys: [dtype]
+      data_equals:
+        dtype: f16
+      primary_span:
+        marker: overflowing-pattern
+
+- id: CFL-adjacent-float-patterns-remain-distinct
+  category: control_flow
+  title: A decimal just above a midpoint matches the next f32 value
+  code: |
+    fn pick(x: f32, flag: Bool) -> i64 = match x {
+      1.0 if flag => 0,
+      1.00 => 1,
+      1.00000005960464477539062500000000000000000001 => 2,
+      _ => 3,
+    }
+
+    fn main!() -> Res[Str, Str] = Ok("x")
+  expect:
+    value:
+      kind: Ok
+      repr: '"x"'

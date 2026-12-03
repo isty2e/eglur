@@ -48,11 +48,17 @@ impl TypedPlace {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum NumericConstant {
+    Integer(IntegerValue),
+    Float(crate::float_literal::FloatLiteralValue),
+}
+
 /// Canonical type and optional storage identity for one expression.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TypedExpression {
     pub(super) ty: TypeId,
-    pub(super) integer_constant: Option<IntegerValue>,
+    pub(super) numeric_constant: Option<NumericConstant>,
     pub(super) place: Option<TypedPlace>,
     pub(super) normal_continuation: NormalContinuation,
 }
@@ -61,7 +67,10 @@ impl TypedExpression {
     /// Exact integer result established without executing source effects.
     #[must_use]
     pub const fn integer_constant(&self) -> Option<IntegerValue> {
-        self.integer_constant
+        match self.numeric_constant {
+            Some(NumericConstant::Integer(value)) => Some(value),
+            _ => None,
+        }
     }
 
     #[must_use]

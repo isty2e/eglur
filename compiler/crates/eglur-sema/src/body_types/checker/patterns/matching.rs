@@ -25,9 +25,14 @@ impl CarrierBindings {
 
 #[derive(Clone, Copy)]
 struct ValidatedLiteral<'hir> {
-    literal: &'hir Literal,
-    integer: Option<IntegerValue>,
+    value: ValidatedValue<'hir>,
     exact_domain: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ValidatedValue<'hir> {
+    Known(PatternValue),
+    String(&'hir Literal),
 }
 
 pub(in super::super) struct ValidatedMatchPattern<'hir> {
@@ -72,39 +77,35 @@ impl PatternExtent<ValidatedLiteral<'_>> {
             PatternExtent::All => PatternExtent::All,
             PatternExtent::Partial => PatternExtent::Partial,
             PatternExtent::WithKnownMiss => PatternExtent::WithKnownMiss,
-            PatternExtent::Literal(head) => {
-                head.value(strings, file)?
-                    .map_or(PatternExtent::Partial, |value| {
-                        PatternExtent::Literal(LiteralHead {
-                            value,
-                            exact_domain: head.exact_domain,
-                        })
-                    })
-            }
+            PatternExtent::Literal(head) => PatternExtent::Literal(LiteralHead {
+                value: head.value.for_search(strings, file)?,
+                exact_domain: head.exact_domain,
+            }),
         })
     }
 }
 
-impl ValidatedLiteral<'_> {
-    fn value(
+impl ValidatedValue<'_> {
+    fn for_search(
         self,
         strings: &mut MatchStrings,
         file: FileId,
-    ) -> Result<Option<PatternValue>, BodyTypingError> {
-        let invalid = || BodyTypingError::InvalidPatternLiteral {
-            file,
-            origin: self.literal.origin(),
-        };
-        Ok(match self.literal.kind() {
-            LiteralKind::Integer => self.integer.map(PatternValue::Integer),
-            LiteralKind::Bool => Some(PatternValue::Bool(
-                self.literal.bool_value().ok_or_else(invalid)?,
-            )),
-            LiteralKind::String => Some(PatternValue::String(
-                strings.intern(self.literal.string_value().ok_or_else(invalid)?),
-            )),
-            _ => None,
-        })
+    ) -> Result<PatternValue, BodyTypingError> {
+        match self {
+            Self::Known(value) => Ok(value),
+            Self::String(literal) => {
+                let decoded =
+                    literal
+                        .string_value()
+                        .ok_or(BodyTypingError::InvalidSourceLiteral {
+                            file,
+                            origin: literal.origin(),
+                        })?;
+                Ok(PatternValue::Open(OpenLiteral::String(
+                    strings.intern(decoded),
+                )))
+            }
+        }
     }
 }
 
@@ -376,20 +377,31 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     Outcome::Known(actual)
                         if self.signatures.types().is_assignable(actual.ty, expected)? =>
                     {
-                        let has_other_values = match literal.kind() {
-                            LiteralKind::Bool | LiteralKind::String => true,
-                            LiteralKind::Integer => actual.integer_constant.is_some(),
-                            _ => false,
+                        let value = match literal.kind() {
+                            LiteralKind::Bool => Some(ValidatedValue::Known(PatternValue::Bool(
+                                literal.bool_value().ok_or(
+                                    BodyTypingError::InvalidSourceLiteral {
+                                        file: source.file(),
+                                        origin: literal.origin(),
+                                    },
+                                )?,
+                            ))),
+                            LiteralKind::String => Some(ValidatedValue::String(literal)),
+                            _ => actual.numeric_constant.map(|value| {
+                                ValidatedValue::Known(match value {
+                                    NumericConstant::Integer(n) => PatternValue::Integer(n),
+                                    NumericConstant::Float(f) => {
+                                        PatternValue::Open(OpenLiteral::Float(f))
+                                    }
+                                })
+                            }),
                         };
-                        let extent = if has_other_values {
+                        let extent = value.map_or(PatternExtent::Partial, |value| {
                             PatternExtent::Literal(ValidatedLiteral {
-                                literal,
-                                integer: actual.integer_constant,
+                                value,
                                 exact_domain: actual.ty == expected,
                             })
-                        } else {
-                            PatternExtent::Partial
-                        };
+                        });
                         Ok(PatternPlan::Complete(Outcome::Known(PatternCheck::leaf(
                             extent,
                         ))))
@@ -913,7 +925,9 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             }
             branching::MatchDomain::Source(domain)
         } else if matches!(self.signatures.types().kind(scrutinee)?,
-            TypeKind::Primitive(p) if p.integer_bounds().is_some() || matches!(p, PrimitiveType::Bool | PrimitiveType::Str))
+            TypeKind::Primitive(p) if p.integer_bounds().is_some()
+                || FloatFormat::for_primitive(*p).is_some()
+                || matches!(p, PrimitiveType::Bool | PrimitiveType::Str))
         {
             branching::MatchDomain::Literal
         } else {

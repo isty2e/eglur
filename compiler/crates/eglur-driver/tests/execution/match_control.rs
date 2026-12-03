@@ -1,7 +1,6 @@
 use super::*;
 
-#[test]
-fn contained_product_pattern_keeps_first_match() {
+fn run_conditional_fixture(id: &str) -> eglur_driver::CompletedExecution {
     let suite: serde_yaml::Value = serde_yaml::from_str(include_str!(
         "../../../../../tests/conformance/core/conditionals.yaml"
     ))
@@ -10,13 +9,29 @@ fn contained_product_pattern_keeps_first_match() {
         .as_sequence()
         .unwrap()
         .iter()
-        .find(|case| case["id"].as_str() == Some("CFL-contained-product-pattern-keeps-first-match"))
-        .expect("missing contained product pattern fixture");
+        .find(|case| case["id"].as_str() == Some(id))
+        .unwrap_or_else(|| panic!("missing conditional fixture: {id}"));
 
     let (program, catalog, profile) = compile_single(case["code"].as_str().unwrap());
-    let result = completed(&program, &catalog, &profile);
+    completed(&program, &catalog, &profile)
+}
+
+#[test]
+fn contained_product_pattern_keeps_first_match() {
+    let result = run_conditional_fixture("CFL-contained-product-pattern-keeps-first-match");
     assert_eq!(result.process_status(), 0);
     assert_eq!(ok_str(result.value()), "first");
+}
+
+#[test]
+fn returning_from_a_call_argument_does_not_widen_the_match_result() {
+    let result = run_conditional_fixture("CFL-no-normal-arm-does-not-widen-match-result");
+    assert_eq!(result.process_status(), 0);
+    assert_eq!(ok_str(result.value()), "normal");
+    assert_eq!(
+        result.events(),
+        [eglur_driver::RuntimeEvent::Emitted("early".into())]
+    );
 }
 
 #[test]

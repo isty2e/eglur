@@ -300,7 +300,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             other => other,
         };
         let outcome = if self.evaluate_constant_declarations
-            && matches!(&outcome, Outcome::Known(value) if value.integer_constant.is_none())
+            && matches!(&outcome, Outcome::Known(value) if value.integer_constant().is_none())
         {
             self.unsupported(
                 TypecheckCapability::EvaluateScalarConstExpressions,

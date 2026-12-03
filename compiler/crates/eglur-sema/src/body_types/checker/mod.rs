@@ -14,6 +14,7 @@ use crate::capability::{
     TypecheckCapability,
 };
 use crate::diagnostic::{record_type_error, record_type_error_with_related};
+use crate::float_literal::{FloatFormat, FloatLiteralError, FloatLiteralValue};
 use crate::inhabitance::match_domains::{MatchDomains, PayloadDomain, Possibility};
 use crate::inhabitance::source_enums::SourceEnumDomain;
 use crate::overloads::exact_parameter_match;
@@ -605,7 +606,13 @@ struct LiteralHead {
 enum PatternValue {
     Bool(bool),
     Integer(IntegerValue),
+    Open(OpenLiteral),
+}
+
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum OpenLiteral {
     String(PatternStringId),
+    Float(FloatLiteralValue),
 }
 
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]

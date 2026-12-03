@@ -24,13 +24,13 @@ policy:
     - code: EXTERN_LINKAGE_FAILED
       precondition: ffi_linkage_probe
 summary:
-  required_code_count: 276
-  baseline_scope_code_count: 271
-  asserted_code_count: 267
+  required_code_count: 277
+  baseline_scope_code_count: 272
+  asserted_code_count: 268
   mentioned_only_code_count: 0
   uncovered_code_count: 9
-  hard_required_code_count: 265
-  hard_required_asserted_count: 265
+  hard_required_code_count: 266
+  hard_required_asserted_count: 266
   hard_required_gap_count: 0
   conditional_required_code_count: 2
   conditional_required_asserted_count: 2
@@ -706,6 +706,18 @@ coverage:
         file: core/typecheck.yaml
         test_ids: [TYC-pub-extern-declaration-is-forbidden-in-v0-1]
     mentioned_only_in: []
+  - code: FLOAT_LITERAL_OVERFLOW
+    severity: error
+    policy: hard_required_asserted
+    status: asserted
+    asserted_in:
+      - id: core-conditionals
+        file: core/conditionals.yaml
+        test_ids: [CFL-float-pattern-overflow-before-coverage]
+      - id: core-numeric
+        file: core/numeric.yaml
+        test_ids: [NUM-float-literal-overflows-the-expected-type]
+    mentioned_only_in: []
   - code: FN_RETURN_TYPE_REQUIRED
     severity: error
     policy: hard_required_asserted
@@ -1352,7 +1364,7 @@ coverage:
     asserted_in:
       - id: core-conditionals
         file: core/conditionals.yaml
-        test_ids: [CFL-all-some-payload-values-make-a-later-some-arm-unreachable, CFL-duplicate-literal-match-arm-is-compile-error, CFL-equal-decoded-strings-shadow-later-arms, CFL-explicit-impossible-payload-arm-is-unreachable, CFL-repeated-boolean-payload-is-unreachable-in-a-wider-error-type, CFL-repeated-product-pattern-is-unreachable, CFL-shadowed-enum-payload-does-not-select-result-type, CFL-shadowed-variant-match-arm-is-compile-error, CFL-unreachable-match-arm-is-compile-error]
+        test_ids: [CFL-all-some-payload-values-make-a-later-some-arm-unreachable, CFL-duplicate-literal-match-arm-is-compile-error, CFL-equal-decoded-strings-shadow-later-arms, CFL-explicit-impossible-payload-arm-is-unreachable, CFL-float-product-pattern-repeats-at-target-precision, CFL-repeated-boolean-payload-is-unreachable-in-a-wider-error-type, CFL-repeated-product-pattern-is-unreachable, CFL-shadowed-enum-payload-does-not-select-result-type, CFL-shadowed-variant-match-arm-is-compile-error, CFL-unreachable-match-arm-is-compile-error]
     mentioned_only_in: []
   - code: MEMBER_NOT_FOUND
     severity: error

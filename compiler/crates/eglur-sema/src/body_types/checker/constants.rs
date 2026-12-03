@@ -215,7 +215,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         let FactState::Known(initializer) = self.expressions.state(&key) else {
             return Err(BodyFlow::Internal(BodyTypingError::InvalidIntegerConstant));
         };
-        let Some(value) = initializer.integer_constant else {
+        let Some(value) = initializer.integer_constant() else {
             return Ok(self.unsupported(
                 TypecheckCapability::EvaluateScalarConstExpressions,
                 source,
@@ -223,7 +223,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             ));
         };
         let mut typed = self.value_expression(ty);
-        typed.integer_constant = Some(value);
+        typed.numeric_constant = Some(NumericConstant::Integer(value));
         Ok(Outcome::Known(typed))
     }
 }

@@ -416,22 +416,52 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             LiteralKind::Float if request.expected == TypeExpectation::Disputed => {
                 return Ok(Outcome::Deferred);
             }
-            LiteralKind::Float => match request.expected_type() {
-                Some(expected)
-                    if matches!(
-                        self.signatures.types().kind(expected)?,
-                        TypeKind::Primitive(
-                            PrimitiveType::F16
-                                | PrimitiveType::Bf16
-                                | PrimitiveType::F32
-                                | PrimitiveType::F64
-                        )
-                    ) =>
-                {
-                    return Ok(Outcome::Known(self.value_expression(expected)));
+            LiteralKind::Float => {
+                let expected = match request.expected_type() {
+                    Some(ty) => match self.signatures.types().kind(ty)? {
+                        TypeKind::Primitive(p) => {
+                            FloatFormat::for_primitive(*p).map(|f| (ty, *p, f))
+                        }
+                        _ => None,
+                    },
+                    None => None,
+                };
+                let (ty, primitive, format) = match expected {
+                    Some(expected) => expected,
+                    None => (
+                        self.primitive(PrimitiveType::F64)?,
+                        PrimitiveType::F64,
+                        FloatFormat::F64,
+                    ),
+                };
+                match format.parse(literal.spelling()) {
+                    Ok(value) => {
+                        let mut typed = self.value_expression(ty);
+                        typed.numeric_constant = Some(NumericConstant::Float(value));
+                        return Ok(Outcome::Known(typed));
+                    }
+                    Err(FloatLiteralError::Overflow) => {
+                        let poison = self.type_error(
+                            source,
+                            literal.origin(),
+                            "FLOAT_LITERAL_OVERFLOW",
+                            format!(
+                                "float literal overflow: value rounds to infinity in {}",
+                                primitive.spelling()
+                            ),
+                            BTreeMap::from([("dtype".into(), primitive.spelling().into())]),
+                        )?;
+                        return Ok(Outcome::Poisoned(poison));
+                    }
+                    Err(FloatLiteralError::Invalid) => {
+                        return Err(BodyTypingError::InvalidSourceLiteral {
+                            file: source.file(),
+                            origin: literal.origin(),
+                        }
+                        .into());
+                    }
                 }
-                _ => PrimitiveType::F64,
-            },
+            }
             LiteralKind::String | LiteralKind::FormatString => PrimitiveType::Str,
             LiteralKind::Bool => PrimitiveType::Bool,
             LiteralKind::AxisName | LiteralKind::AxisIndex => {
@@ -556,7 +586,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             .and_then(|value| IntegerValue::new(primitive, value))
             .ok_or(BodyTypingError::InvalidIntegerConstant)?;
         let mut typed = self.value_expression(ty);
-        typed.integer_constant = Some(value);
+        typed.numeric_constant = Some(NumericConstant::Integer(value));
         Ok(Outcome::Known(typed))
     }
 
@@ -624,7 +654,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             ResolvedName::Local(binding) => match self.locals.state(binding) {
                 FactState::Known(local) => Ok(Outcome::Known(TypedExpression {
                     ty: local.ty,
-                    integer_constant: None,
+                    numeric_constant: None,
                     place: Some(TypedPlace {
                         kind: TypedPlaceKind::Local(*binding),
                         writable: local.mutability == Mutability::Mutable,
