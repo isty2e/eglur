@@ -31,12 +31,12 @@ enum HeadCoverage {
 struct LiteralValues {
     bools: u8,
     integers: BTreeMap<PrimitiveType, BTreeSet<i128>>,
-    strings: BTreeSet<PatternStringId>,
+    open: BTreeSet<OpenLiteral>,
 }
 
 impl LiteralValues {
     fn is_empty(&self) -> bool {
-        self.bools == 0 && self.integers.is_empty() && self.strings.is_empty()
+        self.bools == 0 && self.integers.is_empty() && self.open.is_empty()
     }
 
     fn contains(&self, value: PatternValue) -> bool {
@@ -46,7 +46,7 @@ impl LiteralValues {
                 .integers
                 .get(&n.primitive())
                 .is_some_and(|vs| vs.contains(&n.value())),
-            PatternValue::String(s) => self.strings.contains(&s),
+            PatternValue::Open(value) => self.open.contains(&value),
         }
     }
 
@@ -64,7 +64,7 @@ impl LiteralValues {
                 let (min, max) = n.primitive().integer_bounds().expect("validated integer");
                 (added, values.len() as i128 == max - min + 1)
             }
-            PatternValue::String(s) => (self.strings.insert(s), false),
+            PatternValue::Open(value) => (self.open.insert(value), false),
         };
         if !added {
             HeadCoverage::AlreadyCovered

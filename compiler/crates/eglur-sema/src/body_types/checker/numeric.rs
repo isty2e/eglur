@@ -197,8 +197,8 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         let conversion_can_fail = !self.integer_conversion_is_total(&left, destination)?
             || !self.integer_conversion_is_total(&right, destination)?;
         let result_type = self.primitive(destination)?;
-        if (left_const && left.integer_constant.is_none())
-            || (right_const && right.integer_constant.is_none())
+        if (left_const && left.integer_constant().is_none())
+            || (right_const && right.integer_constant().is_none())
         {
             return Ok(self.unsupported(
                 TypecheckCapability::EvaluateScalarConstExpressions,
@@ -206,7 +206,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 origin,
             ));
         }
-        if let (Some(left), Some(right)) = (left.integer_constant, right.integer_constant) {
+        if let (Some(left), Some(right)) = (left.integer_constant(), right.integer_constant()) {
             return self.finish_integer_constant(
                 source,
                 origin,
@@ -217,13 +217,15 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         }
         let signed = self.is_signed_fixed_width_integer(result_type)?;
         let total = !conversion_can_fail
-            && right.integer_constant.is_some_and(|right| match operator {
-                CheckedNumericOperator::Remainder => right.value() != 0,
-                CheckedNumericOperator::Divide => {
-                    right.value() != 0 && (!signed || right.value() != -1)
-                }
-                _ => false,
-            });
+            && right
+                .integer_constant()
+                .is_some_and(|right| match operator {
+                    CheckedNumericOperator::Remainder => right.value() != 0,
+                    CheckedNumericOperator::Divide => {
+                        right.value() != 0 && (!signed || right.value() != -1)
+                    }
+                    _ => false,
+                });
         if !total && !self.has_active_checked_context() {
             return self.numeric_checked_required(source, origin, operator);
         }
@@ -315,7 +317,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         if is_const && !self.require_integer_const(source, origin) {
             return Ok(Outcome::Unperformed);
         }
-        if let Some(value) = operand.integer_constant {
+        if let Some(value) = operand.integer_constant() {
             return self.finish_integer_constant(
                 source,
                 origin,
@@ -369,7 +371,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         value: &TypedExpression,
         destination: PrimitiveType,
     ) -> Result<bool, BodyFlow> {
-        if let Some(value) = value.integer_constant {
+        if let Some(value) = value.integer_constant() {
             return Ok(IntegerValue::new(destination, value.value()).is_some());
         }
         let TypeKind::Primitive(source) = self.signatures.types().kind(value.ty)? else {
@@ -404,7 +406,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             IntegerEvaluation::Value(value) => {
                 let ty = self.primitive(value.primitive())?;
                 let mut typed = self.value_expression(ty);
-                typed.integer_constant = Some(value);
+                typed.numeric_constant = Some(NumericConstant::Integer(value));
                 Ok(Outcome::Known(typed))
             }
             IntegerEvaluation::Fault(fault) => {

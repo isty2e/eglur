@@ -549,6 +549,19 @@ Rules:
    retroactively.
 
 
+### Floating Literal Typing
+
+A decimal floating literal uses its concrete expected floating type (`f16`,
+`bf16`, `f32`, or `f64`). Where no floating type is established, it defaults
+to `f64`. In a literal pattern, the matched type provides the expected type.
+
+Convert the exact decimal value directly to that type, rounding to nearest
+with ties to even. Finite rounded results, including subnormals and zero, are
+valid. If the result is infinity, compilation MUST fail with
+`FLOAT_LITERAL_OVERFLOW` at the literal. For example, in an `f16` context,
+`65519.0` rounds to `65504`, but `65520.0` overflows.
+
+
 ### Ownership Type Positions
 
 Ownership-bearing type placement is intentionally closed in v0.1:

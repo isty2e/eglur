@@ -633,3 +633,20 @@ tests:
     value:
       kind: Ok
       repr: '"x"'
+
+- id: NUM-float-literal-overflows-the-expected-type
+  category: scalar_numeric
+  title: A floating literal that rounds to infinity fails at the literal
+  code: |
+    fn rounded() -> f16 = 65520.0 // @primary overflowing-literal
+
+    fn main!() -> Res[Str, Str] = Ok("x")
+  expect:
+    compile_error:
+      code: FLOAT_LITERAL_OVERFLOW
+      message_contains: [float, literal, overflow]
+      data_keys: [dtype]
+      data_equals:
+        dtype: f16
+      primary_span:
+        marker: overflowing-literal

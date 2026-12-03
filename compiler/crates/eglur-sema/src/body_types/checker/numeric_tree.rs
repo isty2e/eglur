@@ -181,6 +181,12 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                             operator: UnaryOperator::Negate,
                             operand,
                         } => {
+                            let expected = match request.expected_type() {
+                                Some(ty) if matches!(self.signatures.types().kind(ty)?, TypeKind::Primitive(p) if FloatFormat::for_primitive(*p).is_some()) => {
+                                    Some(ty)
+                                }
+                                _ => expected,
+                            };
                             frame.pending.push(NumericTypeStep::Finish(
                                 current,
                                 request.clone(),

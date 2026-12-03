@@ -4204,6 +4204,25 @@ Recommended help guidance:
 1. use `::[...]` for explicit call-site type arguments.
 
 
+### `FLOAT_LITERAL_OVERFLOW`
+
+Severity: `error`
+
+Trigger: a decimal floating literal rounds to infinity in its contextual or
+default dtype. The primary span is the literal token.
+
+Message contract summary:
+
+1. `float`.
+2. `literal`.
+3. `overflow`.
+
+Data contract summary:
+
+1. `dtype`: the canonical name of the floating type used for rounding
+   (`f16`, `bf16`, `f32`, or `f64`).
+
+
 ### `NUMERIC_OPERAND_NOT_NUMERIC`
 
 Severity: `error`

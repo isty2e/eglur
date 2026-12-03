@@ -506,7 +506,9 @@ Tensor determinism coverage additionally requires:
       4. cycle rejection with `TYPE_ALIAS_CYCLE`.
    21. abstract numeric kind value-position validation requires `ABSTRACT_NUMERIC_KIND_VALUE_POSITION` for representative parameter, return, local/field annotation, and generic concrete argument positions.
    22. numeric operand validation paths require `NUMERIC_OPERAND_NOT_NUMERIC`
-       for representative unary and binary non-numeric operands.
+       for representative unary and binary non-numeric operands. Floating
+       literals that round to infinity in expressions or patterns require
+       `FLOAT_LITERAL_OVERFLOW` with the target `dtype`.
    23. logical operator validation paths require `LOGICAL_OPERAND_TYPE_MISMATCH` for representative non-`Bool`/`Tri` operands.
    24. comparison and hashing validation paths require:
       1. successful canonical `Eq` dispatch for manual and derived implementations,

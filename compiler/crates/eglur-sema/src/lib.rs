@@ -12,6 +12,7 @@ mod effects;
 mod environment;
 mod fact;
 mod fingerprint;
+mod float_literal;
 mod flow;
 mod identity;
 mod imports;

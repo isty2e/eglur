@@ -79,7 +79,8 @@ Rules:
    For a fixed-width integer, `Nat`, or `PositiveNat`, unguarded integer
    literal patterns MUST be recognized as exhaustive if they match every value
    of the scrutinee type. For `Bool`, the two unguarded literals `true` and
-   `false` cover the type. No finite list of string literals covers `Str`.
+   `false` cover the type. String and floating literal patterns alone cannot
+   exhaust their respective types.
    For a variant with a single payload, covering its payload type covers
    only that variant. For example, in a match on `Opt[u8]`, unguarded
    `Some(0)` through `Some(255)` make a later `Some(_)` unreachable; they
@@ -105,7 +106,9 @@ Rules:
       Resolved constructors and field positions matter. Literal equality uses
       the matched type and value; for strings it uses decoded Unicode scalars
       (`"a"` and `"\u{61}"` match the same value, but `"\u{e9}"` and
-      `"e\u{301}"` do not).
+      `"e\u{301}"` do not). Floating literals compare after rounding to the
+      matched type: `1.0` and `1.00048828125` match the same `f16` but
+      different `f32` values.
    2. It follows complete coverage of its input or constructor case: an
       unguarded catch-all handles the whole input, and a constructor pattern
       with unconstrained payloads handles that whole case (for example,
@@ -202,8 +205,9 @@ Structural pattern validation:
       resolved variant,
    6. a non-interpolated literal pattern first undergoes ordinary contextual
       literal validation, preserving a more specific cause diagnostic such as
-      `INT_OVERFLOW` or `DOMAIN_INVALID_VALUE`; after that succeeds, an
-      incompatible literal kind/type MUST use `PATTERN_TYPE_MISMATCH`.
+      `INT_OVERFLOW`, `FLOAT_LITERAL_OVERFLOW`, or `DOMAIN_INVALID_VALUE`.
+      An otherwise valid literal of incompatible type MUST use
+      `PATTERN_TYPE_MISMATCH`.
    A failure in Rules 2.2-2.5 MUST use `PATTERN_TYPE_MISMATCH`.
 3. `_` and a binding pattern accept any expected type. An alias pattern
    validates its nested pattern against that same expected type. Binding-name
