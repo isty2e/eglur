@@ -136,6 +136,13 @@ unguarded `Err(_)`, even when it cannot tell whether an intervening `Ok(_)`
 arm can run. If that arm could change which result types first disagree, the
 checker reports the match as unsupported rather than blaming the shadowed arm.
 
+An exact repeat of an unguarded pattern such as `Pair(true, _)` is an error.
+If a later pattern instead narrows the second field to `false`, the checker
+can warn and point to the earlier arm. The later arm still has to type-check.
+The checker need not find every such warning to compile and run a match.
+It recognizes repeated Boolean, integer, and string literals, but does not
+yet detect repeated floating-point literals.
+
 The ownership pass checks straight-line code, `if` branches, `result` and
 `checked` exits, and `match` on ordinary values and owned `Opt` or `Res`
 carriers. Mutually exclusive arm bodies can move the same outer root.

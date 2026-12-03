@@ -198,10 +198,6 @@ fn run_fixture(
                 projection.succeeded(),
                 "{label}: successful attempt projection rejected"
             );
-            assert!(
-                human_output.is_empty(),
-                "{label}: successful compilation rendered diagnostics"
-            );
             let execution = match execute(
                 success.checked_program(),
                 profile,

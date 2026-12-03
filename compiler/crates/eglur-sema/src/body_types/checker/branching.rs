@@ -465,6 +465,23 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         }
         let validate = !frame.poison.has_poison() && !frame.unperformed && !frame.deferred;
         if validate
+            && !self.match_arms.contains_key(&frame.owner)
+            && let Some(search) = &frame.search
+        {
+            for &(later, earlier) in &search.shadow_warnings {
+                if let (Some(later), Some(earlier)) = (
+                    source.origin_span(self.pattern_origin(source, later)?),
+                    source.origin_span(self.pattern_origin(source, earlier)?),
+                ) {
+                    crate::diagnostic::record_shadowed_arm(
+                        self.diagnostics,
+                        later.clone(),
+                        earlier.clone(),
+                    )?;
+                }
+            }
+        }
+        if validate
             && frame.results.failure_undecided
             && let Some(search) = &frame.search
         {

@@ -7846,6 +7846,42 @@
       "origin": {
         "kind": "inline_conformance",
         "suite_id": "core-conditionals",
+        "test_id": "CFL-contained-product-pattern-keeps-first-match"
+      },
+      "public_examples": [],
+      "source": {
+        "kind": "utf8",
+        "text": "enum Tag {\n  Pair(Bool, Bool)\n  End\n}\n\nfn pick(value: Tag) -> Str = match value {\n  Tag::Pair(true, _) => \"first\",\n  Tag::Pair(true, false) => \"second\",\n  _ => \"fallback\",\n}\n\nfn main!() -> Res[Str, Str] = Ok(pick(Tag::Pair(true, false)))\n"
+      }
+    },
+    {
+      "entrypoint": "compilation_unit",
+      "expectation": {
+        "diagnostic_code": null,
+        "kind": "success",
+        "primary_span": null
+      },
+      "origin": {
+        "kind": "inline_conformance",
+        "suite_id": "core-conditionals",
+        "test_id": "CFL-contained-product-pattern-result-is-typechecked"
+      },
+      "public_examples": [],
+      "source": {
+        "kind": "utf8",
+        "text": "enum Tag {\n  Pair(Bool, Bool)\n  End\n}\n\nfn pick(value: Tag) -> Str = match value {\n  Tag::Pair(true, _) => \"first\",\n  Tag::Pair(true, false) =>\n    false, // @primary wrong-result\n  _ => \"fallback\",\n}\n\nfn main!() -> Res[Str, Str] = Ok(pick(Tag::Pair(true, false)))\n"
+      }
+    },
+    {
+      "entrypoint": "compilation_unit",
+      "expectation": {
+        "diagnostic_code": null,
+        "kind": "success",
+        "primary_span": null
+      },
+      "origin": {
+        "kind": "inline_conformance",
+        "suite_id": "core-conditionals",
         "test_id": "CFL-contextual-integer-pattern-retains-overflow-diagnostic"
       },
       "public_examples": [],
@@ -40289,6 +40325,6 @@
       }
     }
   ],
-  "input_digest": "sha256:c837f7ae37f248dada56b953c2113debc766426585f1e77e0e33d357d6c3f963",
+  "input_digest": "sha256:322c09eca6818006b26bf75547f9946798406216b1a79410c69ac53e9d7e21c1",
   "schema_version": "0.1"
 }

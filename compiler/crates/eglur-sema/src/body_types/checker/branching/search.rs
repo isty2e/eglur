@@ -188,10 +188,8 @@ impl CoveredValues {
 struct CoveragePrefix {
     bare: CoveredValues,
     variants: BTreeMap<CanonicalTarget, CoveredValues>,
-    product_rows: std::collections::HashSet<patterns::ProductRow>,
     whole_source_variants: usize,
     opaque_source_variants: usize,
-    unresolved_source_overlap: bool,
     unclassified_entry: bool,
     total: bool,
     known_scalar_remainder: bool,
@@ -212,10 +210,8 @@ impl CoveragePrefix {
         Self {
             bare: CoveredValues::default(),
             variants,
-            product_rows: Default::default(),
             whole_source_variants: 0,
             opaque_source_variants: 0,
-            unresolved_source_overlap: false,
             unclassified_entry: false,
             total: matches!(domain, MatchDomain::Source(en) if en.possible() == 0)
                 || domain.roles().is_some() && domain.impossible_roles() == [true, true],
@@ -242,29 +238,12 @@ impl CoveragePrefix {
             && self.whole_source_variants + self.opaque_source_variants < en.possible()
     }
 
-    fn source_entry_uncertain(&self, domain: &MatchDomain, pattern: &PatternCheck) -> bool {
-        let MatchDomain::Source(en) = domain else {
-            return false;
-        };
-        match &pattern.constructor {
-            Some(v) => {
-                self.bare.has_structural_rows()
-                    || self
-                        .variants
-                        .get(v)
-                        .is_some_and(|row| row.overlap_unknown(pattern.extent))
-            }
-            None => !matches!(pattern.extent, PatternExtent::All) || !self.has_source_gap(en),
-        }
-    }
-
     fn observe(
         &mut self,
         domain: &MatchDomain,
         arm: &eglur_hir::MatchArm,
         pattern: PatternCheck,
-        overlap: bool,
-        product: Option<patterns::ProductRow>,
+        duplicate: bool,
     ) -> bool {
         if let MatchDomain::Source(en) = domain
             && pattern
@@ -294,13 +273,6 @@ impl CoveragePrefix {
         };
         let was_uncertain = values.may_cover_remainder();
         let guarded = arm.guard.is_some();
-        let duplicate = product.is_some_and(|row| {
-            if guarded {
-                self.product_rows.contains(&row)
-            } else {
-                !self.product_rows.insert(row)
-            }
-        });
         let head = if duplicate {
             HeadCoverage::AlreadyCovered
         } else {
@@ -318,7 +290,6 @@ impl CoveragePrefix {
         if shadowed {
             self.first_unreachable.get_or_insert(arm.pattern);
         }
-        self.unresolved_source_overlap |= overlap && !shadowed;
         match head {
             HeadCoverage::Whole => {
                 self.total |= if bare {
@@ -351,12 +322,6 @@ impl CoveragePrefix {
             }
         } else if let Some(pattern) = self.first_unreachable {
             Coverage::Unreachable(pattern)
-        } else if self.total
-            && self.unresolved_source_overlap
-            && !matches!(self.bare, CoveredValues::Whole)
-        {
-            // The variants cover the type, but an earlier structural arm may be redundant.
-            Coverage::Unknown(TypecheckCapability::AnalyzePatternCoverage)
         } else if self.total {
             Coverage::Exhaustive
         } else if let MatchDomain::Source(en) = domain {
@@ -530,6 +495,8 @@ enum SearchCoverage {
 
 pub(in super::super) struct ArmSearch {
     coverage: SearchCoverage,
+    products: patterns::ProductPatterns,
+    pub(super) shadow_warnings: Vec<(PatternId, PatternId)>,
     all_patterns_checked: bool,
     remaining: [RemainingInputs; MAX_RESIDUAL_PATHS],
     matched: [HeadMatch; MAX_RESIDUAL_PATHS],
@@ -558,6 +525,8 @@ impl ArmSearch {
     fn with_rows(coverage: SearchCoverage, empty: [bool; MAX_RESIDUAL_PATHS]) -> Self {
         Self {
             coverage,
+            products: patterns::ProductPatterns::default(),
+            shadow_warnings: Vec::new(),
             all_patterns_checked: true,
             remaining: empty.map(RemainingInputs::new),
             matched: [HeadMatch::Miss; MAX_RESIDUAL_PATHS],
@@ -633,6 +602,9 @@ impl ArmSearch {
         product: Option<patterns::ProductRow>,
         witness: (Possibility, bool),
     ) -> NormalContinuation {
+        let overlap = self
+            .products
+            .observe(product, pattern.constructor.as_ref(), arm);
         let (heads, shadowed_by_prefix, mut conditional) = match &mut self.coverage {
             SearchCoverage::Flat(domain, prefix) => {
                 let head = |i| match (domain.roles(), &pattern.constructor) {
@@ -647,20 +619,29 @@ impl ArmSearch {
                         if heads[i] == HeadMatch::Miss || matches!(row, Some(CoveredValues::Whole))
                         {
                             Possibility::Impossible
-                        } else if row.is_some_and(|r| r.overlap_unknown(pattern.extent)) {
+                        } else if rows.heads.contains(&Possibility::Unclassified)
+                            && row.is_some_and(|r| r.overlap_unknown(pattern.extent))
+                        {
+                            // This row may be exhausted, leaving only a constructor
+                            // whose payload inhabitance is not known.
                             Possibility::Unclassified
                         } else {
                             Possibility::Possible
                         }
                     }) == Possibility::Unclassified
                 });
-                let overlap = prefix.source_entry_uncertain(domain, &pattern);
-                let shadowed = prefix.observe(domain, arm, pattern, overlap, product);
-                (heads, shadowed, unclassified || overlap)
+                let shadowed = prefix.observe(domain, arm, pattern, overlap.repeated);
+                (heads, shadowed, unclassified)
             }
             SearchCoverage::Nested(nested) => {
-                let (heads, entry, normal) =
-                    nested.observe(arm, &pattern, &self.remaining, witness);
+                let (heads, entry, normal) = nested.observe(
+                    arm,
+                    &pattern,
+                    &self.remaining,
+                    witness,
+                    overlap.repeated,
+                    overlap.stopped,
+                );
                 (
                     heads,
                     entry == Possibility::Impossible,
@@ -669,10 +650,13 @@ impl ArmSearch {
             }
         };
         self.matched = std::array::from_fn(|i| self.remaining[i].intersect(heads[i]));
-        if shadowed_by_prefix {
+        if shadowed_by_prefix || overlap.stopped {
             // A guard in a shadowed arm cannot stop the search for later arms.
             self.clear_matches();
             return NormalContinuation::Absent;
+        }
+        if let Some(earlier) = overlap.covered_by {
+            self.shadow_warnings.push((arm.pattern, earlier));
         }
         if let SearchCoverage::Flat(domain, prefix) = &mut self.coverage
             && let Some(rows) = domain.residual_refinement()
@@ -723,6 +707,9 @@ impl ArmSearch {
     }
 
     pub(super) fn stop_matched(&mut self) {
+        if self.matched != [HeadMatch::Miss; MAX_RESIDUAL_PATHS] {
+            self.products.stop_guard();
+        }
         self.keep_misses();
         for (remaining, matched) in self.remaining.iter_mut().zip(self.matched) {
             if matched == HeadMatch::Opaque {

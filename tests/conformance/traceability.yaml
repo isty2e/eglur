@@ -1304,7 +1304,7 @@ coverage:
     asserted_in:
       - id: core-conditionals
         file: core/conditionals.yaml
-        test_ids: [CFL-match-arm-result-type-mismatch-is-compile-error]
+        test_ids: [CFL-contained-product-pattern-result-is-typechecked, CFL-match-arm-result-type-mismatch-is-compile-error]
       - id: core-typecheck
         file: core/typecheck.yaml
         test_ids: [TYC-raw-pointer-match-arms-require-an-exact-common-type]

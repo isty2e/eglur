@@ -133,6 +133,25 @@ pub(crate) const fn impl_argument_diagnostic(
     }
 }
 
+pub(crate) fn record_shadowed_arm(
+    store: &mut DiagnosticStore,
+    later: SourceSpan,
+    earlier: SourceSpan,
+) -> Result<(), DiagnosticStoreError> {
+    let witness = RelatedSpan::new(earlier, "this earlier pattern covers the later arm")
+        .expect("static related-span label is non-empty");
+    store.record_observation(
+        Diagnostic::new(
+            code("MATCH_SHADOWED_ARM"),
+            Severity::Warning,
+            type_phase(),
+            "an earlier pattern covers this match arm",
+            PrimarySpan::Source(later),
+        )
+        .with_related([witness], RelatedOrder::CodeDefined),
+    )
+}
+
 pub(crate) fn record_type_error(
     store: &mut DiagnosticStore,
     code_spelling: &'static str,

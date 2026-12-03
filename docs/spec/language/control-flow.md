@@ -87,7 +87,10 @@ Rules:
 5. All arm result expressions with a normal continuation MUST type-check to a
    single common result type (`MATCH_ARM_TYPE_MISMATCH` otherwise). An arm with
    no normal result edge does not select or widen that type; if every arm lacks
-   one, the result is `Never`.
+   one, the result is `Never`. An advisory shadowing proof under Rule 9 does
+   not remove a result edge. For example, a later arm with a different result
+   type is still a type error even if the compiler can warn that an earlier
+   pattern covers it.
 6. Guards MUST be pure expressions in v0.1; effectful guard expressions MUST fail with `MATCH_GUARD_EFFECT`.
 7. Guard expressions MUST type-check to `Bool` (`MATCH_GUARD_TYPE_MISMATCH` otherwise).
    1. `Tri` guards are not implicitly accepted in v0.1.
@@ -95,13 +98,27 @@ Rules:
 8. Guarded arms do not establish unconditional coverage for exhaustiveness:
    1. for v0.1 coverage analysis, an arm with `if <guard>` MUST be treated as partial coverage only,
    2. implementations MUST NOT consider guard truth as statically guaranteed, even for literal guards.
-9. An arm proven unreachable because one or more earlier arms already cover all remaining cases MUST fail with `MATCH_UNREACHABLE_ARM`.
-   An unguarded Boolean, integer, or string literal covers a later literal of
-   the same type and value, whether the literals match the scrutinee itself or
-   the sole payload of the same variant. The payload type may also admit other
-   values. Compare string literals by their decoded Unicode scalar values:
-   `"a"` and `"\u{61}"` match the same value, but `"\u{e9}"` and
-   `"e\u{301}"` match different values.
+9. Earlier unguarded arms make a later arm a `MATCH_UNREACHABLE_ARM` error
+   in either of the following cases, even if the later arm has a guard:
+   1. It repeats the same structural pattern. Compare the tests the patterns
+      perform, ignoring binding names, grouping, and unconstrained fields.
+      Resolved constructors and field positions matter. Literal equality uses
+      the matched type and value; for strings it uses decoded Unicode scalars
+      (`"a"` and `"\u{61}"` match the same value, but `"\u{e9}"` and
+      `"e\u{301}"` do not).
+   2. It follows complete coverage of its input or constructor case: an
+      unguarded catch-all handles the whole input, and a constructor pattern
+      with unconstrained payloads handles that whole case (for example,
+      `Some(_)`). Covering every possible constructor case closes the input.
+      The complete scalar literal enumerations in Rule 4 also close the
+      corresponding domain.
+
+   Other cases of containment are advisory. For example, after
+   `Tag::Pair(true, _)`, a later `Tag::Pair(true, false)` neither repeats
+   that pattern nor follows a complete `Pair` case. A compiler MAY warn
+   when it proves such an arm is covered. Finding or missing this proof
+   MUST NOT change acceptance, result typing, ownership checks, or which
+   arm runs. The match still has to be exhaustive under Rule 4.
 10. For an or-pattern `p1 | p2 | ...`, every alternative MUST introduce the same binding-name set, and each same-named binding MUST have the same inferred binding type (`MATCH_BINDING_MISMATCH` otherwise).
     Diagnostic selection compares each later alternative with the first in
     source order. For the first failing alternative, a binding-set difference
