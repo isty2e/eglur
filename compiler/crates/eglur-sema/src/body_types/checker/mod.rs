@@ -447,12 +447,19 @@ impl BlockStep {
 
 #[derive(Clone)]
 struct TypeRequest {
-    expected: Option<TypeId>,
+    expected: TypeExpectation,
     custody: ExpectationCustody,
     work: Option<crate::AnalysisRootTicket>,
     allow_deferred: bool,
     default_integer: bool,
     value_required: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypeExpectation {
+    Absent,
+    Known(TypeId),
+    Disputed,
 }
 
 #[derive(Clone, Copy)]
@@ -966,7 +973,7 @@ impl TypeRequest {
             None => (None, ExpectationCustody::Caller, None),
         };
         Self {
-            expected,
+            expected: expected.map_or(TypeExpectation::Absent, TypeExpectation::Known),
             custody,
             work,
             allow_deferred: false,
@@ -977,7 +984,7 @@ impl TypeRequest {
 
     const fn discarded() -> Self {
         Self {
-            expected: None,
+            expected: TypeExpectation::Absent,
             custody: ExpectationCustody::Caller,
             work: None,
             allow_deferred: false,
@@ -988,7 +995,7 @@ impl TypeRequest {
 
     const fn probe(custody: ExpectationCustody) -> Self {
         Self {
-            expected: None,
+            expected: TypeExpectation::Absent,
             custody,
             work: None,
             allow_deferred: true,

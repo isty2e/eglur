@@ -343,10 +343,10 @@ impl CoveragePrefix {
             } else {
                 rows.witness(|i| self.variant_remainder(&rows.roles[i]))
             };
-            match (self.first_unreachable, self.unclassified_entry, gap) {
-                (Some(pattern), false, _) => Coverage::Unreachable(pattern),
-                (None, false, Possibility::Possible) => Coverage::NonExhaustive,
-                (None, false, Possibility::Impossible) => Coverage::Exhaustive,
+            match (self.first_unreachable, gap) {
+                (Some(pattern), _) => Coverage::Unreachable(pattern),
+                (None, Possibility::Possible) => Coverage::NonExhaustive,
+                (None, Possibility::Impossible) if !self.unclassified_entry => Coverage::Exhaustive,
                 _ => Coverage::Unknown(rows.missing),
             }
         } else if let Some(pattern) = self.first_unreachable {
@@ -533,9 +533,8 @@ pub(in super::super) struct ArmSearch {
     all_patterns_checked: bool,
     remaining: [RemainingInputs; MAX_RESIDUAL_PATHS],
     matched: [HeadMatch; MAX_RESIDUAL_PATHS],
-    uncertain_entry: bool,
-    unclassified_entry: bool,
-    unresolved_overlap: bool,
+    conditional_result: bool,
+    unproved_fallthrough: bool,
 }
 
 impl ArmSearch {
@@ -562,9 +561,8 @@ impl ArmSearch {
             all_patterns_checked: true,
             remaining: empty.map(RemainingInputs::new),
             matched: [HeadMatch::Miss; MAX_RESIDUAL_PATHS],
-            uncertain_entry: false,
-            unclassified_entry: false,
-            unresolved_overlap: false,
+            conditional_result: false,
+            unproved_fallthrough: false,
         }
     }
 
@@ -625,9 +623,7 @@ impl ArmSearch {
 
     fn clear_matches(&mut self) {
         self.matched = [HeadMatch::Miss; MAX_RESIDUAL_PATHS];
-        self.uncertain_entry = false;
-        self.unclassified_entry = false;
-        self.unresolved_overlap = false;
+        self.conditional_result = false;
     }
 
     pub(super) fn enter(
@@ -637,7 +633,7 @@ impl ArmSearch {
         product: Option<patterns::ProductRow>,
         witness: (Possibility, bool),
     ) -> NormalContinuation {
-        let (heads, shadowed_by_prefix, overlap) = match &mut self.coverage {
+        let (heads, shadowed_by_prefix, mut conditional) = match &mut self.coverage {
             SearchCoverage::Flat(domain, prefix) => {
                 let head = |i| match (domain.roles(), &pattern.constructor) {
                     (Some(roles), Some(v)) if *v != roles[i] => HeadMatch::Miss,
@@ -645,8 +641,8 @@ impl ArmSearch {
                     _ => pattern.extent.into(),
                 };
                 let heads = [head(0), head(1), HeadMatch::Miss, HeadMatch::Miss];
-                if let Some(rows) = domain.residual_refinement() {
-                    self.unclassified_entry = rows.witness(|i| {
+                let unclassified = domain.residual_refinement().is_some_and(|rows| {
+                    rows.witness(|i| {
                         let row = prefix.variants.get(&rows.roles[i]);
                         if heads[i] == HeadMatch::Miss || matches!(row, Some(CoveredValues::Whole))
                         {
@@ -656,21 +652,23 @@ impl ArmSearch {
                         } else {
                             Possibility::Possible
                         }
-                    }) == Possibility::Unclassified;
-                }
+                    }) == Possibility::Unclassified
+                });
                 let overlap = prefix.source_entry_uncertain(domain, &pattern);
                 let shadowed = prefix.observe(domain, arm, pattern, overlap, product);
-                (heads, shadowed, overlap)
+                (heads, shadowed, unclassified || overlap)
             }
             SearchCoverage::Nested(nested) => {
                 let (heads, entry, normal) =
                     nested.observe(arm, &pattern, &self.remaining, witness);
-                self.unclassified_entry = normal == Possibility::Unclassified;
-                (heads, entry == Possibility::Impossible, false)
+                (
+                    heads,
+                    entry == Possibility::Impossible,
+                    normal == Possibility::Unclassified,
+                )
             }
         };
         self.matched = std::array::from_fn(|i| self.remaining[i].intersect(heads[i]));
-        self.unresolved_overlap = overlap;
         if shadowed_by_prefix {
             // A guard in a shadowed arm cannot stop the search for later arms.
             self.clear_matches();
@@ -679,19 +677,15 @@ impl ArmSearch {
         if let SearchCoverage::Flat(domain, prefix) = &mut self.coverage
             && let Some(rows) = domain.residual_refinement()
         {
-            self.unclassified_entry |=
-                rows.witness(|i| match (self.matched[i], self.remaining[i].state) {
-                    (HeadMatch::Miss, _) | (_, Remainder::Empty) => Possibility::Impossible,
-                    (_, Remainder::Uncertain) => Possibility::Unclassified,
-                    (_, Remainder::Open) => Possibility::Possible,
-                }) == Possibility::Unclassified;
-            // A later uncertain entry cannot change the first unreachable arm.
-            if prefix.first_unreachable.is_none() {
-                prefix.unclassified_entry |= self.unclassified_entry;
-            }
+            conditional |= rows.witness(|i| match (self.matched[i], self.remaining[i].state) {
+                (HeadMatch::Miss, _) | (_, Remainder::Empty) => Possibility::Impossible,
+                (_, Remainder::Uncertain) => Possibility::Unclassified,
+                (_, Remainder::Open) => Possibility::Possible,
+            }) == Possibility::Unclassified;
+            prefix.unclassified_entry |= conditional;
         }
         let can_enter = self.matched != [HeadMatch::Miss; MAX_RESIDUAL_PATHS];
-        self.uncertain_entry = can_enter
+        let uncertain_fallthrough = can_enter
             && self
                 .matched
                 .iter()
@@ -699,6 +693,8 @@ impl ArmSearch {
                 .all(|(matched, rest)| {
                     *matched == HeadMatch::Miss || rest.state == Remainder::Uncertain
                 });
+        self.conditional_result = conditional || uncertain_fallthrough;
+        self.unproved_fallthrough |= uncertain_fallthrough;
         if can_enter {
             NormalContinuation::Present
         } else {
@@ -735,22 +731,30 @@ impl ArmSearch {
         }
     }
 
-    pub(super) fn uncertain_entry(&self) -> bool {
-        self.uncertain_entry
+    pub(super) fn conditional_result(&self) -> bool {
+        self.conditional_result
     }
 
-    pub(super) fn unresolved_overlap(&self) -> bool {
-        self.unresolved_overlap
-    }
-
-    pub(super) fn unclassified_entry(&self) -> bool {
-        self.unclassified_entry
+    pub(super) fn missing_entry_proof(&self) -> TypecheckCapability {
+        if let SearchCoverage::Flat(domain, _) = &self.coverage
+            && let Some(rows) = domain.residual_refinement()
+        {
+            return rows.missing;
+        }
+        TypecheckCapability::AnalyzePatternCoverage
     }
 
     pub(super) fn finish(self) -> Option<CheckedMatchPatterns> {
-        self.all_patterns_checked.then(|| match self.coverage {
-            SearchCoverage::Flat(domain, prefix) => prefix.finish(&domain),
-            SearchCoverage::Nested(nested) => nested.finish(),
+        self.all_patterns_checked.then(|| {
+            let missing = self.missing_entry_proof();
+            let mut checked = match self.coverage {
+                SearchCoverage::Flat(domain, prefix) => prefix.finish(&domain),
+                SearchCoverage::Nested(nested) => nested.finish(),
+            };
+            if self.unproved_fallthrough && matches!(checked.coverage, Coverage::Exhaustive) {
+                checked.coverage = Coverage::Unknown(missing);
+            }
+            checked
         })
     }
 }

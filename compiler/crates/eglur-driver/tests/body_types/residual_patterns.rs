@@ -134,19 +134,122 @@ fn ordinary_residual_matches_require_only_possible_heads() {
     );
 }
 
+fn with_unknown_payload(ty: &str, arms: &str) -> String {
+    let body = super::pattern_checks::pick(ty, arms);
+    format!(
+        "enum A[T] {{ Next(Box[A[i64]]) }}\nenum Root {{ First(A[i64])\nSecond(A[Bool]) }}\n{body}"
+    )
+}
+
+#[test]
+fn proven_match_errors_survive_irrelevant_entry_uncertainty() {
+    use super::pattern_checks::check;
+    for (ty, shadowed, partial) in [
+        ("Res[Root, i64]", "Err(0)", "Err(1)"),
+        ("Res[Root, Opt[i64]]", "Err(None)", "Err(Some(_))"),
+    ] {
+        for arms in [
+            format!("Err(_) => 1, Ok(_) => 0, {shadowed} => 2"),
+            format!("Err(_) => 1, {shadowed} => 2, Ok(_) => 0"),
+            format!("Ok(_) => 0, Err(_) => 1, {shadowed} => 2"),
+        ] {
+            check(
+                &with_unknown_payload(ty, &arms),
+                Some(("MATCH_UNREACHABLE_ARM", shadowed)),
+            );
+        }
+        for arms in [
+            format!("{partial} => 1, Ok(_) => 0"),
+            format!("Ok(_) => 0, {partial} => 1"),
+        ] {
+            let first = arms.split_once(" =>").unwrap().0;
+            check(
+                &with_unknown_payload(ty, &arms),
+                Some(("MATCH_NON_EXHAUSTIVE", first)),
+            );
+        }
+    }
+}
+
+#[test]
+fn uncertain_first_result_mismatch_does_not_blame_coverage_or_a_later_join() {
+    use super::pattern_checks::attempt;
+    for (ty, shadowed, partial) in [
+        ("Res[Root, i64]", "Err(0)", "Err(1)"),
+        ("Res[Root, Opt[i64]]", "Err(None)", "Err(Some(_))"),
+    ] {
+        for arms in [
+            format!("Err(_) => 1, Ok(_) => false, {shadowed} => 2"),
+            format!("Err(_) => 1, {shadowed} => 2, Ok(_) => false"),
+            format!("{partial} => 1, Ok(_) => false"),
+            format!("{partial} => 1, Ok(_) => false, Err(_) => \"later\""),
+            format!("Ok(_) => false, {partial} => 1, Err(_) => \"later\""),
+        ] {
+            let source = with_unknown_payload(ty, &arms);
+            let result = attempt(&source);
+            let eglur_driver::CompileAttempt::Unsupported(missing) = &result else {
+                panic!("{source}\n{}", result.render_human());
+            };
+            assert!(
+                missing.diagnostics().diagnostics().is_empty(),
+                "{source}\n{}",
+                result.render_human()
+            );
+            assert!(
+                missing
+                    .trace()
+                    .trace()
+                    .missing()
+                    .any(|entry| entry.capability()
+                        == CompileCapability::Typecheck(
+                            TypecheckCapability::AnalyzePatternCoverage
+                        ))
+            );
+        }
+    }
+}
+
+#[test]
+fn written_validation_and_settled_joins_precede_match_coverage() {
+    use super::pattern_checks::check;
+    for (ty, shadowed, partial) in [
+        ("Res[Root, i64]", "Err(0)", "Err(1)"),
+        ("Res[Root, Opt[i64]]", "Err(None)", "Err(Some(_))"),
+    ] {
+        let source = |arms: &str| {
+            format!(
+                "fn test(n: i64) -> Bool = true\n{}",
+                with_unknown_payload(ty, arms)
+            )
+        };
+        check(
+            &source(&format!(
+                "{partial} => 1, Err(_) => false, Ok(_) => \"later\""
+            )),
+            Some(("MATCH_ARM_TYPE_MISMATCH", "false")),
+        );
+        check(
+            &source(&format!(
+                "Err(_) => 1, Ok(_) => false, {shadowed} if 123 => 1"
+            )),
+            Some(("MATCH_GUARD_TYPE_MISMATCH", "123")),
+        );
+        check(
+            &source(&format!(
+                "Err(_) => 1, Ok(_) if test({{ return 7 }}) => false, {shadowed} => 2"
+            )),
+            Some(("MATCH_UNREACHABLE_ARM", shadowed)),
+        );
+    }
+}
+
 #[test]
 fn ordinary_residuals_do_not_invent_a_value_for_unclassified_payloads() {
-    use super::pattern_checks::{attempt, check, pick};
+    use super::pattern_checks::{attempt, check};
     use eglur_driver::CompileAttempt;
-    let source = |ty, arms| {
-        format!(
-            "enum A[T] {{ Next(Box[A[i64]]) }}\nenum Root {{ First(A[i64])\nSecond(A[Bool]) }}\n{}",
-            pick(ty, arms)
-        )
-    };
+    let source = with_unknown_payload;
     for (ty, arms) in [
         ("Opt[Root]", "None => 0"),
-        ("Opt[Root]", "Some(_) => 1"),
         ("Opt[Root]", "None => 1, Some(_) => false"),
         ("Res[Root, i64]", "Err(_) => 1, _ => false"),
     ] {
@@ -158,6 +261,10 @@ fn ordinary_residuals_do_not_invent_a_value_for_unclassified_payloads() {
         );
     }
     check(&source("Opt[Root]", "_ => 1"), None);
+    check(
+        &source("Opt[Root]", "Some(_) => 1"),
+        Some(("MATCH_NON_EXHAUSTIVE", "Some(_)")),
+    );
     check(
         &source("Res[Root, i64]", "Err(1) => 1"),
         Some(("MATCH_NON_EXHAUSTIVE", "Err(1)")),
@@ -351,13 +458,18 @@ fn ordinary_residuals_without_inhabitance_require_it_only_for_unsettled_heads() 
             Some("MATCH_GUARD_TYPE_MISMATCH"),
         ),
         ("Opt[Never]", "None => 0", Unsupported, None),
-        ("Opt[Never]", "Some(_) => 1", Unsupported, None),
+        (
+            "Opt[Never]",
+            "Some(_) => 1",
+            Rejected,
+            Some("MATCH_NON_EXHAUSTIVE"),
+        ),
         ("Opt[Never]", "Some(..) => false, _ => 0", Unsupported, None),
         (
             "Opt[Never]",
             "a @ Some(_) => 1, b @ Some(_) => 2, _ => 0",
-            Unsupported,
-            None,
+            Rejected,
+            Some("MATCH_UNREACHABLE_ARM"),
         ),
         ("Res[Never, Str]", "_ => 0", Succeeded, None),
         ("Res[Never, Str]", "Err(_) => 0", Unsupported, None),

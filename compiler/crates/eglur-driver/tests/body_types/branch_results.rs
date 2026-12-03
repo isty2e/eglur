@@ -111,6 +111,62 @@ fn join_uses_the_accumulated_type_and_skips_exiting_arms() {
 }
 
 #[test]
+fn conditional_widening_must_settle_before_reporting_the_left_type() {
+    let source = |arms: &str| {
+        program(&format!(
+            "enum A[T] {{ Next(Box[A[i64]]) }}\nenum Root {{ First(A[i64])\nSecond(A[Bool]) }}\n\
+             fn choose!(x: Res[Root, i64], a: &mut i64, b: &i64) -> Bool = match x {{ {arms} }}"
+        ))
+    };
+    let unsettled = source("Err(0) => a, Ok(_) => b, Err(_) => false");
+    let CompileAttempt::Unsupported(attempt) = compile(&unsettled) else {
+        panic!("the first failed join has two possible left types");
+    };
+    assert!(attempt.diagnostics().diagnostics().is_empty());
+
+    let settled = source("Err(0) => a, Ok(_) => b, Err(1) => b, Err(_) => false");
+    let rejected = reject(&settled);
+    let [diagnostic] = rejected.errors().diagnostics() else {
+        panic!("{:?}", rejected.errors());
+    };
+    assert_join(&settled, diagnostic, MATCH, "false", "&i64", "Bool");
+}
+
+#[test]
+fn an_unsettled_arm_context_does_not_choose_an_integer_width() {
+    for expression in ["256", "{ yield (256) }", "256 + 0"] {
+        let compile_with = |root: &str| {
+            compile(&program(&format!(
+                "{root}\nfn choose(x: Res[Root, i64], wide: i64) -> u8 = match x {{ \
+                 Ok(_) => wide, Err(_) => {expression}, Err(0) => 3 }}"
+            )))
+        };
+        let result = compile_with(
+            "enum A[T] { Next(Box[A[i64]]) }\nenum Root { First(A[i64])\nSecond(A[Bool]) }",
+        );
+        let CompileAttempt::Unsupported(attempt) = &result else {
+            panic!("{expression}: {}", result.render_human());
+        };
+        assert!(
+            attempt.diagnostics().diagnostics().is_empty(),
+            "{}",
+            result.render_human()
+        );
+
+        for (root, code) in [
+            ("enum Root { Loop(Box[Root]) }", "INT_OVERFLOW"),
+            ("enum Root { Live }", "MATCH_UNREACHABLE_ARM"),
+        ] {
+            let result = compile_with(root);
+            let CompileAttempt::Rejected(rejected) = &result else {
+                panic!("{expression}: {}", result.render_human());
+            };
+            assert_eq!(rejected.errors().diagnostics()[0].code().as_str(), code);
+        }
+    }
+}
+
+#[test]
 fn missing_branch_input_does_not_supply_a_type_or_hide_an_independent_join() {
     let source = program(
         "fn choose(x: Opt[i64]) -> Bool = match x { None => [true], Some(0) => false, Some(1) => n(), Some(_) => \"end\" }",

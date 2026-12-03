@@ -131,6 +131,10 @@ the checker distinguishes two constructor levels. For example, the unguarded
 arms `Some(Ok(_))`, `Some(Err(_))`, and `None` cover `Opt[Res[i64, i64]]`.
 Deeper or overlapping payload patterns can leave coverage undecided. Omitting
 `None` in this example still leaves a gap, regardless of the `Some` patterns.
+The checker can also report that `Err(None)` is shadowed by an earlier
+unguarded `Err(_)`, even when it cannot tell whether an intervening `Ok(_)`
+arm can run. If that arm could change which result types first disagree, the
+checker reports the match as unsupported rather than blaming the shadowed arm.
 
 The ownership pass checks straight-line code, `if` branches, `result` and
 `checked` exits, and `match` on ordinary values and owned `Opt` or `Res`
