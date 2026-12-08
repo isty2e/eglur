@@ -5,18 +5,30 @@ use super::*;
 use crate::DefId;
 
 pub(crate) struct SourceEnumDomain {
-    possible: usize,
+    pub(super) variant_count: usize,
+    pub(super) product_parameters: BTreeMap<GenericParameterId, TypeId>,
     impossible: HashSet<DefId>,
     unclassified: HashSet<DefId>,
 }
 
 impl SourceEnumDomain {
     pub(crate) fn possible(&self) -> usize {
-        self.possible
+        self.variant_count - self.impossible.len()
     }
 
     pub(crate) fn is_impossible(&self, variant: &CanonicalTarget) -> bool {
         matches!(variant, CanonicalTarget::Source(id) if self.impossible.contains(id))
+    }
+
+    pub(super) fn selected(&self, id: DefId) -> match_domains::Possibility {
+        use match_domains::Possibility;
+        if self.impossible.contains(&id) {
+            Possibility::Impossible
+        } else if self.unclassified.contains(&id) {
+            Possibility::Unclassified
+        } else {
+            Possibility::Possible
+        }
     }
 
     fn from_signature(
@@ -69,7 +81,12 @@ impl SourceEnumDomain {
             }
         }
         Ok(Some(Self {
-            possible: variants.len() - impossible.len(),
+            variant_count: variants.len(),
+            product_parameters: if unclassified.is_empty() {
+                BTreeMap::new()
+            } else {
+                replacements
+            },
             impossible,
             unclassified,
         }))
@@ -80,6 +97,16 @@ impl SourceEnumDomain {
 pub(crate) struct SourceEnumDomains(HashMap<TypeId, Option<Rc<SourceEnumDomain>>>);
 
 impl SourceEnumDomains {
+    pub(super) fn has_possible_variant(
+        &mut self,
+        signatures: &DeclarationSignatures,
+        ty: TypeId,
+    ) -> Result<bool, InhabitanceError> {
+        Ok(self
+            .inventory(signatures, ty)?
+            .is_some_and(|d| d.possible() > d.unclassified.len()))
+    }
+
     pub(crate) fn get(
         &mut self,
         signatures: &DeclarationSignatures,
@@ -90,28 +117,7 @@ impl SourceEnumDomains {
             .filter(|d| d.unclassified.is_empty()))
     }
 
-    pub(crate) fn selected(
-        &mut self,
-        signatures: &DeclarationSignatures,
-        ty: TypeId,
-        variant: &CanonicalTarget,
-    ) -> Result<Option<match_domains::Possibility>, InhabitanceError> {
-        use match_domains::Possibility;
-        let CanonicalTarget::Source(id) = variant else {
-            return Ok(None);
-        };
-        Ok(self.inventory(signatures, ty)?.map(|domain| {
-            if domain.impossible.contains(id) {
-                Possibility::Impossible
-            } else if domain.unclassified.contains(id) {
-                Possibility::Unclassified
-            } else {
-                Possibility::Possible
-            }
-        }))
-    }
-
-    fn inventory(
+    pub(super) fn inventory(
         &mut self,
         signatures: &DeclarationSignatures,
         ty: TypeId,

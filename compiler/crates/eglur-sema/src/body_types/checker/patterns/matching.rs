@@ -75,7 +75,8 @@ impl<'hir> TupleProjection<'hir> {
 
 struct PatternRequirements {
     tuple_types: Option<Vec<TypeId>>,
-    tuple_variants: Option<Vec<(TypeId, CanonicalTarget)>>,
+    selected_variants: Option<Vec<(TypeId, CanonicalTarget)>>,
+    include_intrinsic_variants: bool,
 }
 
 impl ValidatedMatchPattern<'_> {
@@ -232,7 +233,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         context: BodyContext<'_, 'body>,
         pattern_id: PatternId,
         expected: TypeId,
-        capture_witness: bool,
+        search: Option<&branching::ArmSearch>,
     ) -> Result<Outcome<ValidatedMatchPattern<'body>>, BodyFlow> {
         context
             .body
@@ -248,10 +249,12 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         let mut continuations = Vec::new();
         let mut field_depth = 0usize;
         let mut projection = TupleProjection::default();
+        let tuple_scrutinee = matches!(self.signatures.types().kind(expected)?, TypeKind::Tuple(_));
+        let capture_witness = search.is_some_and(branching::ArmSearch::checks_nested);
         let mut requirements = PatternRequirements {
             tuple_types: capture_witness.then(Vec::new),
-            tuple_variants: matches!(self.signatures.types().kind(expected)?, TypeKind::Tuple(_))
-                .then(Vec::new),
+            selected_variants: search.map(|_| Vec::new()),
+            include_intrinsic_variants: search.is_some_and(branching::ArmSearch::has_open_domain),
         };
         let never = self.signatures.types().never();
         let mut row = ProductRowCapture::new(matches!(
@@ -324,7 +327,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                             row.leave_field();
                             field_depth -= 1;
                             if field_depth == 0
-                                && requirements.tuple_variants.is_some()
+                                && tuple_scrutinee
                                 && matches!(continuation, PatternContinuation::Tuple { .. })
                                 && let Outcome::Known(child) = &outcome
                             {
@@ -751,7 +754,10 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                         )
                         .map(|poison| PatternPlan::Complete(Outcome::Poisoned(poison)));
                 }
-                if let Some(variants) = &mut requirements.tuple_variants {
+                if let Some(variants) = &mut requirements.selected_variants
+                    && (requirements.include_intrinsic_variants
+                        || matches!(contract.declaration, CanonicalTarget::Source(_)))
+                {
                     variants.push((expected, contract.declaration.clone()));
                 }
                 let mut cursor = PatternElementCursor::new(elements);
@@ -1141,47 +1147,19 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         Ok((entry, analyzed))
     }
 
-    pub(in super::super) fn open_pattern_variants(
+    pub(in super::super) fn selected_variant_restriction(
         &mut self,
-        scrutinee: TypeId,
         pattern: &ValidatedMatchPattern<'_>,
     ) -> Result<VariantRestriction, BodyFlow> {
         let supported = self.recorder.supports(CompileCapability::Typecheck(
             TypecheckCapability::AnalyzeInhabitance,
         ));
-        let Some(variants) = &pattern.requirements.tuple_variants else {
-            // An incomplete enum inventory can still rule out this particular head.
-            if let Some(head) = &pattern.head.constructor
-                && self
-                    .match_domains
-                    .source_enums
-                    .selected(self.signatures, scrutinee, head)?
-                    == Some(Possibility::Impossible)
-            {
-                return Ok(VariantRestriction::empty_case(supported));
-            }
-            return Ok(VariantRestriction::None);
-        };
         let mut result = VariantRestriction::None;
-        for (ty, variant) in variants {
-            let possible =
-                match self
-                    .match_domains
-                    .source_enums
-                    .selected(self.signatures, *ty, variant)?
-                {
-                    Some(p @ (Possibility::Impossible | Possibility::Possible)) => p,
-                    _ => self.variant_possibility(*ty, variant)?.0,
-                };
-            match possible {
-                Possibility::Impossible => return Ok(VariantRestriction::empty_case(supported)),
-                Possibility::Possible => {}
-                _ => {
-                    result = VariantRestriction::Undecided(if supported {
-                        TypecheckCapability::AnalyzePatternCoverage
-                    } else {
-                        TypecheckCapability::AnalyzeInhabitance
-                    })
+        if let Some(variants) = &pattern.requirements.selected_variants {
+            for (ty, head) in variants {
+                result.include(self.variant_possibility(*ty, head)?, supported);
+                if matches!(result, VariantRestriction::Impossible) {
+                    break;
                 }
             }
         }
@@ -1228,17 +1206,14 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             } else {
                 return Ok((Possibility::Unclassified, false));
             }
-        } else if analyze
-            && let Some(domain) = self.match_domains.source_enums.get(self.signatures, ty)?
-        {
-            return Ok((
-                if domain.is_impossible(head) {
-                    Possibility::Impossible
-                } else {
-                    Possibility::Possible
-                },
-                true,
-            ));
+        } else if let Some(fact) = self.match_domains.selected_source_variant(
+            self.signatures,
+            self.inhabitance,
+            ty,
+            head,
+            analyze,
+        )? {
+            return Ok(fact);
         } else if let TypeKind::Nominal {
             head: NominalHead::Declaration(owner),
             ..

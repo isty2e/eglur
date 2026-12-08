@@ -606,7 +606,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         let arm = &frame.expression.arms[frame.next_arm];
         let use_nested = frame.search.as_ref().is_some_and(ArmSearch::checks_nested);
         let pattern = if let Some(expected) = frame.scrutinee_type {
-            self.type_match_pattern(context, arm.pattern, expected, use_nested)?
+            self.type_match_pattern(context, arm.pattern, expected, frame.search.as_ref())?
         } else {
             Outcome::Unperformed
         };
@@ -624,16 +624,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         }
         match pattern {
             Outcome::Known(mut pattern) => {
-                let restriction = if let Some(ty) = frame.scrutinee_type
-                    && frame
-                        .search
-                        .as_ref()
-                        .is_some_and(ArmSearch::has_open_domain)
-                {
-                    self.open_pattern_variants(ty, &pattern)?
-                } else {
-                    VariantRestriction::None
-                };
+                let restriction = self.selected_variant_restriction(&pattern)?;
                 if arm.guard.is_none()
                     && let Some(test) =
                         pattern.take_field_test(&mut frame.strings, context.source.file())?

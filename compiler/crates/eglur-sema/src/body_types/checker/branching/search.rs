@@ -512,12 +512,12 @@ pub(in super::super) struct ArmSearch {
     matched: [HeadMatch; MAX_RESIDUAL_PATHS],
     conditional_result: bool,
     unproved_fallthrough: bool,
-    excluded_variant: bool,
+    used_variant_inhabitance: bool,
     undecided_variant: Option<TypecheckCapability>,
 }
 
 impl ArmSearch {
-    pub(super) fn has_open_domain(&self) -> bool {
+    pub(in super::super) fn has_open_domain(&self) -> bool {
         matches!(self.coverage, SearchCoverage::Flat(MatchDomain::Open, _))
     }
 
@@ -554,17 +554,17 @@ impl ArmSearch {
             matched: [HeadMatch::Miss; MAX_RESIDUAL_PATHS],
             conditional_result: false,
             unproved_fallthrough: false,
-            excluded_variant: false,
+            used_variant_inhabitance: false,
             undecided_variant: None,
         }
     }
 
-    pub(super) fn checks_nested(&self) -> bool {
+    pub(in super::super) fn checks_nested(&self) -> bool {
         matches!(self.coverage, SearchCoverage::Nested(_))
     }
 
     pub(super) fn uses_inhabitance(&self) -> bool {
-        self.excluded_variant
+        self.used_variant_inhabitance
             || match &self.coverage {
                 SearchCoverage::Flat(domain, _) => domain.uses_inhabitance(),
                 SearchCoverage::Nested(nested) => nested.uses_inhabitance(),
@@ -624,16 +624,20 @@ impl ArmSearch {
             .observe(product, pattern.constructor.as_ref(), arm);
         match restriction {
             VariantRestriction::Impossible => {
-                if let SearchCoverage::Flat(_, prefix) = &mut self.coverage {
-                    prefix.first_unreachable.get_or_insert(arm.pattern);
+                match &mut self.coverage {
+                    SearchCoverage::Flat(_, prefix) => {
+                        prefix.first_unreachable.get_or_insert(arm.pattern);
+                    }
+                    SearchCoverage::Nested(nested) => nested.exclude_arm(arm.pattern),
                 }
-                self.excluded_variant = true;
+                self.used_variant_inhabitance = true;
                 self.clear_matches();
                 return NormalContinuation::Absent;
             }
             VariantRestriction::Undecided(capability) => {
                 self.undecided_variant = Some(capability);
             }
+            VariantRestriction::AnalyzedPossible => self.used_variant_inhabitance = true,
             VariantRestriction::None => {}
         }
         let (heads, shadowed_by_prefix, mut conditional) = match &mut self.coverage {
@@ -710,10 +714,7 @@ impl ArmSearch {
                 });
         self.conditional_result = conditional
             || uncertain_fallthrough
-            || matches!(
-                restriction,
-                VariantRestriction::Undecided(TypecheckCapability::AnalyzeInhabitance)
-            );
+            || matches!(restriction, VariantRestriction::Undecided(_));
         self.unproved_fallthrough |= uncertain_fallthrough;
         if can_enter {
             NormalContinuation::Present
@@ -778,10 +779,12 @@ impl ArmSearch {
                 SearchCoverage::Nested(nested) => nested.finish(),
             };
             checked.coverage = refinement.apply(checked.coverage);
-            if self.undecided_variant == Some(TypecheckCapability::AnalyzeInhabitance)
+            if let Some(capability) = self.undecided_variant
                 && !matches!(checked.coverage, Coverage::Unreachable(_))
+                && (capability == TypecheckCapability::AnalyzeInhabitance
+                    || matches!(checked.coverage, Coverage::Exhaustive))
             {
-                checked.coverage = Coverage::Unknown(TypecheckCapability::AnalyzeInhabitance);
+                checked.coverage = Coverage::Unknown(capability);
             }
             if self.unproved_fallthrough && matches!(checked.coverage, Coverage::Exhaustive) {
                 checked.coverage = Coverage::Unknown(missing);

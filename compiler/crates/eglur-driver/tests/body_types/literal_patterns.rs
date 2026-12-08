@@ -680,6 +680,118 @@ fn an_unclassified_enum_sibling_cannot_make_an_empty_case_possible() {
 }
 
 #[test]
+fn a_selected_variant_requires_its_instantiated_payload_to_have_a_value() {
+    for (decl, ty, possible) in [
+        ("enum E { Stop\nData((Bool, Never)) }", "E", false),
+        ("enum E { Stop\nData(Box[Never]) }", "E", false),
+        ("enum Empty {}\nenum E { Stop\nData(Empty) }", "E", false),
+        ("enum E[T] { Stop\nData((Bool, T)) }", "E[Never]", false),
+        ("enum E[T] { Stop\nData((Bool, T)) }", "E[Bool]", true),
+        ("enum E { Stop\nData(Box[E]) }", "E", true),
+    ] {
+        for (ty, head) in [
+            (ty.to_owned(), "E::Data(_)"),
+            (format!("(Bool, {ty})"), "(_, E::Data(_))"),
+        ] {
+            let source = |guard: &str| {
+                format!(
+                    "{decl}\n{}",
+                    pick(&ty, &format!("{head}{guard} => 1, _ => 2"))
+                )
+            };
+            check(
+                &source(" if flag"),
+                (!possible).then_some((UNREACHABLE, head)),
+            );
+            check(&source(" if 17"), Some(("MATCH_GUARD_TYPE_MISMATCH", "17")));
+        }
+    }
+}
+
+#[test]
+fn a_live_outer_variant_does_not_hide_an_empty_selected_inner_variant() {
+    let decl = "enum Inner { Live\nDead((Bool, Never)) }\nenum Outer { Stop\nData(Opt[Inner]) }";
+    for (ty, head) in [
+        ("Outer", "Outer::Data(Some(Inner::Dead(_)))"),
+        ("(Outer, Bool)", "(Outer::Data(Some(Inner::Dead(_))), _)"),
+        ("Opt[Inner]", "Some(Inner::Dead(_))"),
+        ("Res[Inner, Bool]", "Ok(Inner::Dead(_))"),
+        ("Opt[Res[Inner, Bool]]", "Some(Ok(Inner::Dead(_)))"),
+    ] {
+        let source = format!("{decl}\n{}", pick(ty, &format!("{head} => false, _ => 1")));
+        check(&source, Some((UNREACHABLE, head)));
+    }
+}
+
+#[test]
+fn selected_payloads_distinguish_type_arguments_and_include_omitted_fields() {
+    let decl = "enum E[T] { Stop\nData(Bool, (Bool, T)) }";
+    let live = "(E::Data(_, ..), _)";
+    let dead = "(_, E::Data(_, ..))";
+    let source = format!(
+        "{decl}\n{}",
+        pick(
+            "(E[Bool], E[Never])",
+            &format!("{live} if flag => 0, {dead} => false, _ => 1")
+        )
+    );
+    check(&source, Some((UNREACHABLE, dead)));
+}
+
+#[test]
+fn a_reduced_profile_distinguishes_shallow_live_payloads_from_missing_proofs() {
+    use eglur_driver::CompileDisposition::{Succeeded, Unsupported};
+    use eglur_sema::{CompileCapability, TypecheckCapability};
+    let cap = CompileCapability::Typecheck(TypecheckCapability::AnalyzeInhabitance);
+    let full = SupportProfile::semantic_core_v1();
+    let reduced = SupportProfile::compile_only(
+        full.schema(),
+        eglur_driver::SupportProfileId::new("selected-payload").unwrap(),
+        full.compile_capabilities().filter(|c| *c != cap),
+    )
+    .unwrap();
+    let catalog = TrustedCatalog::first_slice().unwrap();
+    for (payload, expected) in [("Opt[Bool]", Succeeded), ("Box[Never]", Unsupported)] {
+        for (ty, head) in [("E", "E::Data(_)"), ("(E, Bool)", "(E::Data(_), _)")] {
+            let source = format!(
+                "enum E {{ Stop\nData({payload}) }}\n{}",
+                pick(ty, &format!("{head} => 0, _ => 1"))
+            );
+            let mut sess = session(&source);
+            let analysis = sess
+                .resolve_for(ProgramMode::Executable, &reduced, Some(&catalog))
+                .unwrap();
+            assert_eq!(
+                analysis.trace().missing().any(|e| e.capability() == cap),
+                expected == Unsupported,
+                "{source}"
+            );
+            let result = CompileAttempt::finalize(sess.seal(None).unwrap(), None).unwrap();
+            assert_eq!(result.disposition(), expected, "{}", result.render_human());
+        }
+    }
+}
+
+#[test]
+fn an_unclassified_selected_payload_cannot_decide_reachability_or_a_result_mismatch() {
+    let decl = "enum A[T] { Next(Box[A[i64]]) }\nenum E { Stop\nData(A[Bool]) }";
+    for (ty, head) in [("E", "E::Data(_)"), ("(E, Bool)", "(E::Data(_), _)")] {
+        for value in ["0", "false"] {
+            let source = format!(
+                "{decl}\n{}",
+                pick(ty, &format!("{head} => {value}, _ => 1"))
+            );
+            let result = attempt(&source);
+            assert!(
+                matches!(result, CompileAttempt::Unsupported(_)),
+                "{source}\n{}",
+                result.render_human()
+            );
+        }
+    }
+}
+
+#[test]
 fn undecided_enum_payloads_do_not_become_missing_or_impossible_variants() {
     for source in [
         "enum Choice[T] { Value(T)\nEnd }\nfn f(x: Choice[(Never, i64)]) -> i64 = match x { Choice::End => 0 }",
