@@ -575,6 +575,32 @@ enum PatternWitness {
     Variant(TypeId, CanonicalTarget),
 }
 
+enum VariantRestriction {
+    None,
+    AnalyzedPossible,
+    Impossible,
+    Undecided(TypecheckCapability),
+}
+
+impl VariantRestriction {
+    fn include(&mut self, (possible, used): (Possibility, bool), supported: bool) {
+        match possible {
+            Possibility::Impossible if supported => *self = Self::Impossible,
+            Possibility::Unclassified | Possibility::Impossible => {
+                *self = Self::Undecided(if supported {
+                    TypecheckCapability::AnalyzePatternCoverage
+                } else {
+                    TypecheckCapability::AnalyzeInhabitance
+                });
+            }
+            Possibility::Possible if used && matches!(self, Self::None) => {
+                *self = Self::AnalyzedPossible;
+            }
+            Possibility::Possible => {}
+        }
+    }
+}
+
 struct NestedConstructor<L> {
     head: CanonicalTarget,
     extent: PatternExtent<L>,

@@ -253,7 +253,7 @@ impl NestedResidualCoverage {
     ) -> ([HeadMatch; MAX_RESIDUAL_PATHS], Possibility, Possibility) {
         self.analyzed |= analyzed;
         if duplicate || pattern.requires_never || witness == Possibility::Impossible {
-            self.first_unreachable.get_or_insert(arm.pattern);
+            self.exclude_arm(arm.pattern);
             return (
                 [HeadMatch::Miss; MAX_RESIDUAL_PATHS],
                 Possibility::Impossible,
@@ -283,7 +283,7 @@ impl NestedResidualCoverage {
         self.unclassified_entry |=
             entry == Possibility::Unclassified || normal == Possibility::Unclassified;
         if entry == Possibility::Impossible {
-            self.first_unreachable.get_or_insert(arm.pattern);
+            self.exclude_arm(arm.pattern);
         }
         (
             extents.map(|e| e.map_or(HeadMatch::Miss, HeadMatch::from)),
@@ -307,6 +307,10 @@ impl NestedResidualCoverage {
             }
         }
         Some(outer.map(|head| head.unwrap_or(HeadMatch::Miss)))
+    }
+
+    pub(super) fn exclude_arm(&mut self, pattern: PatternId) {
+        self.first_unreachable.get_or_insert(pattern);
     }
 
     pub(super) fn finish(self) -> CheckedMatchPatterns {

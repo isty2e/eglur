@@ -106,6 +106,7 @@ pub(super) struct MatchFrame {
     results: MatchResults,
     strings: MatchStrings,
     search: Option<ArmSearch>,
+    tuple_columns: search::TupleColumns,
     entries: Vec<MatchArmControl>,
     poison: PendingPoison,
     unperformed: bool,
@@ -137,10 +138,13 @@ impl MatchFrame {
         }
     }
 
-    fn finish_patterns(&mut self) -> Option<search::CheckedMatchPatterns> {
+    fn finish_patterns(
+        &mut self,
+        refinement: search::TupleRefinement,
+    ) -> Option<search::CheckedMatchPatterns> {
         let search = self.search.take()?;
         let missing = search.missing_entry_proof();
-        let mut checked = search.finish()?;
+        let mut checked = search.finish(refinement)?;
         if self.results.has_alternative() && matches!(checked.coverage, Coverage::Exhaustive) {
             checked.coverage = Coverage::Unknown(missing);
         }
@@ -428,6 +432,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             strings: MatchStrings::default(),
             entries: Vec::with_capacity(expression.arms.len()),
             search: None,
+            tuple_columns: search::TupleColumns::default(),
             expression,
             request,
             next_arm: 0,
@@ -500,11 +505,23 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         {
             self.check_match_leaf(&mut frame.search, leaf)?;
         }
-        if validate
+        let refinement = if validate
+            && let Some(tuple) = frame.scrutinee_type
             && frame
                 .search
                 .as_ref()
-                .is_none_or(ArmSearch::uses_inhabitance)
+                .is_some_and(ArmSearch::permits_tuple_refinement)
+        {
+            std::mem::take(&mut frame.tuple_columns).resolve(self, tuple, &frame.expression.arms)?
+        } else {
+            search::TupleRefinement::default()
+        };
+        if validate
+            && (refinement.used_inhabitance
+                || frame
+                    .search
+                    .as_ref()
+                    .is_none_or(ArmSearch::uses_inhabitance))
         {
             let origin = self.pattern_origin(source, frame.expression.arms[0].pattern)?;
             if !self.recorder.require(
@@ -521,7 +538,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         if (validate || recovering)
             && !frame.unperformed
             && !frame.deferred
-            && let Some(checked) = frame.finish_patterns()
+            && let Some(checked) = frame.finish_patterns(refinement)
         {
             if validate {
                 match self.validate_match_coverage(
@@ -589,7 +606,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         let arm = &frame.expression.arms[frame.next_arm];
         let use_nested = frame.search.as_ref().is_some_and(ArmSearch::checks_nested);
         let pattern = if let Some(expected) = frame.scrutinee_type {
-            self.type_match_pattern(context, arm.pattern, expected, use_nested)?
+            self.type_match_pattern(context, arm.pattern, expected, frame.search.as_ref())?
         } else {
             Outcome::Unperformed
         };
@@ -606,7 +623,14 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             search.skip_unchecked_pattern();
         }
         match pattern {
-            Outcome::Known(pattern) => {
+            Outcome::Known(mut pattern) => {
+                let restriction = self.selected_variant_restriction(&pattern)?;
+                if arm.guard.is_none()
+                    && let Some(test) =
+                        pattern.take_field_test(&mut frame.strings, context.source.file())?
+                {
+                    frame.tuple_columns.record(frame.next_arm, test);
+                }
                 let (pattern, row, required_tuples) =
                     pattern.for_search(&mut frame.strings, context.source.file(), use_nested)?;
                 self.install_match_bindings(module, arm.pattern)?;
@@ -627,7 +651,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     } else {
                         (Possibility::Unclassified, false)
                     };
-                    entry = entry.strict(search.enter(arm, pattern, row, witness));
+                    entry = entry.strict(search.enter(arm, pattern, row, witness, restriction));
                     constructors = search.whole_constructors();
                     if arm.guard.is_none() {
                         search.keep_misses();

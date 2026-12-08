@@ -5,17 +5,30 @@ use super::*;
 use crate::DefId;
 
 pub(crate) struct SourceEnumDomain {
-    possible: usize,
+    pub(super) variant_count: usize,
+    pub(super) product_parameters: BTreeMap<GenericParameterId, TypeId>,
     impossible: HashSet<DefId>,
+    unclassified: HashSet<DefId>,
 }
 
 impl SourceEnumDomain {
     pub(crate) fn possible(&self) -> usize {
-        self.possible
+        self.variant_count - self.impossible.len()
     }
 
     pub(crate) fn is_impossible(&self, variant: &CanonicalTarget) -> bool {
         matches!(variant, CanonicalTarget::Source(id) if self.impossible.contains(id))
+    }
+
+    pub(super) fn selected(&self, id: DefId) -> match_domains::Possibility {
+        use match_domains::Possibility;
+        if self.impossible.contains(&id) {
+            Possibility::Impossible
+        } else if self.unclassified.contains(&id) {
+            Possibility::Unclassified
+        } else {
+            Possibility::Possible
+        }
     }
 
     fn from_signature(
@@ -32,6 +45,7 @@ impl SourceEnumDomain {
         };
         let replacements = parameter_replacements(owner, generic_parameters, arguments)?;
         let mut impossible = HashSet::new();
+        let mut unclassified = HashSet::new();
         for variant in variants {
             let Some(members) = variant_members(signatures, variant)? else {
                 return Ok(None);
@@ -51,22 +65,30 @@ impl SourceEnumDomain {
                     None => needs_graph = true,
                 }
             }
-            if empty {
+            if empty || needs_graph {
                 let CanonicalTarget::Source(id) = variant else {
                     return Err(InhabitanceError::UnexpectedSignature {
                         declaration: variant.clone(),
                         expected: "source enum variant",
                     });
                 };
-                impossible.insert(*id);
-            } else if needs_graph {
-                // A recursive payload must not be classified outside its enclosing nominal context.
-                return Ok(None);
+                if empty {
+                    impossible.insert(*id);
+                } else {
+                    // Recursive payloads need their enclosing nominal context.
+                    unclassified.insert(*id);
+                }
             }
         }
         Ok(Some(Self {
-            possible: variants.len() - impossible.len(),
+            variant_count: variants.len(),
+            product_parameters: if unclassified.is_empty() {
+                BTreeMap::new()
+            } else {
+                replacements
+            },
             impossible,
+            unclassified,
         }))
     }
 }
@@ -75,7 +97,27 @@ impl SourceEnumDomain {
 pub(crate) struct SourceEnumDomains(HashMap<TypeId, Option<Rc<SourceEnumDomain>>>);
 
 impl SourceEnumDomains {
+    pub(super) fn has_possible_variant(
+        &mut self,
+        signatures: &DeclarationSignatures,
+        ty: TypeId,
+    ) -> Result<bool, InhabitanceError> {
+        Ok(self
+            .inventory(signatures, ty)?
+            .is_some_and(|d| d.possible() > d.unclassified.len()))
+    }
+
     pub(crate) fn get(
+        &mut self,
+        signatures: &DeclarationSignatures,
+        ty: TypeId,
+    ) -> Result<Option<Rc<SourceEnumDomain>>, InhabitanceError> {
+        Ok(self
+            .inventory(signatures, ty)?
+            .filter(|d| d.unclassified.is_empty()))
+    }
+
+    pub(super) fn inventory(
         &mut self,
         signatures: &DeclarationSignatures,
         ty: TypeId,

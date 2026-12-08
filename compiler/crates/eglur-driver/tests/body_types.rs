@@ -62,6 +62,9 @@ mod pattern_traversal;
 #[path = "body_types/residual_patterns.rs"]
 mod residual_patterns;
 
+#[path = "body_types/tuple_patterns.rs"]
+mod tuple_patterns;
+
 #[path = "body_types/receiver_adjustment.rs"]
 mod receiver_adjustment;
 
@@ -1038,7 +1041,8 @@ fn unsupported_match_coverage_is_a_capability_gap_not_a_known_fact() {
     let mut session = session(concat!(
         "fn value(input: (Bool, Bool)) -> i64 = match input {\n",
         "  (true, _) => 1,\n",
-        "  (false, _) => 0,\n",
+        "  (false, true) => 2,\n",
+        "  (false, false) => 0,\n",
         "}\n",
     ));
 

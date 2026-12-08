@@ -37,6 +37,7 @@ impl PayloadDomain {
 #[derive(Default)]
 pub(crate) struct MatchDomains {
     pub(crate) source_enums: SourceEnumDomains,
+    selected_products: HashMap<(TypeId, crate::DefId, bool), (Possibility, bool)>,
     possibilities: HashMap<(TypeId, StorageDepth), Possibility>,
     summaries: StorageSummaries,
 }
@@ -49,6 +50,69 @@ enum StorageDepth {
 }
 
 impl MatchDomains {
+    /// Classify the written constructor without promoting its siblings to a
+    /// complete coverage domain.
+    pub(crate) fn selected_source_variant(
+        &mut self,
+        signatures: &mut DeclarationSignatures,
+        facts: &InhabitanceFacts,
+        ty: TypeId,
+        variant: &CanonicalTarget,
+        analyze: bool,
+    ) -> Result<Option<(Possibility, bool)>, InhabitanceError> {
+        let CanonicalTarget::Source(id) = variant else {
+            return Ok(None);
+        };
+        let Some(domain) = self.source_enums.inventory(signatures, ty)? else {
+            return Ok(None);
+        };
+        match domain.selected(*id) {
+            Possibility::Possible => return Ok(Some((Possibility::Possible, false))),
+            Possibility::Impossible => {
+                return Ok(Some(if analyze {
+                    (Possibility::Impossible, true)
+                } else {
+                    (Possibility::Unclassified, false)
+                }));
+            }
+            Possibility::Unclassified => {}
+        }
+        let key = (ty, *id, analyze);
+        if let Some(&result) = self.selected_products.get(&key) {
+            return Ok(Some(result));
+        }
+        let Some(members) = variant_members(signatures, variant)? else {
+            return Ok(Some((Possibility::Unclassified, false)));
+        };
+
+        let mut product = Possibility::Possible;
+        let mut used = false;
+        for field in members {
+            let (field, storage) = if domain.product_parameters.is_empty() {
+                (field, StorageDepth::Open)
+            } else {
+                // The owner already consumed the generic expansion on this path.
+                (
+                    signatures
+                        .types_mut()
+                        .substitute(field, &domain.product_parameters)?,
+                    StorageDepth::GenericEnum,
+                )
+            };
+            let (part, analyzed) = self.residual_at(signatures, facts, field, analyze, storage)?;
+            product = product.min(part);
+            used |= analyzed;
+            if product == Possibility::Impossible {
+                break;
+            }
+        }
+        if domain.variant_count == 1 && analyze && product == Possibility::Unclassified {
+            product = self.possibility(signatures, facts, ty)?;
+        }
+        self.selected_products.insert(key, (product, used));
+        Ok(Some((product, used)))
+    }
+
     /// Shallow payloads retain their ordinary coverage even in a profile without
     /// structural inhabitance. Excluding a constructor requires that analysis.
     pub(crate) fn residual_head(
@@ -58,12 +122,28 @@ impl MatchDomains {
         ty: TypeId,
         analyze: bool,
     ) -> Result<(Possibility, bool), InhabitanceError> {
+        self.residual_at(signatures, facts, ty, analyze, StorageDepth::Open)
+    }
+
+    fn residual_at(
+        &mut self,
+        signatures: &mut DeclarationSignatures,
+        facts: &InhabitanceFacts,
+        ty: TypeId,
+        analyze: bool,
+        storage: StorageDepth,
+    ) -> Result<(Possibility, bool), InhabitanceError> {
         let kind = signatures.types().kind(ty)?;
         if Self::shallow_possibility(signatures, facts, kind) == Some(Possibility::Possible) {
             return Ok((Possibility::Possible, false));
         }
         if analyze {
-            Ok((self.possibility(signatures, facts, ty)?, true))
+            let fact = if storage == StorageDepth::Open {
+                self.possibility(signatures, facts, ty)?
+            } else {
+                self.graph_possibility(signatures, facts, ty, storage)?
+            };
+            Ok((fact, true))
         } else {
             Ok((Possibility::Unclassified, false))
         }
@@ -269,6 +349,13 @@ impl<'a> PayloadGraph<'a> {
                 let substitution = *substitution;
                 let args = signatures.types().substitution(substitution)?;
                 if !args.is_empty() && storage != StorageDepth::Open {
+                    // A known-live constructor needs no recursive specialization.
+                    // No such witness is not proof of emptiness at a generic cut.
+                    if storage == StorageDepth::GenericEnum
+                        && enums.has_possible_variant(signatures, ty)?
+                    {
+                        return Ok(NodeFormula::Constant(Inhabitance::Inhabited));
+                    }
                     // A flat enum in a struct field cannot re-enter the generic
                     // struct. Its existing constructor inventory needs no new type IDs.
                     if storage == StorageDepth::GenericStruct
