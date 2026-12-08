@@ -219,7 +219,7 @@ fn unsupported_ownership_preserves_independent_errors_and_tool_limit_precedence(
 fn upstream_control_and_catalog_gaps_do_not_invent_an_ownership_cause() {
     for (source, expected) in [
         (
-            "fn deferred(root: Own[i64], pair: (Bool, Bool)) -> Unit = match pair { (true, _) => { drop_own move root }, (false, _) => { drop_own move root } }\n",
+            "fn deferred(root: Own[i64], pair: (Bool, Bool)) -> Unit = match pair { (true, _) => { drop_own move root }, (false, true) => { drop_own move root }, (false, false) => { drop_own move root } }\n",
             "typecheck.pattern_coverage",
         ),
         (

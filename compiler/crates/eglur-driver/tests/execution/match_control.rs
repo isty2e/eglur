@@ -55,6 +55,30 @@ fn main!() -> Unit {
 }
 
 #[test]
+fn complete_tuple_column_keeps_earlier_arms_in_source_order() {
+    let source = r#"
+import std::test::emit!
+fn pick(x: (Bool, Opt[Bool])) -> Str = match x {
+  (true, _) => "first",
+  (_, Some(true)) => "on",
+  (_, Some(false)) => "off",
+  (_, None) => "empty"
+}
+fn main!() -> Unit {
+  emit!(pick((true, None)))
+  emit!(pick((false, Some(true))))
+  emit!(pick((false, Some(false))))
+  emit!(pick((false, None)))
+}
+"#;
+    let (program, catalog, profile) = compile_single(source);
+    assert_eq!(
+        completed(&program, &catalog, &profile).events(),
+        ["first", "on", "off", "empty"].map(|s| eglur_driver::RuntimeEvent::Emitted(s.into()))
+    );
+}
+
+#[test]
 fn nested_tuple_patterns_select_by_field_and_guard() {
     let source = r#"
 import std::test::emit!

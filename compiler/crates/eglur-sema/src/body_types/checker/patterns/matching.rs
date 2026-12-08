@@ -39,6 +39,38 @@ pub(in super::super) struct ValidatedMatchPattern<'hir> {
     head: PatternCheck<ValidatedLiteral<'hir>>,
     product: ProductRowCapture<'hir>,
     requirements: PatternRequirements,
+    projection: TupleProjection<'hir>,
+}
+
+#[derive(Default)]
+enum TupleProjection<'hir> {
+    #[default]
+    Unconstrained,
+    One(FieldTest<ValidatedLiteral<'hir>>),
+    Multiple,
+}
+
+pub(in super::super) struct FieldTest<L = LiteralHead> {
+    pub(in super::super) slot: usize,
+    pub(in super::super) ty: TypeId,
+    pub(in super::super) constructor: Option<CanonicalTarget>,
+    pub(in super::super) extent: PatternExtent<L>,
+}
+
+impl<'hir> TupleProjection<'hir> {
+    fn observe(&mut self, slot: usize, ty: TypeId, field: &PatternCheck<ValidatedLiteral<'hir>>) {
+        if !field.is_irrefutable() {
+            *self = match self {
+                Self::Unconstrained => Self::One(FieldTest {
+                    slot,
+                    ty,
+                    constructor: field.constructor.clone(),
+                    extent: field.extent,
+                }),
+                Self::One(_) | Self::Multiple => Self::Multiple,
+            };
+        }
+    }
 }
 
 struct PatternRequirements {
@@ -47,6 +79,22 @@ struct PatternRequirements {
 }
 
 impl ValidatedMatchPattern<'_> {
+    pub(in super::super) fn take_field_test(
+        &mut self,
+        strings: &mut MatchStrings,
+        file: FileId,
+    ) -> Result<Option<FieldTest>, BodyTypingError> {
+        let TupleProjection::One(test) = std::mem::take(&mut self.projection) else {
+            return Ok(None);
+        };
+        Ok(Some(FieldTest {
+            slot: test.slot,
+            ty: test.ty,
+            constructor: test.constructor,
+            extent: test.extent.for_search(strings, file)?,
+        }))
+    }
+
     pub(in super::super) fn for_search(
         self,
         strings: &mut MatchStrings,
@@ -198,6 +246,8 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         .then(CarrierBindings::default);
         let mut pending = (pattern_id, expected);
         let mut continuations = Vec::new();
+        let mut field_depth = 0usize;
+        let mut projection = TupleProjection::default();
         let mut requirements = PatternRequirements {
             tuple_types: capture_witness.then(Vec::new),
             tuple_variants: matches!(self.signatures.types().kind(expected)?, TypeKind::Tuple(_))
@@ -233,8 +283,9 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     } => {
                         if let Some(slot) = field {
                             row.enter_field(slot);
+                            field_depth += 1;
                         }
-                        continuations.push((continuation, field.is_some(), expected_type));
+                        continuations.push((continuation, field, expected_type));
                         pending = (pattern, expected);
                         break;
                     }
@@ -252,8 +303,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                                 None => PatternWitness::Value(expected_type),
                             });
                         }
-                        let Some((continuation, in_field, parent_type)) = continuations.pop()
-                        else {
+                        let Some((continuation, field, parent_type)) = continuations.pop() else {
                             if matches!(outcome, Outcome::Known(_))
                                 && let Some(poison) = self.match_binding_error(
                                     context,
@@ -267,10 +317,19 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                                 head,
                                 product: row,
                                 requirements,
+                                projection,
                             }));
                         };
-                        if in_field {
+                        if let Some(slot) = field {
                             row.leave_field();
+                            field_depth -= 1;
+                            if field_depth == 0
+                                && requirements.tuple_variants.is_some()
+                                && matches!(continuation, PatternContinuation::Tuple { .. })
+                                && let Outcome::Known(child) = &outcome
+                            {
+                                projection.observe(slot, expected_type, child);
+                            }
                         }
                         expected_type = parent_type;
                         plan = self.resume_match_pattern(continuation, outcome, owners.as_mut())?;
@@ -895,52 +954,82 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         let roles = residual
             .and_then(|r| self.residual_match_roles(r.family))
             .map(|r| r.map(Clone::clone));
-        let domain = if roles.is_some() || owned_payloads.is_some() {
+        if let Some(payloads) = owned_payloads {
             let supported = self.recorder.supports(CompileCapability::Typecheck(
                 TypecheckCapability::AnalyzeInhabitance,
             ));
+            if !supported {
+                return Ok(None);
+            }
+            let mut heads = [Possibility::Possible; 2];
+            for (head, ty) in heads.iter_mut().zip(payloads) {
+                if let Some(ty) = ty
+                    && self.inhabitance.classify(self.signatures, ty)? == Inhabitance::Uninhabited
+                {
+                    *head = Possibility::Impossible;
+                }
+            }
+            return Ok(Some(branching::ArmSearch::new(
+                branching::MatchDomain::Intrinsic {
+                    roles,
+                    heads,
+                    analyzed: true,
+                    carrier: true,
+                },
+            )));
+        }
+        if let (Some(residual), Some(roles)) = (residual, &roles)
+            && let Some(search) = self.nested_residual_search(residual, roles)?
+        {
+            return Ok(Some(search));
+        }
+        Ok(self
+            .flat_match_domain(scrutinee, residual, roles)?
+            .map(branching::ArmSearch::new))
+    }
+
+    pub(in super::super) fn tuple_field_domain(
+        &mut self,
+        ty: TypeId,
+    ) -> Result<Option<branching::MatchDomain>, BodyFlow> {
+        let residual = self.failure_carrier(ty)?;
+        if let Some(r) = residual
+            && (self.signatures.types().ownership_root(ty)?.is_some()
+                || self.failure_carrier(r.payload)?.is_some()
+                || matches!(r.error, Some(ty) if self.failure_carrier(ty)?.is_some()))
+        {
+            return Ok(Some(branching::MatchDomain::Open));
+        }
+        let roles = residual
+            .and_then(|r| self.residual_match_roles(r.family))
+            .map(|r| r.map(Clone::clone));
+        self.flat_match_domain(ty, residual, roles)
+    }
+
+    fn flat_match_domain(
+        &mut self,
+        scrutinee: TypeId,
+        residual: Option<FailureCarrier>,
+        roles: Option<[CanonicalTarget; 2]>,
+    ) -> Result<Option<branching::MatchDomain>, BodyFlow> {
+        let domain = if let (Some(residual), Some(roles)) = (residual, roles) {
             let mut heads = [Possibility::Possible; 2];
             let mut analyzed = false;
-            if let Some(payloads) = owned_payloads {
-                if !supported {
-                    return Ok(None);
-                }
-                analyzed = true;
-                for (head, ty) in heads.iter_mut().zip(payloads) {
-                    if let Some(ty) = ty
-                        && self.inhabitance.classify(self.signatures, ty)?
-                            == Inhabitance::Uninhabited
-                    {
-                        *head = Possibility::Impossible;
-                    }
-                }
-            } else if let Some(residual) = residual {
-                if let Some(roles) = &roles
-                    && let Some(search) = self.nested_residual_search(residual, roles)?
-                {
-                    return Ok(Some(search));
-                }
-                for (head, ty) in heads
-                    .iter_mut()
-                    .zip([Some(residual.payload), residual.error])
-                {
-                    if let Some(ty) = ty {
-                        let (possibility, used) = self.match_domains.residual_head(
-                            self.signatures,
-                            self.inhabitance,
-                            ty,
-                            supported,
-                        )?;
-                        *head = possibility;
-                        analyzed |= used;
-                    }
+            for (head, ty) in heads
+                .iter_mut()
+                .zip([Some(residual.payload), residual.error])
+            {
+                if let Some(ty) = ty {
+                    let (possibility, used) = self.match_type_possibility(ty)?;
+                    *head = possibility;
+                    analyzed |= used;
                 }
             }
             branching::MatchDomain::Intrinsic {
-                roles,
+                roles: Some(roles),
                 heads,
                 analyzed,
-                carrier: owned_payloads.is_some(),
+                carrier: false,
             }
         } else if let Some(domain) = self
             .match_domains
@@ -962,7 +1051,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         } else {
             branching::MatchDomain::Open
         };
-        Ok(Some(branching::ArmSearch::new(domain)))
+        Ok(Some(domain))
     }
 
     fn nested_residual_search(
@@ -1094,7 +1183,10 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         }
     }
 
-    fn match_type_possibility(&mut self, ty: TypeId) -> Result<(Possibility, bool), BodyFlow> {
+    pub(in super::super) fn match_type_possibility(
+        &mut self,
+        ty: TypeId,
+    ) -> Result<(Possibility, bool), BodyFlow> {
         let analyze = self.recorder.supports(CompileCapability::Typecheck(
             TypecheckCapability::AnalyzeInhabitance,
         ));
