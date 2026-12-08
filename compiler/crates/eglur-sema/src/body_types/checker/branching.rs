@@ -607,7 +607,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         }
         match pattern {
             Outcome::Known(pattern) => {
-                let (pattern, row) =
+                let (pattern, row, required_tuples) =
                     pattern.for_search(&mut frame.strings, context.source.file(), use_nested)?;
                 self.install_match_bindings(module, arm.pattern)?;
                 let refine_guard = arm.guard.is_some()
@@ -622,9 +622,10 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     self.check_match_leaf(&mut frame.search, leaf)?;
                 }
                 if let Some(search) = &mut frame.search {
-                    let witness = match search.pending_witness(&pattern) {
-                        Some(witness) => self.match_witness(witness)?,
-                        None => (Possibility::Unclassified, false),
+                    let witness = if search.needs_witness(&pattern) {
+                        self.match_entry_possibility(pattern.witness.as_ref(), &required_tuples)?
+                    } else {
+                        (Possibility::Unclassified, false)
                     };
                     entry = entry.strict(search.enter(arm, pattern, row, witness));
                     constructors = search.whole_constructors();

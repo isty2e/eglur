@@ -566,17 +566,8 @@ impl ArmSearch {
         }
     }
 
-    pub(super) fn pending_witness<'a>(
-        &self,
-        pattern: &'a PatternCheck,
-    ) -> Option<&'a PatternWitness> {
-        if let SearchCoverage::Nested(nested) = &self.coverage
-            && nested.needs_witness(pattern)
-        {
-            pattern.witness.as_ref()
-        } else {
-            None
-        }
+    pub(super) fn needs_witness(&self, pattern: &PatternCheck) -> bool {
+        matches!(&self.coverage, SearchCoverage::Nested(nested) if nested.needs_witness(pattern))
     }
 
     pub(super) fn check_leaf(&mut self, ty: TypeId, domain: PayloadDomain) {
