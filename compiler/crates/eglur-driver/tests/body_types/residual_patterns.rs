@@ -49,6 +49,87 @@ fn nested_residuals_distinguish_missing_and_covered_constructor_paths() {
 }
 
 #[test]
+fn nested_tuple_entry_does_not_imply_complete_coverage() {
+    use super::pattern_checks::{check, pick};
+
+    let ty = "Opt[Res[(Bool, Bool), i64]]";
+    check(&pick(ty, "Some(Ok((true, ..))) if flag => 1, _ => 0"), None);
+    check(
+        &pick(
+            "Res[Opt[(i64, Str)], Bool]",
+            r#"Ok(Some((_, "hit"))) => 1, _ => 0"#,
+        ),
+        None,
+    );
+    check(
+        &pick(ty, "Some(Ok((true, _))) => 1, Some(Err(_)) => 2, None => 3"),
+        Some(("MATCH_NON_EXHAUSTIVE", "Some(Ok((true, _)))")),
+    );
+    check(
+        &pick(
+            ty,
+            "Some(Ok((true, _))) => 1, Some(Ok((true, false))) => false, _ => 3",
+        ),
+        Some(("MATCH_ARM_TYPE_MISMATCH", "false")),
+    );
+    check(
+        &pick(
+            "Opt[Res[(Bool, Never), i64]]",
+            "Some(Ok((true, ..))) => 1, _ => 0",
+        ),
+        Some(("MATCH_UNREACHABLE_ARM", "Some(Ok((true, ..)))")),
+    );
+}
+
+#[test]
+fn nested_tuple_entry_is_impossible_when_an_omitted_field_is_never() {
+    use super::pattern_checks::{check, pick};
+
+    let pattern = "Some(Ok(Some(Some((true, ..)))))";
+    let arms = format!("{pattern} => 1, _ => 0");
+    check(
+        &pick("Opt[Res[Opt[Opt[(Bool, Never)]], i64]]", &arms),
+        Some(("MATCH_UNREACHABLE_ARM", pattern)),
+    );
+    check(&pick("Opt[Res[Opt[Opt[(Bool, Bool)]], i64]]", &arms), None);
+}
+
+#[test]
+fn nested_tuple_entry_stays_unknown_for_an_unclassified_field() {
+    use super::pattern_checks::attempt;
+
+    for (ty, arms) in [
+        (
+            "Opt[Res[(Bool, Root), i64]]",
+            "Some(Ok((true, _))) => 1, _ => 0",
+        ),
+        (
+            "Opt[Res[Opt[Opt[(Bool, Root)]], i64]]",
+            "Some(Ok(Some(Some((true, ..))))) => 1, _ => 0",
+        ),
+    ] {
+        let result = attempt(&with_unknown_payload(ty, arms));
+        let eglur_driver::CompileAttempt::Unsupported(missing) = &result else {
+            panic!(
+                "{ty}: {:?}\n{}",
+                result.disposition(),
+                result.render_human()
+            );
+        };
+        let coverage = CompileCapability::Typecheck(TypecheckCapability::AnalyzePatternCoverage);
+        assert!(
+            missing
+                .trace()
+                .trace()
+                .missing()
+                .any(|entry| entry.capability() == coverage),
+            "{ty}: {}",
+            result.render_human()
+        );
+    }
+}
+
+#[test]
 fn deeper_opaque_rows_do_not_establish_a_gap_but_an_absent_sibling_does() {
     use super::pattern_checks::{attempt, check, pick};
     let ty = "Opt[Res[Opt[i64], i64]]";

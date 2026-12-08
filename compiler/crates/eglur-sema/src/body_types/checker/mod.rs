@@ -569,7 +569,7 @@ struct PatternCheck<L = LiteralHead> {
     witness: Option<PatternWitness>,
 }
 
-// A unary constructor preserves the existence of a matching payload, not its coverage.
+// Inhabiting the named type or variant suffices for some value to match the pattern.
 enum PatternWitness {
     Value(TypeId),
     Variant(TypeId, CanonicalTarget),
@@ -665,6 +665,16 @@ impl<L> PatternCheck<L> {
     fn bind_whole(mut self, binding: LocalBindingId) -> Self {
         self.binding = Some(RootPatternBinding::Whole(binding));
         self
+    }
+
+    fn merge_tuple_field(&mut self, field: Self) {
+        // A constructor field may require a particular payload even when its type is inhabited.
+        let witness = match (&field.constructor, &field.witness) {
+            (None, Some(PatternWitness::Value(_))) => self.witness.take(),
+            _ => None,
+        };
+        self.merge(field);
+        self.witness = witness;
     }
 
     fn merge(&mut self, other: Self) {

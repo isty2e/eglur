@@ -518,7 +518,10 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             continuation: PatternContinuation::Tuple {
                 cursor,
                 types,
-                check: PatternCheck::irrefutable(),
+                check: PatternCheck {
+                    witness: Some(PatternWitness::Value(expected)),
+                    ..PatternCheck::irrefutable()
+                },
             },
         })
     }
@@ -756,7 +759,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 let Outcome::Known(child) = outcome else {
                     return Ok(PatternPlan::Complete(outcome));
                 };
-                check.merge(child);
+                check.merge_tuple_field(child);
 
                 let Some((pattern, type_index)) = cursor.next(types.len()) else {
                     return Ok(PatternPlan::Complete(Outcome::Known(check)));
