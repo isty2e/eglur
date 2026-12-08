@@ -55,6 +55,98 @@ fn main!() -> Unit {
 }
 
 #[test]
+fn irrefutable_tuple_trailing_rest_executes_the_conformance_examples() {
+    for (id, expected) in [
+        ("CFL-match-supports-rest-pattern-token", "1"),
+        ("CFL-tail-rest-pattern-may-absorb-zero-tuple-elements", "7"),
+    ] {
+        let result = run_conditional_fixture(id);
+        assert_eq!(ok_str(result.value()), expected, "{id}");
+    }
+}
+
+#[test]
+fn tuple_trailing_rest_matches_expanded_wildcards() {
+    for (head, fallback) in [
+        ("(name, true, _, _)", "(_, _, _, _)"),
+        ("(name, true, ..)", "(..)"),
+    ] {
+        let source = format!(
+            r#"
+import std::test::emit!
+fn pick(x: (Str, Bool, Bool, Bool), enabled: Bool) -> Str = match x {{
+  {head} if enabled => name,
+  (_, false, _, _) => "miss",
+  {fallback} => "fallback"
+}}
+fn observed!() -> Bool {{
+  emit!("field")
+  yield false
+}}
+fn main!() -> Unit {{
+  emit!(pick(("kept", true, observed!(), true), true))
+  emit!(pick(("unused", true, true, false), false))
+  emit!(pick(("unused", false, true, false), true))
+}}
+"#
+        );
+        let (program, catalog, profile) = compile_single(&source);
+        assert_eq!(
+            completed(&program, &catalog, &profile).events(),
+            ["field", "kept", "fallback", "miss"]
+                .map(|s| eglur_driver::RuntimeEvent::Emitted(s.into()))
+        );
+    }
+}
+
+#[test]
+fn positional_variant_trailing_rest_preserves_identity_and_prefix_bindings() {
+    for (pair, bit, zero) in [
+        (
+            "Tag::Pair((name, _), true, _)",
+            "Tag::Bit(_)",
+            "Tag::Zero()",
+        ),
+        (
+            "Tag::Pair((name, _, ..), true, ..)",
+            "Tag::Bit(..)",
+            "Tag::Zero(..)",
+        ),
+    ] {
+        let source = format!(
+            r#"
+import std::test::emit!
+enum Tag {{ Pair((Str, Bool), Bool, Bool)
+Other((Str, Bool), Bool, Bool)
+Bit(Bool)
+Zero()
+End }}
+fn pick(x: Tag) -> Str = match x {{
+  {pair} => name,
+  {bit} => "bit",
+  {zero} => "zero",
+  _ => "other"
+}}
+fn main!() -> Unit {{
+  emit!(pick(Tag::Pair(("kept", false), true, false)))
+  emit!(pick(Tag::Pair(("unused", true), false, false)))
+  emit!(pick(Tag::Other(("unused", false), true, false)))
+  emit!(pick(Tag::Bit(false)))
+  emit!(pick(Tag::Zero()))
+  emit!(pick(Tag::End))
+}}
+"#
+        );
+        let (program, catalog, profile) = compile_single(&source);
+        assert_eq!(
+            completed(&program, &catalog, &profile).events(),
+            ["kept", "other", "other", "bit", "zero", "other"]
+                .map(|s| eglur_driver::RuntimeEvent::Emitted(s.into()))
+        );
+    }
+}
+
+#[test]
 fn complete_tuple_column_keeps_earlier_arms_in_source_order() {
     let source = r#"
 import std::test::emit!

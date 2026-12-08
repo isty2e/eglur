@@ -266,6 +266,7 @@ fn process_status(
 
 mod checked_program;
 mod numeric;
+mod patterns;
 mod preflight;
 mod runtime;
 mod store;
