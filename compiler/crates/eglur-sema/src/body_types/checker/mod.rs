@@ -575,10 +575,20 @@ enum PatternWitness {
     Variant(TypeId, CanonicalTarget),
 }
 
-enum TupleVariantValidity {
-    Possible,
+enum VariantRestriction {
+    None,
     Impossible,
     Undecided(TypecheckCapability),
+}
+
+impl VariantRestriction {
+    fn empty_case(inhabitance_supported: bool) -> Self {
+        if inhabitance_supported {
+            Self::Impossible
+        } else {
+            Self::Undecided(TypecheckCapability::AnalyzeInhabitance)
+        }
+    }
 }
 
 struct NestedConstructor<L> {

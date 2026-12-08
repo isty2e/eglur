@@ -632,9 +632,14 @@ fn an_enum_profile_without_inhabitance_cannot_seal_an_impossible_arm() {
     )
     .unwrap();
     let catalog = TrustedCatalog::first_slice().unwrap();
-    for value in ["0", "false"] {
+    for (value, sibling) in [
+        ("0", "End"),
+        ("false", "End"),
+        ("0", "Data(Opt[i64])"),
+        ("false", "Data(Opt[i64])"),
+    ] {
         let source = format!(
-            "enum Tag {{ Dead(Never)\nEnd }}\nfn f(x: Tag) -> i64 = match x {{ Tag::Dead(_) => {value}, _ => 1 }}\nfn main!() -> Unit = ()"
+            "enum Tag {{ Dead(Never)\n{sibling} }}\nfn f(x: Tag) -> i64 = match x {{ Tag::Dead(_) => {value}, _ => 1 }}\nfn main!() -> Unit = ()"
         );
         let mut sess = session(&source);
         let analysis = sess
@@ -654,6 +659,24 @@ fn an_enum_profile_without_inhabitance_cannot_seal_an_impossible_arm() {
             result.render_human()
         );
     }
+}
+
+#[test]
+fn an_unclassified_enum_sibling_cannot_make_an_empty_case_possible() {
+    let decl = "enum Tag { Data(Opt[i64])\nDead(Never) }\n";
+    for (ty, head) in [
+        ("Tag", "Tag::Dead(..)"),
+        ("(Tag, Bool)", "(Tag::Dead(..), _)"),
+    ] {
+        let source =
+            |guard: &str| format!("{decl}{}", pick(ty, &format!("{head}{guard} => 1, _ => 2")));
+        check(&source(" if flag"), Some((UNREACHABLE, head)));
+        check(&source(" if 17"), Some(("MATCH_GUARD_TYPE_MISMATCH", "17")));
+    }
+    check(
+        &format!("{decl}{}", pick("Tag", "Tag::Data(_) => 1, _ => 2")),
+        None,
+    );
 }
 
 #[test]

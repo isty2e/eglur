@@ -512,14 +512,18 @@ pub(in super::super) struct ArmSearch {
     matched: [HeadMatch; MAX_RESIDUAL_PATHS],
     conditional_result: bool,
     unproved_fallthrough: bool,
-    excluded_tuple_variant: bool,
-    undecided_tuple_variant: Option<TypecheckCapability>,
+    excluded_variant: bool,
+    undecided_variant: Option<TypecheckCapability>,
 }
 
 impl ArmSearch {
+    pub(super) fn has_open_domain(&self) -> bool {
+        matches!(self.coverage, SearchCoverage::Flat(MatchDomain::Open, _))
+    }
+
     pub(super) fn permits_tuple_refinement(&self) -> bool {
         self.all_patterns_checked
-            && self.undecided_tuple_variant.is_none()
+            && self.undecided_variant.is_none()
             && matches!(&self.coverage, SearchCoverage::Flat(MatchDomain::Open, prefix)
                 if !prefix.total && prefix.first_unreachable.is_none())
     }
@@ -550,8 +554,8 @@ impl ArmSearch {
             matched: [HeadMatch::Miss; MAX_RESIDUAL_PATHS],
             conditional_result: false,
             unproved_fallthrough: false,
-            excluded_tuple_variant: false,
-            undecided_tuple_variant: None,
+            excluded_variant: false,
+            undecided_variant: None,
         }
     }
 
@@ -560,7 +564,7 @@ impl ArmSearch {
     }
 
     pub(super) fn uses_inhabitance(&self) -> bool {
-        self.excluded_tuple_variant
+        self.excluded_variant
             || match &self.coverage {
                 SearchCoverage::Flat(domain, _) => domain.uses_inhabitance(),
                 SearchCoverage::Nested(nested) => nested.uses_inhabitance(),
@@ -613,24 +617,24 @@ impl ArmSearch {
         pattern: PatternCheck,
         product: Option<patterns::ProductRow>,
         witness: (Possibility, bool),
-        tuple_variants: TupleVariantValidity,
+        restriction: VariantRestriction,
     ) -> NormalContinuation {
         let overlap = self
             .products
             .observe(product, pattern.constructor.as_ref(), arm);
-        match tuple_variants {
-            TupleVariantValidity::Impossible => {
+        match restriction {
+            VariantRestriction::Impossible => {
                 if let SearchCoverage::Flat(_, prefix) = &mut self.coverage {
                     prefix.first_unreachable.get_or_insert(arm.pattern);
                 }
-                self.excluded_tuple_variant = true;
+                self.excluded_variant = true;
                 self.clear_matches();
                 return NormalContinuation::Absent;
             }
-            TupleVariantValidity::Undecided(capability) => {
-                self.undecided_tuple_variant = Some(capability);
+            VariantRestriction::Undecided(capability) => {
+                self.undecided_variant = Some(capability);
             }
-            TupleVariantValidity::Possible => {}
+            VariantRestriction::None => {}
         }
         let (heads, shadowed_by_prefix, mut conditional) = match &mut self.coverage {
             SearchCoverage::Flat(domain, prefix) => {
@@ -707,8 +711,8 @@ impl ArmSearch {
         self.conditional_result = conditional
             || uncertain_fallthrough
             || matches!(
-                tuple_variants,
-                TupleVariantValidity::Undecided(TypecheckCapability::AnalyzeInhabitance)
+                restriction,
+                VariantRestriction::Undecided(TypecheckCapability::AnalyzeInhabitance)
             );
         self.unproved_fallthrough |= uncertain_fallthrough;
         if can_enter {
@@ -755,7 +759,7 @@ impl ArmSearch {
     }
 
     pub(super) fn missing_entry_proof(&self) -> TypecheckCapability {
-        if let Some(capability) = self.undecided_tuple_variant {
+        if let Some(capability) = self.undecided_variant {
             return capability;
         }
         if let SearchCoverage::Flat(domain, _) = &self.coverage
@@ -774,7 +778,7 @@ impl ArmSearch {
                 SearchCoverage::Nested(nested) => nested.finish(),
             };
             checked.coverage = refinement.apply(checked.coverage);
-            if self.undecided_tuple_variant == Some(TypecheckCapability::AnalyzeInhabitance)
+            if self.undecided_variant == Some(TypecheckCapability::AnalyzeInhabitance)
                 && !matches!(checked.coverage, Coverage::Unreachable(_))
             {
                 checked.coverage = Coverage::Unknown(TypecheckCapability::AnalyzeInhabitance);

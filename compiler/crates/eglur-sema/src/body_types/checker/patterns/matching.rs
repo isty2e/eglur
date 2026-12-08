@@ -1141,15 +1141,29 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         Ok((entry, analyzed))
     }
 
-    pub(in super::super) fn tuple_variant_possibility(
+    pub(in super::super) fn open_pattern_variants(
         &mut self,
+        scrutinee: TypeId,
         pattern: &ValidatedMatchPattern<'_>,
-    ) -> Result<TupleVariantValidity, BodyFlow> {
+    ) -> Result<VariantRestriction, BodyFlow> {
         let supported = self.recorder.supports(CompileCapability::Typecheck(
             TypecheckCapability::AnalyzeInhabitance,
         ));
-        let mut result = TupleVariantValidity::Possible;
-        for (ty, variant) in pattern.requirements.tuple_variants.iter().flatten() {
+        let Some(variants) = &pattern.requirements.tuple_variants else {
+            // An incomplete enum inventory can still rule out this particular head.
+            if let Some(head) = &pattern.head.constructor
+                && self
+                    .match_domains
+                    .source_enums
+                    .selected(self.signatures, scrutinee, head)?
+                    == Some(Possibility::Impossible)
+            {
+                return Ok(VariantRestriction::empty_case(supported));
+            }
+            return Ok(VariantRestriction::None);
+        };
+        let mut result = VariantRestriction::None;
+        for (ty, variant) in variants {
             let possible =
                 match self
                     .match_domains
@@ -1160,12 +1174,10 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     _ => self.variant_possibility(*ty, variant)?.0,
                 };
             match possible {
-                Possibility::Impossible if supported => {
-                    return Ok(TupleVariantValidity::Impossible);
-                }
+                Possibility::Impossible => return Ok(VariantRestriction::empty_case(supported)),
                 Possibility::Possible => {}
                 _ => {
-                    result = TupleVariantValidity::Undecided(if supported {
+                    result = VariantRestriction::Undecided(if supported {
                         TypecheckCapability::AnalyzePatternCoverage
                     } else {
                         TypecheckCapability::AnalyzeInhabitance

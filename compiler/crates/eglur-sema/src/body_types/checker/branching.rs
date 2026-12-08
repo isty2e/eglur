@@ -624,7 +624,16 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         }
         match pattern {
             Outcome::Known(mut pattern) => {
-                let variant_possibility = self.tuple_variant_possibility(&pattern)?;
+                let restriction = if let Some(ty) = frame.scrutinee_type
+                    && frame
+                        .search
+                        .as_ref()
+                        .is_some_and(ArmSearch::has_open_domain)
+                {
+                    self.open_pattern_variants(ty, &pattern)?
+                } else {
+                    VariantRestriction::None
+                };
                 if arm.guard.is_none()
                     && let Some(test) =
                         pattern.take_field_test(&mut frame.strings, context.source.file())?
@@ -651,8 +660,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     } else {
                         (Possibility::Unclassified, false)
                     };
-                    entry =
-                        entry.strict(search.enter(arm, pattern, row, witness, variant_possibility));
+                    entry = entry.strict(search.enter(arm, pattern, row, witness, restriction));
                     constructors = search.whole_constructors();
                     if arm.guard.is_none() {
                         search.keep_misses();
