@@ -62,6 +62,9 @@ mod pattern_traversal;
 #[path = "body_types/residual_patterns.rs"]
 mod residual_patterns;
 
+#[path = "body_types/tuple_patterns.rs"]
+mod tuple_patterns;
+
 #[path = "body_types/receiver_adjustment.rs"]
 mod receiver_adjustment;
 

@@ -575,6 +575,12 @@ enum PatternWitness {
     Variant(TypeId, CanonicalTarget),
 }
 
+enum TupleVariantValidity {
+    Possible,
+    Impossible,
+    Undecided(TypecheckCapability),
+}
+
 struct NestedConstructor<L> {
     head: CanonicalTarget,
     extent: PatternExtent<L>,

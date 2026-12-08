@@ -607,6 +607,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         }
         match pattern {
             Outcome::Known(pattern) => {
+                let variant_possibility = self.tuple_variant_possibility(&pattern)?;
                 let (pattern, row, required_tuples) =
                     pattern.for_search(&mut frame.strings, context.source.file(), use_nested)?;
                 self.install_match_bindings(module, arm.pattern)?;
@@ -627,7 +628,8 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     } else {
                         (Possibility::Unclassified, false)
                     };
-                    entry = entry.strict(search.enter(arm, pattern, row, witness));
+                    entry =
+                        entry.strict(search.enter(arm, pattern, row, witness, variant_possibility));
                     constructors = search.whole_constructors();
                     if arm.guard.is_none() {
                         search.keep_misses();
