@@ -1,3 +1,4 @@
+use super::patterns::matching_prefix;
 use super::*;
 
 struct Frame {
@@ -1120,9 +1121,9 @@ impl<'a> Evaluator<'a> {
                 let Some(value_count) = value.tuple_len() else {
                     return false;
                 };
-                if elements.len() != value_count {
+                let Some(elements) = matching_prefix(elements, value_count) else {
                     return false;
-                }
+                };
                 let checkpoint = bindings.len();
                 for (index, element) in elements.iter().enumerate() {
                     let PatternElement::Pattern(pattern) = element else {
@@ -1166,9 +1167,9 @@ impl<'a> Evaluator<'a> {
                 match payload {
                     PatternPayload::Absent => values.is_empty(),
                     PatternPayload::Positional(elements) => {
-                        if elements.len() != values.len() {
+                        let Some(elements) = matching_prefix(elements, values.len()) else {
                             return false;
-                        }
+                        };
                         let checkpoint = bindings.len();
                         for (element, value) in elements.iter().zip(values.iter()) {
                             let PatternElement::Pattern(pattern) = element else {

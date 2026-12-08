@@ -1,3 +1,4 @@
+use super::patterns::PatternUse;
 use super::*;
 use eglur_sema::{CanonicalTypeStore, TypeStoreError};
 
@@ -73,7 +74,7 @@ impl<'a> Planner<'a> {
         }
         self.call_depth += 1;
         let result = (|| {
-            let (_, signature, form) =
+            let (source, signature, form) =
                 self.view
                     .callable(declaration)
                     .ok_or(SupportReason::Feature(
@@ -81,13 +82,10 @@ impl<'a> Planner<'a> {
                     ))?;
             for parameter in signature.parameters() {
                 if let Some(pattern) = parameter.source_pattern() {
-                    self.plan_pattern(
-                        declaration.module(),
-                        signature.body().ok_or(SupportReason::Feature(
-                            UnsupportedFeature::InvalidCheckedProgram,
-                        ))?,
-                        pattern,
-                    )?;
+                    let body = signature.body().ok_or(SupportReason::Feature(
+                        UnsupportedFeature::InvalidCheckedProgram,
+                    ))?;
+                    PatternUse::Binding.check(source.hir().body(body), pattern)?;
                 }
             }
             match form {
@@ -304,7 +302,7 @@ impl<'a> Planner<'a> {
                 self.require(ExecutionCapability::Branching)?;
                 self.plan_expr(module, matched.scrutinee, witnesses)?;
                 for arm in matched.arms {
-                    self.plan_pattern(module, expression.body(), arm.pattern)?;
+                    PatternUse::MatchArm.check(body, arm.pattern)?;
                     if let Some(guard) = arm.guard {
                         self.plan_condition(module, guard.condition, witnesses)?;
                     }
@@ -434,7 +432,7 @@ impl<'a> Planner<'a> {
                 initializer,
                 ..
             } => {
-                self.plan_pattern(module, statement.body(), pattern)?;
+                PatternUse::Binding.check(body, pattern)?;
                 if let Some(initializer) = initializer {
                     self.plan_expr(module, initializer, witnesses)?;
                 }
@@ -470,70 +468,6 @@ impl<'a> Planner<'a> {
             | StmtKind::Break
             | StmtKind::Continue => Err(SupportReason::Feature(UnsupportedFeature::Loop)),
             StmtKind::Invalid => Err(SupportReason::Feature(
-                UnsupportedFeature::InvalidCheckedProgram,
-            )),
-        }
-    }
-
-    fn plan_pattern(
-        &self,
-        module: ModuleId,
-        body_id: eglur_hir::BodyId,
-        pattern: PatternId,
-    ) -> Result<(), SupportReason> {
-        let body = self
-            .view
-            .body(module, body_id)
-            .ok_or(SupportReason::Feature(
-                UnsupportedFeature::InvalidCheckedProgram,
-            ))?;
-        let pattern = body.pattern(pattern).ok_or(SupportReason::Feature(
-            UnsupportedFeature::InvalidCheckedProgram,
-        ))?;
-        match pattern.kind() {
-            PatternKind::Binding(_)
-            | PatternKind::Wildcard
-            | PatternKind::Literal(_)
-            | PatternKind::Unit => Ok(()),
-            PatternKind::Alias { pattern, .. } | PatternKind::Group(pattern) => {
-                self.plan_pattern(module, body_id, *pattern)
-            }
-            PatternKind::Or(patterns) => {
-                for pattern in patterns {
-                    self.plan_pattern(module, body_id, *pattern)?;
-                }
-                Ok(())
-            }
-            PatternKind::Tuple(elements) => {
-                for element in elements {
-                    let PatternElement::Pattern(pattern) = element else {
-                        return Err(SupportReason::Feature(UnsupportedFeature::AdvancedPattern));
-                    };
-                    self.plan_pattern(module, body_id, *pattern)?;
-                }
-                Ok(())
-            }
-            PatternKind::Variant { payload, .. } => match payload {
-                PatternPayload::Absent => Ok(()),
-                PatternPayload::Positional(elements) => {
-                    for element in elements {
-                        let PatternElement::Pattern(pattern) = element else {
-                            return Err(SupportReason::Feature(
-                                UnsupportedFeature::AdvancedPattern,
-                            ));
-                        };
-                        self.plan_pattern(module, body_id, *pattern)?;
-                    }
-                    Ok(())
-                }
-                PatternPayload::Named(_) => {
-                    Err(SupportReason::Feature(UnsupportedFeature::AdvancedPattern))
-                }
-            },
-            PatternKind::Struct { .. } => {
-                Err(SupportReason::Feature(UnsupportedFeature::AdvancedPattern))
-            }
-            PatternKind::Invalid => Err(SupportReason::Feature(
                 UnsupportedFeature::InvalidCheckedProgram,
             )),
         }
