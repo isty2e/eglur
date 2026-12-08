@@ -55,6 +55,29 @@ fn main!() -> Unit {
 }
 
 #[test]
+fn nested_tuple_patterns_select_by_field_and_guard() {
+    let source = r#"
+import std::test::emit!
+fn pick(x: Opt[Res[(Bool, i64), Str]], enabled: Bool) -> i64 = match x {
+  Some(Ok((true, value))) if enabled => value,
+  Some(Ok((_, 2))) => 20,
+  _ => 0
+}
+fn main!() -> Unit {
+  emit!(to_str(pick(Some(Ok((true, 2))), true)))
+  emit!(to_str(pick(Some(Ok((true, 2))), false)))
+  emit!(to_str(pick(Some(Ok((false, 3))), true)))
+  emit!(to_str(pick(None, true)))
+}
+"#;
+    let (program, catalog, profile) = compile_single(source);
+    assert_eq!(
+        completed(&program, &catalog, &profile).events(),
+        ["2", "20", "0", "0"].map(|s| eglur_driver::RuntimeEvent::Emitted(s.into()))
+    );
+}
+
+#[test]
 fn mixed_residual_match_executes_each_constructor_path() {
     let source = r#"
 import std::test::emit!
