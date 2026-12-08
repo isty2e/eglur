@@ -82,6 +82,54 @@ fn nested_tuple_entry_does_not_imply_complete_coverage() {
 }
 
 #[test]
+fn nested_tuple_entry_is_impossible_when_an_omitted_field_is_never() {
+    use super::pattern_checks::{check, pick};
+
+    let pattern = "Some(Ok(Some(Some((true, ..)))))";
+    let arms = format!("{pattern} => 1, _ => 0");
+    check(
+        &pick("Opt[Res[Opt[Opt[(Bool, Never)]], i64]]", &arms),
+        Some(("MATCH_UNREACHABLE_ARM", pattern)),
+    );
+    check(&pick("Opt[Res[Opt[Opt[(Bool, Bool)]], i64]]", &arms), None);
+}
+
+#[test]
+fn nested_tuple_entry_stays_unknown_for_an_unclassified_field() {
+    use super::pattern_checks::attempt;
+
+    for (ty, arms) in [
+        (
+            "Opt[Res[(Bool, Root), i64]]",
+            "Some(Ok((true, _))) => 1, _ => 0",
+        ),
+        (
+            "Opt[Res[Opt[Opt[(Bool, Root)]], i64]]",
+            "Some(Ok(Some(Some((true, ..))))) => 1, _ => 0",
+        ),
+    ] {
+        let result = attempt(&with_unknown_payload(ty, arms));
+        let eglur_driver::CompileAttempt::Unsupported(missing) = &result else {
+            panic!(
+                "{ty}: {:?}\n{}",
+                result.disposition(),
+                result.render_human()
+            );
+        };
+        let coverage = CompileCapability::Typecheck(TypecheckCapability::AnalyzePatternCoverage);
+        assert!(
+            missing
+                .trace()
+                .trace()
+                .missing()
+                .any(|entry| entry.capability() == coverage),
+            "{ty}: {}",
+            result.render_human()
+        );
+    }
+}
+
+#[test]
 fn deeper_opaque_rows_do_not_establish_a_gap_but_an_absent_sibling_does() {
     use super::pattern_checks::{attempt, check, pick};
     let ty = "Opt[Res[Opt[i64], i64]]";
