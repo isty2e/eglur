@@ -95,6 +95,32 @@ fn nested_tuple_entry_is_impossible_when_an_omitted_field_is_never() {
 }
 
 #[test]
+fn constructor_constrained_tuples_cannot_match_an_empty_payload() {
+    use super::pattern_checks::{check, pick};
+
+    for suffix in ["..", "_"] {
+        let inner = format!("(None, {suffix})");
+        for (ty, pattern) in [
+            (
+                "Opt[Opt[Res[(Opt[Bool], Never), Bool]]]",
+                format!("Some(Some(Ok({inner})))"),
+            ),
+            (
+                "Res[Bool, Res[Bool, Res[Bool, (Opt[Bool], (Bool, Never))]]]",
+                format!("Err(Err(Err({inner})))"),
+            ),
+            (
+                "Opt[Opt[Res[(Opt[(Opt[Bool], Bool)], Opt[(Opt[Bool], Never)]), Bool]]]",
+                format!("Some(Some(Ok((Some((None, ..)), Some({inner})))))"),
+            ),
+        ] {
+            let source = pick(ty, &format!("{pattern} if flag => 1, _ => 0"));
+            check(&source, Some(("MATCH_UNREACHABLE_ARM", &pattern)));
+        }
+    }
+}
+
+#[test]
 fn nested_tuple_entry_stays_unknown_for_an_unclassified_field() {
     use super::pattern_checks::attempt;
 
@@ -106,6 +132,10 @@ fn nested_tuple_entry_stays_unknown_for_an_unclassified_field() {
         (
             "Opt[Res[Opt[Opt[(Bool, Root)]], i64]]",
             "Some(Ok(Some(Some((true, ..))))) => 1, _ => 0",
+        ),
+        (
+            "Opt[Opt[Res[(Opt[Bool], Root), Bool]]]",
+            "Some(Some(Ok((None, ..)))) => 1, _ => 0",
         ),
     ] {
         let result = attempt(&with_unknown_payload(ty, arms));
@@ -292,7 +322,16 @@ fn uncertain_first_result_mismatch_does_not_blame_coverage_or_a_later_join() {
 
 #[test]
 fn written_validation_and_settled_joins_precede_match_coverage() {
-    use super::pattern_checks::check;
+    use super::pattern_checks::{check, pick};
+
+    check(
+        &pick(
+            "Opt[Opt[Res[(Opt[Bool], Never), Bool]]]",
+            "Some(Some(Ok((None, ..)))) if 123 => 1, _ => 0",
+        ),
+        Some(("MATCH_GUARD_TYPE_MISMATCH", "123")),
+    );
+
     for (ty, shadowed, partial) in [
         ("Res[Root, i64]", "Err(0)", "Err(1)"),
         ("Res[Root, Opt[i64]]", "Err(None)", "Err(Some(_))"),
@@ -516,6 +555,12 @@ fn ordinary_residuals_without_inhabitance_require_it_only_for_unsettled_heads() 
             Some("MATCH_NON_EXHAUSTIVE"),
         ),
         ("Opt[Never]", "_ => 0", Succeeded, None),
+        (
+            "Opt[Opt[Res[(Opt[Bool], Never), Bool]]]",
+            "Some(Some(Ok((None, ..)))) => 1, _ => 0",
+            Unsupported,
+            None,
+        ),
         ("Opt[Outer[Never]]", "None => 0", Unsupported, None),
         ("Res[Outer[i64], Never]", "_ => 1", Unsupported, None),
         ("Opt[Outer[Never]]", "_ => 1", Succeeded, None),

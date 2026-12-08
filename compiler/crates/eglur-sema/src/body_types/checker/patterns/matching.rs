@@ -38,6 +38,7 @@ enum ValidatedValue<'hir> {
 pub(in super::super) struct ValidatedMatchPattern<'hir> {
     head: PatternCheck<ValidatedLiteral<'hir>>,
     product: ProductRowCapture<'hir>,
+    required_tuples: Vec<TypeId>,
 }
 
 impl ValidatedMatchPattern<'_> {
@@ -46,7 +47,7 @@ impl ValidatedMatchPattern<'_> {
         strings: &mut MatchStrings,
         file: FileId,
         use_nested: bool,
-    ) -> Result<(PatternCheck, Option<ProductRow>), BodyTypingError> {
+    ) -> Result<(PatternCheck, Option<ProductRow>, Vec<TypeId>), BodyTypingError> {
         let row = self.product.finish(&self.head, strings, file)?;
         let head = PatternCheck {
             constructor: self.head.constructor,
@@ -63,7 +64,7 @@ impl ValidatedMatchPattern<'_> {
             binding: self.head.binding,
             witness: self.head.witness,
         };
-        Ok((head, row))
+        Ok((head, row, self.required_tuples))
     }
 }
 
@@ -192,6 +193,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         .then(CarrierBindings::default);
         let mut pending = (pattern_id, expected);
         let mut continuations = Vec::new();
+        let mut required_tuples = Vec::new();
         let never = self.signatures.types().never();
         let mut row = ProductRowCapture::new(matches!(
             self.signatures.types().kind(expected)?,
@@ -199,8 +201,13 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         ));
         loop {
             let mut expected_type = pending.1;
-            let mut plan =
-                self.prepare_match_pattern(context, pending.0, pending.1, owners.as_mut())?;
+            let mut plan = self.prepare_match_pattern(
+                context,
+                pending.0,
+                pending.1,
+                owners.as_mut(),
+                capture_witness.then_some(&mut required_tuples),
+            )?;
             row.visit(&plan);
             if pending.1 == never
                 && let PatternPlan::Complete(Outcome::Known(part)) = &mut plan
@@ -247,9 +254,11 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                             {
                                 return Ok(Outcome::Poisoned(poison));
                             }
-                            return Ok(
-                                outcome.map(|head| ValidatedMatchPattern { head, product: row })
-                            );
+                            return Ok(outcome.map(|head| ValidatedMatchPattern {
+                                head,
+                                product: row,
+                                required_tuples,
+                            }));
                         };
                         if in_field {
                             row.leave_field();
@@ -268,6 +277,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         pattern_id: PatternId,
         expected: TypeId,
         owners: Option<&mut CarrierBindings>,
+        required_tuples: Option<&mut Vec<TypeId>>,
     ) -> Result<PatternPlan<'body>, BodyFlow> {
         let BodyContext {
             module,
@@ -432,6 +442,9 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 }
             }
             PatternKind::Tuple(elements) => {
+                if let Some(tuples) = required_tuples {
+                    tuples.push(expected);
+                }
                 self.prepare_tuple_pattern(context, pattern_id, elements, expected)
             }
             PatternKind::Variant { payload, .. } => {
@@ -993,10 +1006,40 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         )))
     }
 
-    pub(in super::super) fn match_witness(
+    pub(in super::super) fn match_entry_possibility(
         &mut self,
-        witness: &PatternWitness,
+        witness: Option<&PatternWitness>,
+        required_tuples: &[TypeId],
     ) -> Result<(Possibility, bool), BodyFlow> {
+        let (entry, mut analyzed) = match witness {
+            Some(witness) => self.match_witness(witness)?,
+            None => (Possibility::Unclassified, false),
+        };
+        if entry == Possibility::Unclassified
+            && !required_tuples.is_empty()
+            && self.recorder.supports(CompileCapability::Typecheck(
+                TypecheckCapability::AnalyzeInhabitance,
+            ))
+        {
+            // These subpatterns are conjunctive: one empty tuple rules out the arm.
+            // An inhabited tuple alone does not establish that its fields match.
+            for &ty in required_tuples {
+                let (possible, used) = self.match_domains.residual_head(
+                    self.signatures,
+                    self.inhabitance,
+                    ty,
+                    true,
+                )?;
+                analyzed |= used;
+                if possible == Possibility::Impossible {
+                    return Ok((possible, analyzed));
+                }
+            }
+        }
+        Ok((entry, analyzed))
+    }
+
+    fn match_witness(&mut self, witness: &PatternWitness) -> Result<(Possibility, bool), BodyFlow> {
         let analyze = self.recorder.supports(CompileCapability::Typecheck(
             TypecheckCapability::AnalyzeInhabitance,
         ));
