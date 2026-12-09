@@ -9,6 +9,9 @@ use crate::{
 
 use Possibility::{Impossible, Possible, Unclassified};
 
+mod homogeneous;
+use homogeneous::HomogeneousFolds;
+
 // On the three-value chain, a min/max expression in one variable is a clamp.
 // Its endpoints also represent a constant when they coincide.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -71,25 +74,42 @@ enum Term {
     CatalogVariant(TypeId, usize),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum Fold {
     Product,
     Sum,
 }
 
 impl Fold {
+    fn identity(self) -> Possibility {
+        match self {
+            Self::Product => Possible,
+            Self::Sum => Impossible,
+        }
+    }
+
+    fn absorbing(self) -> Possibility {
+        match self {
+            Self::Product => Impossible,
+            Self::Sum => Possible,
+        }
+    }
+
+    fn combine(self, left: Possibility, right: Possibility) -> Possibility {
+        match self {
+            Self::Product => left.min(right),
+            Self::Sum => left.max(right),
+        }
+    }
+
     fn evaluate(self, values: impl Iterator<Item = Option<Transfer>>) -> Option<Transfer> {
-        let (identity, join): (_, fn(Possibility, Possibility) -> Possibility) = match self {
-            Self::Product => (Possible, Possibility::min),
-            Self::Sum => (Impossible, Possibility::max),
-        };
-        let (mut low, mut high) = (identity, identity);
+        let (mut low, mut high) = (self.identity(), self.identity());
         let mut parameter = None;
         let mut independent = false;
         for value in values {
             let value = value?;
-            low = join(low, value.low);
-            high = join(high, value.high);
+            low = self.combine(low, value.low);
+            high = self.combine(high, value.high);
             if let Some(id) = value.parameter {
                 independent |= parameter.is_some_and(|previous| previous != id);
                 parameter = Some(id);
@@ -141,6 +161,7 @@ pub(super) struct StorageSummaries {
     // A closed enum can change which parameter a unary summary depends on.
     // Keep the source-only transfer if it differs, until actuals are applied.
     opaque_overrides: HashMap<Term, Option<Transfer>>,
+    homogeneous: HomogeneousFolds,
 }
 
 impl StorageSummaries {
@@ -179,7 +200,11 @@ impl StorageSummaries {
             debug_assert!(expanded == Unclassified || expanded == opaque.high);
             return Ok(opaque.high);
         }
-        Ok(expanded)
+        Ok(if expanded == Unclassified {
+            self.homogeneous.at_root(root)
+        } else {
+            expanded
+        })
     }
 
     fn complete(&mut self, term: Term, formula: &Formula, signatures: &DeclarationSignatures) {
@@ -196,6 +221,8 @@ impl StorageSummaries {
                 self.opaque_overrides.insert(term, opaque);
             }
         }
+        self.homogeneous
+            .complete(term, formula, expanded, &self.completed, signatures);
         self.completed.insert(term, expanded);
     }
 
@@ -230,24 +257,29 @@ impl StorageSummaries {
                 let Some(parameter) = transfer.parameter else {
                     return Some(transfer);
                 };
-                let target = CanonicalTarget::Source(*owner);
-                let FactState::Known(
-                    DeclarationSignature::Struct {
-                        generic_parameters, ..
-                    }
-                    | DeclarationSignature::Enum {
-                        generic_parameters, ..
-                    },
-                ) = signatures.declaration(&target)
-                else {
-                    return None;
-                };
-                let index = generic_parameters
+                let index = storage_parameters(signatures, *owner)?
                     .iter()
                     .position(|p| *p == GenericParameterId::Source(parameter))?;
                 Some(transfer.apply(input(arguments.get(index)?)?))
             }
         }
+    }
+}
+
+fn storage_parameters(
+    signatures: &DeclarationSignatures,
+    owner: DefId,
+) -> Option<&[GenericParameterId]> {
+    match signatures.declaration(&CanonicalTarget::Source(owner)) {
+        FactState::Known(
+            DeclarationSignature::Struct {
+                generic_parameters, ..
+            }
+            | DeclarationSignature::Enum {
+                generic_parameters, ..
+            },
+        ) => Some(generic_parameters),
+        _ => None,
     }
 }
 

@@ -1,7 +1,7 @@
 use std::fmt::Write;
 
 use super::pattern_checks::{attempt, check, pick};
-use eglur_driver::CompileDisposition;
+use eglur_driver::{CompileAttempt, CompileDisposition};
 
 pub(super) const NESTED_FIELDS: &str =
     "struct Inner[T] { field value: T }\nstruct Outer[T] { field value: Inner[T] }";
@@ -170,5 +170,122 @@ fn nested_generic_variants_preserve_a_base_and_exclude_empty_sums() {
         ("Res[Via[i64], Never]", "Ok(_) => 0", None),
     ] {
         check(&format!("{declarations}\n{}", pick(ty, arms)), error);
+    }
+}
+
+#[test]
+fn generic_products_require_every_stored_parameter() {
+    let declarations = concat!(
+        "enum Both[A, B] { V(A, B) }\n",
+        "enum Hold[T] { H(Both[T, i64]) }\n",
+        "struct Stored[A, B] { field pair: Both[B, A] }\n",
+        "struct Projected[A, B, C] { field pair: Both[C, A] }\n",
+        "struct Repeated[A, B] { field pair: Both[B, B] }",
+    );
+    for (ty, arms, error) in [
+        ("Opt[Hold[Never]]", "None => 0", None),
+        ("Opt[Stored[i64, Never]]", "None => 0", None),
+        ("Res[Stored[Never, i64], i64]", "Err(_) => 1", None),
+        ("Opt[Repeated[i64, Never]]", "None => 0", None),
+        (
+            "Opt[Projected[i64, Never, i64]]",
+            "None => 0",
+            Some(("MATCH_NON_EXHAUSTIVE", "None")),
+        ),
+        (
+            "Res[i64, Stored[i64, Never]]",
+            "Ok(_) => 0, Err(_) => 1",
+            Some(("MATCH_UNREACHABLE_ARM", "Err(_)")),
+        ),
+        (
+            "Opt[Hold[i64]]",
+            "None => 0",
+            Some(("MATCH_NON_EXHAUSTIVE", "None")),
+        ),
+    ] {
+        check(&format!("{declarations}\n{}", pick(ty, arms)), error);
+    }
+    check(
+        &format!(
+            "{declarations}\nfn f[T](x: Opt[Stored[i64, T]]) -> i64 = match x {{ None => 0 }}\nfn main!() -> Unit = ()"
+        ),
+        Some(("MATCH_NON_EXHAUSTIVE", "None")),
+    );
+}
+
+#[test]
+fn generic_sums_use_only_parameters_that_reach_a_variant() {
+    let declarations = concat!(
+        "struct Slot[T] { field value: T }\n",
+        "enum Either[A, B] { Left(Slot[A])\nRight(Slot[B]) }\n",
+        "struct Choice[A, B, C] { field value: Either[C, A] }\n",
+        "struct Twice[A, B] { field value: Either[B, B] }",
+    );
+    for (ty, arms, error) in [
+        ("Res[i64, Choice[Never, i64, Never]]", "Ok(_) => 0", None),
+        ("Opt[Twice[i64, Never]]", "None => 0", None),
+        (
+            "Res[Choice[Never, Never, i64], i64]",
+            "Err(_) => 0",
+            Some(("MATCH_NON_EXHAUSTIVE", "Err(_)")),
+        ),
+        (
+            "Opt[Choice[i64, Never, Never]]",
+            "None => 0",
+            Some(("MATCH_NON_EXHAUSTIVE", "None")),
+        ),
+    ] {
+        check(&format!("{declarations}\n{}", pick(ty, arms)), error);
+    }
+}
+
+#[test]
+fn mixed_operations_preserve_definite_fields_without_guessing_about_other_actuals() {
+    let declarations = concat!(
+        "struct Mixed[A, B, C] { field choice: Res[A, B]\nfield tail: C }\n",
+        "struct Wrapped[A, B, C] { field value: Mixed[A, B, C] }",
+    );
+    let proven = "fn proven(x: Opt[Wrapped[i64, Never, Never]]) -> i64 = match x { None => 0 }";
+    let main = "fn main!() -> Unit = ()";
+    check(&format!("{declarations}\n{proven}\n{main}"), None);
+
+    for (ty, inhabited) in [("Never", false), ("i64", true)] {
+        let other = format!(
+            "fn other(x: Res[i64, Wrapped[{ty}, Never, i64]]) -> i64 = match x {{ Ok(_) => 0 }}"
+        );
+        for (first, second) in [(proven, other.as_str()), (other.as_str(), proven)] {
+            let source = format!("{declarations}\n{first}\n{second}\n{main}");
+            match attempt(&source) {
+                CompileAttempt::Unsupported(_) => {}
+                CompileAttempt::Succeeded(_) if !inhabited => {}
+                CompileAttempt::Rejected(result) if inhabited => {
+                    assert_eq!(
+                        result.errors().first_error().code().as_str(),
+                        "MATCH_NON_EXHAUSTIVE"
+                    );
+                }
+                other => panic!("{source}\n{}", other.render_human()),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_shared_two_parameter_declaration_tracks_both_actuals_through_a_diamond() {
+    let mut declarations = String::from("struct L0[A, B] { field a: A\nfield b: B }\n");
+    for depth in 1..=32 {
+        let prev = depth - 1;
+        writeln!(
+            declarations,
+            "struct L{depth}[A, B] {{ field left: L{prev}[(A, A), B]\nfield right: L{prev}[Box[A], B] }}"
+        )
+        .unwrap();
+    }
+    for (ty, error) in [
+        ("Opt[L32[i64, Never]]", None),
+        ("Opt[L32[Never, i64]]", None),
+        ("Opt[L32[i64, i64]]", Some(("MATCH_NON_EXHAUSTIVE", "None"))),
+    ] {
+        check(&format!("{declarations}{}", pick(ty, "None => 0")), error);
     }
 }

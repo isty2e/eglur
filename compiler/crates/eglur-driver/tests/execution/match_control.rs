@@ -55,6 +55,26 @@ fn main!() -> Unit {
 }
 
 #[test]
+fn residual_matches_execute_through_two_parameter_payloads() {
+    let source = r#"
+import std::test::emit!
+enum Both[A, B] { V(A, B) }
+enum Envelope[A, B] { Held(Both[B, A]) }
+fn success(x: Res[Str, Envelope[i64, Never]]) -> Str = match x { Ok(s) => s }
+fn payload(x: Opt[Envelope[i64, i64]]) -> Str = match x { None => "none", Some(_) => "some" }
+fn main!() -> Unit {
+  emit!(success(Ok("ok")))
+  emit!(payload(Some(Envelope::Held(Both::V(1, 2)))))
+}
+"#;
+    let (program, catalog, profile) = compile_single(source);
+    assert_eq!(
+        completed(&program, &catalog, &profile).events(),
+        ["ok", "some"].map(|s| eglur_driver::RuntimeEvent::Emitted(s.into()))
+    );
+}
+
+#[test]
 fn irrefutable_tuple_trailing_rest_executes_the_conformance_examples() {
     for (id, expected) in [
         ("CFL-match-supports-rest-pattern-token", "1"),
