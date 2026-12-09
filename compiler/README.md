@@ -136,6 +136,14 @@ unguarded `Err(_)`, even when it cannot tell whether an intervening `Ok(_)`
 arm can run. If that arm could change which result types first disagree, the
 checker reports the match as unsupported rather than blaming the shadowed arm.
 
+Generic payloads can depend on more than one type parameter. If the only
+variant of `Both[A, B]` stores both an `A` and a `B`, then `Both[i64, Never]`
+has no values. A match on `Opt[Both[i64, Never]]` needs only `None`. The
+same holds if the payload is a struct whose only field stores that pair.
+For an enum with alternatives `Left(A)` and `Right(B)`, both arguments
+must be impossible before `Some` can be omitted. Nested combinations of
+these two rules can still leave coverage undecided.
+
 An exact repeat of an unguarded pattern such as `Pair(true, _)` is an error.
 If a later pattern instead narrows the second field to `false`, the checker
 can warn and point to the earlier arm. The later arm still has to type-check.
