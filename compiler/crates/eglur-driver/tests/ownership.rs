@@ -697,7 +697,7 @@ fn repeated_own_reports_use_after_discharge() {
 
 #[test]
 fn normal_completion_blames_the_closing_delimiter() {
-    let source = "fn bad(x: Own[i64]) -> Unit {}\n";
+    let source = "fn bad(x: Own[i64]) -> Unit {\r\n  } // done\r\n";
     let mut session = session(source);
     let catalog = TrustedCatalog::first_slice().unwrap();
 
@@ -707,15 +707,17 @@ fn normal_completion_blames_the_closing_delimiter() {
     let snapshot = session.into_diagnostics(None);
 
     assert_eq!(diagnostic_codes(&snapshot), ["OWNERSHIP_PATH_UNBALANCED"]);
-    let range = snapshot.diagnostics()[0]
+    let primary = snapshot.diagnostics()[0]
         .primary_span()
         .as_source()
-        .expect("ownership error has a source primary")
-        .file_span()
-        .range();
+        .expect("ownership error has a source primary");
+    let range = primary.file_span().range();
     let closing = source.rfind('}').unwrap();
     assert_eq!(range.start().as_usize(), closing);
     assert_eq!(range.end().as_usize(), closing + 1);
+    let text = primary.text().expect("the block has projected coordinates");
+    assert_eq!((text.start().line(), text.start().column()), (2, 3));
+    assert_eq!((text.end().line(), text.end().column()), (2, 4));
 }
 
 #[test]

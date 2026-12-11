@@ -171,6 +171,31 @@ impl SourceSpan {
         Self::projected(source, origin.source(), lines)
     }
 
+    /// The caller must know that the span ends at an ASCII closing delimiter.
+    /// Its width is one byte and one scalar on the final logical line.
+    #[must_use]
+    pub fn into_closing_delimiter(self) -> Option<Self> {
+        let range = self.file_span.range();
+        if range.is_empty() {
+            return None;
+        }
+        let start = ByteOffset::new(range.end().get() - 1);
+        let delimiter = ByteRange::new(start, range.end())?;
+        let text = match self.text {
+            Some(text) => {
+                let end = text.end();
+                let start = SourceCoordinate::new(end.line(), end.column() - 1)?;
+                Some(SourceTextRange::new(start, end))
+            }
+            None => None,
+        };
+        Some(Self {
+            source: self.source,
+            file_span: FileSpan::new(self.file_span.file(), delimiter),
+            text,
+        })
+    }
+
     /// Returns the canonical diagnostic source identity.
     #[must_use]
     pub const fn source(&self) -> &SourceLabel {
