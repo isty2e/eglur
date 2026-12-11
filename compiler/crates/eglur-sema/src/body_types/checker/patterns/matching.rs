@@ -688,11 +688,20 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         let actual_form = ConstructorPayloadForm::from_pattern(payload);
         let expected_form = contract.shape.form();
         if expected_form != actual_form {
-            let owner = self.target_label(&contract.declaration);
+            let TypeKind::Nominal { head, .. } = self.signatures.types().kind(result)? else {
+                return Err(BodyTypingError::UnexpectedSignatureKind {
+                    target: contract.declaration,
+                    expected: "variant with a nominal result",
+                }
+                .into());
+            };
+            let owner = match head {
+                NominalHead::Declaration(target) => self.target_label(target),
+                NominalHead::Intrinsic(intrinsic) => intrinsic.spelling().to_owned(),
+            };
             let variant = self
                 .target_name(&contract.declaration)
-                .unwrap_or(owner.as_str())
-                .to_owned();
+                .map_or_else(|| self.target_label(&contract.declaration), str::to_owned);
             return self
                 .type_error(
                     source,

@@ -128,17 +128,24 @@ fn braced_pattern_lookup_preserves_head_and_payload_failures() {
 }
 
 #[test]
-fn qualified_residual_braced_patterns_keep_payload_form_diagnostics() {
+fn payload_form_errors_distinguish_the_owner_from_the_resolved_variant() {
     let catalog = TrustedCatalog::first_slice().unwrap();
-    for (ty, head) in [
-        ("Opt[i64]", "std::opt::Some"),
-        ("Opt[i64]", "std::opt::None"),
-        ("Res[i64, Str]", "std::res::Ok"),
-        ("Res[i64, Str]", "std::res::Err"),
-        ("Opt[i64]", "bridge::ReSome"),
-        ("Opt[i64]", "bridge::ReNone"),
-        ("Res[i64, Str]", "bridge::ReOk"),
-        ("Res[i64, Str]", "bridge::ReErr"),
+    for (ty, head, owner, variant, form) in [
+        (
+            "dep::Choice",
+            "dep::Choice::TupleValue",
+            "Choice",
+            "TupleValue",
+            "positional",
+        ),
+        ("Opt[i64]", "std::opt::Some", "Opt", "Some", "positional"),
+        ("Opt[i64]", "std::opt::None", "Opt", "None", "unit"),
+        ("Res[i64, Str]", "std::res::Ok", "Res", "Ok", "positional"),
+        ("Res[i64, Str]", "std::res::Err", "Res", "Err", "positional"),
+        ("Opt[i64]", "bridge::ReSome", "Opt", "Some", "positional"),
+        ("Opt[i64]", "bridge::ReNone", "Opt", "None", "unit"),
+        ("Res[i64, Str]", "bridge::ReOk", "Res", "Ok", "positional"),
+        ("Res[i64, Str]", "bridge::ReErr", "Res", "Err", "positional"),
     ] {
         let source =
             format!("fn f(input: {ty}) -> i64 = match input {{ {head} {{ value }} => 0 }}\n");
@@ -146,11 +153,16 @@ fn qualified_residual_braced_patterns_keep_payload_form_diagnostics() {
         session
             .resolve(&SupportProfile::semantic_core_v1(), Some(&catalog))
             .unwrap();
+        let diagnostics = session.into_diagnostics(None);
         assert_eq!(
-            diagnostic_codes(&session.into_diagnostics(None)),
-            ["PATTERN_PAYLOAD_FORM_MISMATCH"],
-            "{head}"
+            diagnostic_codes(&diagnostics),
+            ["PATTERN_PAYLOAD_FORM_MISMATCH"]
         );
+        let data = diagnostics.diagnostics()[0].data();
+        assert_eq!(data["owner"], owner.into(), "{head}");
+        assert_eq!(data["variant"], variant.into(), "{head}");
+        assert_eq!(data["expected_form"], form.into());
+        assert_eq!(data["actual_form"], "named".into());
     }
 }
 
