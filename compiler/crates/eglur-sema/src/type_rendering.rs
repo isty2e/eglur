@@ -9,8 +9,8 @@ use crate::type_namespace::{
 };
 use crate::{
     CallableSignature, CanonicalTarget, CanonicalTypeStore, DeclarationCollection, DeclarationKind,
-    DefId, ExternalNameEnvironment, GenericParameterId, ModuleId, NameKey, Namespace, NominalHead,
-    RawPointerMutability, ReferenceMutability, ResolvedImports, TraitRef,
+    DefId, ExternalNameEnvironment, GenericParameterId, MethodReceiverKind, ModuleId, NameKey,
+    Namespace, NominalHead, RawPointerMutability, ReferenceMutability, ResolvedImports, TraitRef,
     TrustedSignatureEnvironment, TrustedSignatureKind, TypeId, TypeKind, TypeStoreError,
 };
 
@@ -331,6 +331,22 @@ impl<'a> DiagnosticTypeRenderer<'a> {
         &self,
         callable: &CallableSignature,
     ) -> Result<String, DiagnosticTypeRenderingError> {
+        self.render_signature(callable, None)
+    }
+
+    pub(crate) fn render_impl_method_signature(
+        &self,
+        callable: &CallableSignature,
+        receiver: MethodReceiverKind,
+    ) -> Result<String, DiagnosticTypeRenderingError> {
+        self.render_signature(callable, Some(receiver))
+    }
+
+    fn render_signature(
+        &self,
+        callable: &CallableSignature,
+        receiver: Option<MethodReceiverKind>,
+    ) -> Result<String, DiagnosticTypeRenderingError> {
         let alpha_names = callable
             .generic_parameters()
             .iter()
@@ -386,6 +402,16 @@ impl<'a> DiagnosticTypeRenderer<'a> {
             .iter()
             .enumerate()
             .map(|(index, parameter)| {
+                if index == 0
+                    && let Some(kind) = receiver
+                {
+                    let ty = match kind {
+                        MethodReceiverKind::Owned => "Self",
+                        MethodReceiverKind::Shared => "&Self",
+                        MethodReceiverKind::Mutable => "&mut Self",
+                    };
+                    return Ok(format!("self: {ty}"));
+                }
                 let name = parameter
                     .name()
                     .map_or_else(|| format!("#{index}"), str::to_owned);

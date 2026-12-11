@@ -11,7 +11,8 @@ use super::{
 use crate::type_rendering::{DiagnosticTypeFacts, DiagnosticTypeNames};
 use crate::{
     CallableSignatureId, CanonicalTarget, CanonicalTypeStore, DefId, FactState, FactTable,
-    GenericParameterId, InhabitanceFacts, LanguageItems, NameKey, SemanticFact, TraitRef, TypeId,
+    GenericParameterId, InhabitanceFacts, LanguageItems, NameKey, ReferenceMutability,
+    SemanticFact, TraitRef, TypeId, TypeKind, TypeStoreError,
 };
 
 /// File-qualified source type occurrence identity.
@@ -108,6 +109,47 @@ impl CallableParameter {
     #[must_use]
     pub const fn source_pattern(&self) -> Option<PatternId> {
         self.source_pattern
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum MethodReceiverKind {
+    Owned,
+    Shared,
+    Mutable,
+}
+
+impl MethodReceiverKind {
+    pub(crate) fn classify(
+        parameters: &[CallableParameter],
+        self_type: Option<TypeId>,
+        types: &CanonicalTypeStore,
+    ) -> Result<Option<Self>, TypeStoreError> {
+        let (Some(parameter), Some(self_type)) = (parameters.first(), self_type) else {
+            return Ok(None);
+        };
+        if parameter.name() != Some("self") {
+            return Ok(None);
+        }
+
+        // Self can itself be a reference, so compare the whole receiver first.
+        if parameter.ty == self_type {
+            return Ok(Some(Self::Owned));
+        }
+        let TypeKind::Reference {
+            mutability,
+            referent,
+        } = types.kind(parameter.ty)?
+        else {
+            return Ok(None);
+        };
+        if *referent != self_type {
+            return Ok(None);
+        }
+        Ok(Some(match mutability {
+            ReferenceMutability::Shared => Self::Shared,
+            ReferenceMutability::Mutable => Self::Mutable,
+        }))
     }
 }
 
