@@ -1355,7 +1355,7 @@ coverage:
     asserted_in:
       - id: core-conditionals
         file: core/conditionals.yaml
-        test_ids: [CFL-empty-container-field-keeps-recursive-struct-inhabited, CFL-empty-match-rejects-inhabited-scrutinee, CFL-empty-match-rejects-recursive-sum-with-base-variant, CFL-empty-match-rejects-unknown-generic-inhabitance, CFL-guarded-arm-does-not-count-as-exhaustive-coverage, CFL-match-non-exhaustive-arms-are-rejected, CFL-string-literals-alone-leave-values-uncovered]
+        test_ids: [CFL-empty-container-field-keeps-recursive-struct-inhabited, CFL-empty-match-rejects-inhabited-scrutinee, CFL-empty-match-rejects-recursive-sum-with-base-variant, CFL-empty-match-rejects-unknown-generic-inhabitance, CFL-guarded-arm-does-not-count-as-exhaustive-coverage, CFL-match-non-exhaustive-arms-are-rejected, CFL-nested-boxes-preserve-changed-declaration-argument-cut, CFL-string-literals-alone-leave-values-uncovered]
     mentioned_only_in: []
   - code: MATCH_UNREACHABLE_ARM
     severity: error

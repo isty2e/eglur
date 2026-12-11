@@ -333,12 +333,12 @@ impl<'a> PayloadGraph<'a> {
                 substitution,
             } => {
                 let args = signatures.types().substitution(*substitution)?;
-                match head {
-                    IntrinsicNominal::Opt => NodeFormula::Constant(Inhabitance::Inhabited),
-                    IntrinsicNominal::Res => NodeFormula::Sum(terms(args)),
-                    IntrinsicNominal::Box | IntrinsicNominal::Own => {
-                        NodeFormula::Product(terms(args))
+                match head.inhabitance(args) {
+                    IntrinsicInhabitance::Inhabited => {
+                        NodeFormula::Constant(Inhabitance::Inhabited)
                     }
+                    IntrinsicInhabitance::Payload(ty) => NodeFormula::Product(terms(&[ty])),
+                    IntrinsicInhabitance::Either(parts) => NodeFormula::Sum(terms(&parts)),
                 }
             }
             TypeKind::Nominal {

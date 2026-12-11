@@ -256,9 +256,11 @@ Rules:
    never changes the fact of its target.
 9. Recursive classification uses a deterministic least fixed point over the
    finite reachable declaration/type graph, initialized to `Uninhabited` and
-   updated by Rule 3. A recursive edge that re-enters the same nominal head with
-   a different type-argument vector is cut to `Unknown`; implementations MUST NOT
-   enumerate a transformed generic instance orbit.
+   updated by Rule 3. `Box`, `Own`, `Opt`, and `Res` follow Rule 4 at every
+   nesting depth. They neither start a declaration expansion nor end an
+   enclosing one. A recursive edge that re-enters an active declaration with
+   a different type-argument vector MUST be cut to `Unknown`. Implementations
+   MUST NOT enumerate a transformed generic instance orbit.
 10. Rule 9 classifies a recursion with no base value, such as
     `enum Loop { Next(Box[Loop]) }`, as `Uninhabited`; a unit/base variant makes
     the sum `Inhabited`; and a field behind an always-inhabited empty container,

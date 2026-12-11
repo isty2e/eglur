@@ -1676,6 +1676,37 @@ tests:
     value:
       kind: Ok
       repr: '"x"'
+- id: CFL-nested-intrinsics-preserve-empty-match-and-payload-coverage
+  category: control_flow
+  title: nested intrinsic types are empty both directly and as optional payloads
+  code: |
+    type Empty = Res[Res[Box[Box[Never]], Never], Never]
+
+    fn absurd(value: Empty) -> Never = match value {}
+    fn describe(value: Opt[Empty]) -> Str = match value { None => "empty" }
+
+    fn main!() -> Res[Str, Str] = Ok(describe(None))
+  expect:
+    value:
+      kind: Ok
+      repr: '"empty"'
+- id: CFL-nested-boxes-preserve-changed-declaration-argument-cut
+  category: control_flow
+  title: nested boxes do not hide recursive re-entry with changed arguments
+  code: |
+    enum Grow[T] {
+      Next(Box[Box[Grow[(T, T)]]])
+    }
+
+    fn invalid(value: Grow[i64]) -> Never = match value {}
+    fn main!() -> Res[Str, Str] = Ok("x")
+  expect:
+    compile_error:
+      code: MATCH_NON_EXHAUSTIVE
+      message_contains:
+      - match
+      - non-exhaustive
+      data_keys: []
 - id: CFL-empty-match-rejects-inhabited-scrutinee
   category: control_flow
   title: empty match rejects an inhabited scrutinee

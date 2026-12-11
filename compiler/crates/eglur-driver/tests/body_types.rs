@@ -1145,6 +1145,69 @@ fn bounded_inhabitance_accepts_only_proven_empty_match_scrutinees() {
 }
 
 #[test]
+fn intrinsic_nesting_agrees_with_optional_payload_coverage() {
+    for (ty, empty) in [
+        ("Box[Box[Never]]", true),
+        ("Res[Res[Never, Never], Never]", true),
+        ("Res[Never, Res[Never, i64]]", false),
+        ("Box[Box[Opt[Never]]]", false),
+    ] {
+        let bare = format!("fn absurd(x: {ty}) -> Never = match x {{}}\nfn main!() -> Unit = ()");
+        pattern_checks::check(
+            &bare,
+            (!empty).then_some(("MATCH_NON_EXHAUSTIVE", "match x {}")),
+        );
+
+        let optional = format!("Opt[{ty}]");
+        pattern_checks::check(
+            &pattern_checks::pick(&optional, "None => 0"),
+            (!empty).then_some(("MATCH_NON_EXHAUSTIVE", "None")),
+        );
+        pattern_checks::check(
+            &pattern_checks::pick(&optional, "Some(_) => 1, None => 0"),
+            empty.then_some(("MATCH_UNREACHABLE_ARM", "Some(_)")),
+        );
+    }
+}
+
+#[test]
+fn intrinsic_nesting_preserves_declaration_recursion_facts() {
+    let mut checked = session(concat!(
+        "enum Loop { Next(Box[Box[Loop]]) }\n",
+        "enum Live { Base\n Next(Box[Box[Live]]) }\n",
+        "enum Grow[T] { Next(Box[Box[Grow[(T,T)]]]) }\n",
+        "fn a(dead: Loop) -> Never = match dead {}\n",
+        "fn b(live: Live) -> Never = match live {}\n",
+        "fn c(grow: Grow[i64]) -> Never = match grow {}\n",
+        "fn d(owned: Own[Box[Box[Never]]]) -> Never = match owned {}\n",
+    ));
+    let catalog = TrustedCatalog::first_slice().unwrap();
+    let analysis = checked.resolve(&body_profile(), Some(&catalog)).unwrap();
+    let resolution = analysis.resolution().unwrap();
+    for (name, expected) in [
+        ("dead", Inhabitance::Uninhabited),
+        ("live", Inhabitance::Inhabited),
+        ("grow", Inhabitance::Unknown),
+        ("owned", Inhabitance::Uninhabited),
+    ] {
+        let binding = resolution
+            .names()
+            .locals()
+            .iter()
+            .find(|b| b.name().spelling() == name)
+            .unwrap();
+        let FactState::Known(local) = resolution.body_types().local(binding.id()) else {
+            panic!("missing type for {name}");
+        };
+        assert_eq!(
+            resolution.inhabitance().fact(local.ty()),
+            Some(expected),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn strict_expressions_propagate_no_normal_continuation_without_skipping_source() {
     let mut accepted = session(concat!(
         "fn stop() -> Never = stop()\n",
