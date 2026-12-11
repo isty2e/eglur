@@ -15,7 +15,7 @@ impl Resolver<'_, '_> {
         for parameter in parameters {
             let group = self.pattern_bindings(source, body, parameter.pattern)?;
             let binding = if let Some(collision) = self.first_collision(&group) {
-                self.record_binding_collision(source, collision)?
+                self.record_binding_collision(module, source, parameter.pattern, collision)?
             } else {
                 self.bind_group(source, group, None)?
             };

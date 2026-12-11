@@ -479,8 +479,14 @@ fn otherwise_matching_trait_and_impl_methods_must_share_bangness() {
         diagnostics[0].data().get("method"),
         Some(&DiagnosticDataValue::from("run!"))
     );
-    assert!(diagnostics[0].data().contains_key("expected_signature"));
-    assert!(diagnostics[0].data().contains_key("actual_signature"));
+    assert_eq!(
+        diagnostics[0].data()["expected_signature"],
+        DiagnosticDataValue::from("fn run!(self: Self) -> Unit")
+    );
+    assert_eq!(
+        diagnostics[0].data()["actual_signature"],
+        DiagnosticDataValue::from("fn run(self: Self) -> Unit")
+    );
     assert_eq!(diagnostics[0].related().len(), 1);
 }
 
@@ -513,9 +519,39 @@ fn trait_impl_method_signature_mismatch_exposes_both_contracts() {
         diagnostics[0].data().get("method"),
         Some(&DiagnosticDataValue::from("render"))
     );
-    assert!(diagnostics[0].data().contains_key("expected_signature"));
-    assert!(diagnostics[0].data().contains_key("actual_signature"));
+    assert_eq!(
+        diagnostics[0].data()["expected_signature"],
+        DiagnosticDataValue::from("fn render(self: &Self, value: i64) -> Str")
+    );
+    assert_eq!(
+        diagnostics[0].data()["actual_signature"],
+        DiagnosticDataValue::from("fn render(self: &Self, value: f64) -> Str")
+    );
     assert_eq!(diagnostics[0].related().len(), 1);
+}
+
+#[test]
+fn impl_signature_rebinds_only_the_receiver_to_self() {
+    let catalog = TrustedCatalog::first_slice().unwrap();
+    for (target, method, receiver) in [("Doc", "edit!", "&mut Self"), ("&Doc", "take", "Self")] {
+        let mut session = session(&format!(
+            "struct Doc {{}}\n\
+             trait Edit {{ fn {method}(self: {receiver}, other: i64) -> Unit }}\n\
+             impl Edit for {target} {{ fn {method}(self: {receiver}, other: &Doc) -> Doc = Doc {{}} }}\n"
+        ));
+        session.resolve(&trait_profile(), Some(&catalog)).unwrap();
+        let snapshot = session.into_diagnostics(None);
+        let diagnostics = snapshot.diagnostics();
+        assert_eq!(diagnostics.len(), 1, "{target}: {diagnostics:?}");
+        assert_eq!(
+            diagnostics[0].code().as_str(),
+            "TRAIT_IMPL_SIGNATURE_MISMATCH"
+        );
+        assert_eq!(
+            diagnostics[0].data()["actual_signature"],
+            DiagnosticDataValue::from(format!("fn {method}(self: {receiver}, other: &Doc) -> Doc"))
+        );
+    }
 }
 
 #[test]
@@ -562,6 +598,14 @@ fn trait_impl_method_generic_bound_set_difference_is_rejected() {
     assert_eq!(
         diagnostics[0].code().as_str(),
         "TRAIT_IMPL_SIGNATURE_MISMATCH"
+    );
+    assert_eq!(
+        diagnostics[0].data()["expected_signature"],
+        DiagnosticDataValue::from("fn map[T0: Left](self: &Self, value: T0) -> T0")
+    );
+    assert_eq!(
+        diagnostics[0].data()["actual_signature"],
+        DiagnosticDataValue::from("fn map[T0: Extra + Left](self: &Self, value: T0) -> T0")
     );
 }
 

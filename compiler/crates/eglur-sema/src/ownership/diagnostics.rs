@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
 use eglur_diagnostics::{DiagnosticDataValue, DiagnosticStore, RelatedSpan, SourceSpan};
-use eglur_source::{ByteOffset, ByteRange, FileSpan};
 
 use crate::diagnostic::record_type_error_with_related;
 use crate::{DeclarationCollection, LocalBindingId, NameResolution, SemanticSource};
@@ -105,7 +104,11 @@ fn resolve_failure(
         },
     )?;
     let span = if failure.closing_delimiter() {
-        closing_delimiter_span(span, failure.origin())?
+        span.into_closing_delimiter()
+            .ok_or(OwnershipAnalysisError::InvalidCompletionSpan {
+                file: source.file(),
+                origin: failure.origin(),
+            })?
     } else {
         span
     };
@@ -173,28 +176,4 @@ fn binding_diagnostic(kind: OwnershipFailureKind, name: &str) -> (&'static str, 
             format!("ownership guard: forbidden to consume tentative binding `{name}`"),
         ),
     }
-}
-
-fn closing_delimiter_span(
-    span: SourceSpan,
-    origin: eglur_hir::OriginId,
-) -> Result<SourceSpan, OwnershipAnalysisError> {
-    let file_span = span.file_span();
-    let end = file_span.range().end();
-    let Some(start) = end.get().checked_sub(1) else {
-        return Err(OwnershipAnalysisError::InvalidCompletionSpan {
-            file: file_span.file(),
-            origin,
-        });
-    };
-    let range = ByteRange::new(ByteOffset::new(start), end).ok_or(
-        OwnershipAnalysisError::InvalidCompletionSpan {
-            file: file_span.file(),
-            origin,
-        },
-    )?;
-    Ok(SourceSpan::byte_only(
-        span.source().clone(),
-        FileSpan::new(file_span.file(), range),
-    ))
 }

@@ -129,6 +129,7 @@ pub fn analyze_effects(
         collection,
         sources,
         signatures,
+        body_types,
         &bodies,
         &facts,
         diagnostics,
@@ -227,7 +228,7 @@ fn infer_effects(
                                             );
                                         }
                                         Some(EffectBodyFact::Unperformed { .. }) => {}
-                                        None => {
+                                        Some(EffectBodyFact::RejectedCoverage(_)) | None => {
                                             return Err(EffectAnalysisError::MissingEffectBody(
                                                 declaration,
                                             ));

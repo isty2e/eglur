@@ -800,19 +800,29 @@ fn render_trait_name(
     .render_trait_ref(header.trait_ref())?)
 }
 
-fn render_callable(
+fn render_impl_callable(
     collection: &DeclarationCollection,
     signatures: &DeclarationSignatures,
     owner: DefId,
+    header: &TraitImplHeader,
     callable: &CallableSignature,
 ) -> Result<String, TraitEnvironmentError> {
+    let receiver = crate::MethodReceiverKind::classify(
+        callable.parameters(),
+        Some(header.target()),
+        signatures.types(),
+    )?
+    .ok_or_else(|| {
+        TraitEnvironmentError::UnexpectedMethodSignature(callable.declaration().clone())
+    })?;
+
     Ok(DiagnosticTypeRenderer::new(
         collection,
         signatures.diagnostic_type_names(),
         signatures,
         owner,
     )
-    .render_callable_signature(callable)?)
+    .render_impl_method_signature(callable, receiver)?)
 }
 
 fn render_trait_callable(
@@ -897,7 +907,8 @@ fn record_trait_effect_mismatch(
         trait_method,
         expected,
     )?;
-    let actual_signature = render_callable(collection, signatures, impl_method, actual)?;
+    let actual_signature =
+        render_impl_callable(collection, signatures, impl_method, header, actual)?;
     Ok(record_type_error_with_related(
         diagnostics,
         "TRAIT_EFFECT_MISMATCH",
@@ -931,7 +942,8 @@ fn record_trait_impl_signature_mismatch(
         trait_method,
         expected,
     )?;
-    let actual_signature = render_callable(collection, signatures, impl_method, actual)?;
+    let actual_signature =
+        render_impl_callable(collection, signatures, impl_method, header, actual)?;
     Ok(record_type_error_with_related(
         diagnostics,
         "TRAIT_IMPL_SIGNATURE_MISMATCH",

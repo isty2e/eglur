@@ -340,6 +340,54 @@ fn type_lookup_diagnostics_select_the_name_path_without_its_arguments() {
 }
 
 #[test]
+fn invalid_signature_types_report_the_applicable_restriction() {
+    let cases = [
+        (
+            "type Bad = Self\n",
+            "SELF_TYPE_INVALID",
+            ["Self", "scope", "invalid"],
+        ),
+        (
+            "type Bad = Self::Item\n",
+            "SELF_TYPE_INVALID",
+            ["Self", "scope", "invalid"],
+        ),
+        (
+            "type Bad = *const i64\n",
+            "RAW_POINTER_TYPE_UNSUPPORTED",
+            ["raw pointer", "extern", "unsupported"],
+        ),
+        (
+            "type Bad = Union[i64]\n",
+            "UNION_TYPE_ARITY_MISMATCH",
+            ["union", "type argument", "arity"],
+        ),
+        (
+            "type Bad = Union[i64, Bool]\n",
+            "UNION_TYPE_UNSUPPORTED",
+            ["union", "Res", "unsupported"],
+        ),
+        (
+            "extern \"system\" fn bad() -> Unit\n",
+            "EXTERN_ABI_UNSUPPORTED",
+            ["extern", "abi", "unsupported"],
+        ),
+    ];
+    let external = empty_external();
+    for (text, code, tokens) in cases {
+        let analysis = analyze(text, &CapabilitySet::signatures(), Some(&external), None);
+        assert_eq!(diagnostic_codes(&analysis.diagnostics), [code], "{text}");
+        let message = analysis.diagnostics.diagnostics()[0].message();
+        for token in tokens {
+            assert!(
+                message.contains(token),
+                "{text}: {message:?} lacks {token:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn applied_type_diagnostics_keep_the_complete_type_occurrence() {
     let arity = "TYPE_ARG_ARITY_MISMATCH";
     let cases = [

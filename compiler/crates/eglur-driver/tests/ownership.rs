@@ -162,30 +162,43 @@ fn ownership_operator_static_failures_keep_their_specific_codes() {
         (
             "fn bad(x: i64) -> i64 {\n  let y = move x\n  return 0\n}\n",
             "MOVE_REQUIRES_OWN",
+            ["move", "Own", "operand"],
         ),
         (
             "fn bad(x: Own[i64]) -> i64 {\n  let y = own x\n  return 0\n}\n",
             "OWN_REQUIRES_NON_OWN",
+            ["own", "Own", "non-Own"],
         ),
         (
             "fn bad(x: Own[i64]) -> i64 {\n  drop_own x\n  return 0\n}\n",
             "DROP_OWN_REQUIRES_MOVE",
+            ["drop_own", "move", "required"],
         ),
         (
             "const N: i64 = 1\nfn bad() -> i64 {\n  let y = own N\n  return 0\n}\n",
             "OWN_REQUIRES_LOCAL_BINDING",
+            ["own", "local binding", "required"],
+        ),
+        (
+            "fn bad(x: Own[i64], y: Own[i64]) -> Unit {\n  let mut slot = move x\n  slot = move y\n  drop_own move slot\n}\n",
+            "OWNERSHIP_DISCARD_FORBIDDEN",
+            ["ownership", "discard", "forbidden"],
         ),
     ];
     let catalog = TrustedCatalog::first_slice().unwrap();
 
-    for (source, expected) in cases {
+    for (source, expected, tokens) in cases {
         let mut session = session(source);
         session.resolve(&body_profile(), Some(&catalog)).unwrap();
-        assert_eq!(
-            diagnostic_codes(&session.into_diagnostics(None)),
-            [expected],
-            "source:\n{source}"
-        );
+        let snapshot = session.into_diagnostics(None);
+        assert_eq!(diagnostic_codes(&snapshot), [expected], "source:\n{source}");
+        let message = snapshot.diagnostics()[0].message();
+        for token in tokens {
+            assert!(
+                message.contains(token),
+                "{source}: {message:?} lacks {token:?}"
+            );
+        }
     }
 }
 
@@ -684,7 +697,7 @@ fn repeated_own_reports_use_after_discharge() {
 
 #[test]
 fn normal_completion_blames_the_closing_delimiter() {
-    let source = "fn bad(x: Own[i64]) -> Unit {}\n";
+    let source = "fn bad(x: Own[i64]) -> Unit {\r\n  } // done\r\n";
     let mut session = session(source);
     let catalog = TrustedCatalog::first_slice().unwrap();
 
@@ -694,15 +707,17 @@ fn normal_completion_blames_the_closing_delimiter() {
     let snapshot = session.into_diagnostics(None);
 
     assert_eq!(diagnostic_codes(&snapshot), ["OWNERSHIP_PATH_UNBALANCED"]);
-    let range = snapshot.diagnostics()[0]
+    let primary = snapshot.diagnostics()[0]
         .primary_span()
         .as_source()
-        .expect("ownership error has a source primary")
-        .file_span()
-        .range();
+        .expect("ownership error has a source primary");
+    let range = primary.file_span().range();
     let closing = source.rfind('}').unwrap();
     assert_eq!(range.start().as_usize(), closing);
     assert_eq!(range.end().as_usize(), closing + 1);
+    let text = primary.text().expect("the block has projected coordinates");
+    assert_eq!((text.start().line(), text.start().column()), (2, 3));
+    assert_eq!((text.end().line(), text.end().column()), (2, 4));
 }
 
 #[test]

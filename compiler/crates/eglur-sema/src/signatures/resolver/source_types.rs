@@ -7,6 +7,25 @@ use custody::SourceCustody;
 #[cfg(test)]
 mod poison_tests;
 
+const INVALID_SELF_SCOPE: &str =
+    "Self is invalid in this scope: use it in a method or an associated type binding";
+const UNSUPPORTED_RAW_POINTER: &str =
+    "raw pointer types are unsupported outside extern parameter and return types";
+
+fn unsupported_union(position: TypePosition) -> (&'static str, &'static str) {
+    if position.is_extern() {
+        (
+            "EXTERN_SIGNATURE_UNSUPPORTED",
+            "Union type is unsupported in an extern signature",
+        )
+    } else {
+        (
+            "UNION_TYPE_UNSUPPORTED",
+            "union types are unsupported outside the error channel of Res",
+        )
+    }
+}
+
 impl<'input, 'hir> SignatureResolver<'input, 'hir> {
     fn retain_source_application(
         &mut self,
@@ -76,7 +95,7 @@ impl<'input, 'hir> SignatureResolver<'input, 'hir> {
                     source,
                     type_origin,
                     "SELF_TYPE_INVALID",
-                    "Self type is invalid outside an owning method or associated binding",
+                    INVALID_SELF_SCOPE,
                     BTreeMap::from([(
                         Box::<str>::from("position"),
                         DiagnosticDataValue::from("associated_projection"),
@@ -292,24 +311,14 @@ impl<'input, 'hir> SignatureResolver<'input, 'hir> {
                 source,
                 origin,
                 "RAW_POINTER_TYPE_UNSUPPORTED",
-                "raw pointer type is unsupported in this type position",
+                UNSUPPORTED_RAW_POINTER,
                 BTreeMap::new(),
             )?));
         }
         if matches!(self.types.kind(ty)?, TypeKind::ErrorUnion(_))
             && position != TypePosition::ErrorChannel
         {
-            let (code, message) = if position.is_extern() {
-                (
-                    "EXTERN_SIGNATURE_UNSUPPORTED",
-                    "Union type is unsupported in an extern signature",
-                )
-            } else {
-                (
-                    "UNION_TYPE_UNSUPPORTED",
-                    "Union type is unsupported outside a Res error channel",
-                )
-            };
+            let (code, message) = unsupported_union(position);
             return Ok(Resolution::Poisoned(self.source_error(
                 source,
                 origin,

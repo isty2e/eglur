@@ -551,7 +551,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                             source,
                             origin,
                             "OWNERSHIP_DISCARD_FORBIDDEN",
-                            "ownership root replacement would discard its obligation",
+                            "overwriting an ownership root is forbidden because it would discard its obligation",
                             BTreeMap::new(),
                         )
                         .map(Outcome::Poisoned);

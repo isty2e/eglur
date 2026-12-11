@@ -44,6 +44,31 @@ fn source_projection_derives_text_or_falls_back_to_canonical_bytes() {
 }
 
 #[test]
+fn closing_delimiter_keeps_the_original_coordinate_system() {
+    let file = FileId::new(7);
+    let source = SourceFile::new(file, "{\r\né}".as_bytes().to_vec());
+    let lines = LineIndex::new(source.validate().unwrap());
+    let label = SourceLabel::new("block.eglur").unwrap();
+    let block = file_span(file, 0, 6);
+    let closing = file_span(file, 5, 6);
+
+    let projected = SourceSpan::projected(label.clone(), block, &lines).unwrap();
+    assert_eq!(
+        projected.into_closing_delimiter(),
+        Some(SourceSpan::projected(label.clone(), closing, &lines).unwrap())
+    );
+    assert_eq!(
+        SourceSpan::byte_only(label.clone(), block).into_closing_delimiter(),
+        Some(SourceSpan::byte_only(label.clone(), closing))
+    );
+    assert!(
+        SourceSpan::byte_only(label, file_span(file, 5, 5))
+            .into_closing_delimiter()
+            .is_none()
+    );
+}
+
+#[test]
 fn source_start_projection_depends_only_on_utf8_validity() {
     let valid = SourceFile::new(FileId::new(9), b"\xef\xbb\xbftext".to_vec());
     let projected = SourceSpan::source_start(SourceLabel::new("valid.eglur").unwrap(), &valid);

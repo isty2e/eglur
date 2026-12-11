@@ -421,43 +421,6 @@ fn item_declaration_name(kind: &ItemKind) -> Option<&Name> {
     }
 }
 
-fn method_receiver_kind(
-    parameter: Option<&CallableParameter>,
-    self_binding: Option<&SelfBinding>,
-    types: &CanonicalTypeStore,
-) -> Result<Option<MethodReceiverKind>, TypeStoreError> {
-    let (Some(parameter), Some(self_binding)) = (parameter, self_binding) else {
-        return Ok(None);
-    };
-    if parameter.name() != Some("self") {
-        return Ok(None);
-    }
-    if parameter.ty == self_binding.ty {
-        return Ok(Some(MethodReceiverKind::Owned));
-    }
-    let TypeKind::Reference {
-        mutability,
-        referent,
-    } = types.kind(parameter.ty)?
-    else {
-        return Ok(None);
-    };
-    if *referent != self_binding.ty {
-        return Ok(None);
-    }
-    Ok(Some(match mutability {
-        ReferenceMutability::Shared => MethodReceiverKind::Shared,
-        ReferenceMutability::Mutable => MethodReceiverKind::Mutable,
-    }))
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum MethodReceiverKind {
-    Owned,
-    Shared,
-    Mutable,
-}
-
 #[derive(Clone)]
 struct SourceTypeContext {
     generics: generic_names::SourceGenericNames,

@@ -147,6 +147,12 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             let mut setup = UnitOutcomeFold::Known;
             for parameter in signature.parameters() {
                 if let Some(pattern) = parameter.source_pattern() {
+                    if let FactState::Poisoned(poison) =
+                        self.names.fact(ResolutionKey::Pattern { module, pattern })
+                    {
+                        setup = setup.include(Outcome::Poisoned(poison.clone()))?;
+                        continue;
+                    }
                     let origin = body
                         .pattern(pattern)
                         .ok_or(BodyTypingError::WrongBodyPattern(pattern))?

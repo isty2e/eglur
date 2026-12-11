@@ -606,7 +606,7 @@ impl<'input, 'hir> SignatureResolver<'input, 'hir> {
                 source,
                 declaration.abi.origin(),
                 "EXTERN_ABI_UNSUPPORTED",
-                "extern ABI is unsupported in v0.1",
+                "unsupported extern abi: expected \"C\"",
                 BTreeMap::new(),
             )?;
             merge_poison(&mut poison, &found)?;
@@ -779,9 +779,9 @@ impl<'input, 'hir> SignatureResolver<'input, 'hir> {
         let is_method = self.is_method(declaration_id);
         let mut receiver_kind = None;
         if poison.is_none() && !unperformed && is_method {
-            receiver_kind = method_receiver_kind(
-                resolved_parameters.first(),
-                context.self_binding.as_ref(),
+            receiver_kind = MethodReceiverKind::classify(
+                &resolved_parameters,
+                context.self_binding.as_ref().map(|binding| binding.ty),
                 &self.types,
             )?;
             if receiver_kind.is_none()
