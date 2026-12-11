@@ -238,6 +238,24 @@ pub(crate) fn record_type_error_with_related_for_obligation(
     record_root_for_obligation(store, key, diagnostic)
 }
 
+pub(crate) fn record_match_guard_effect(
+    store: &mut DiagnosticStore,
+    span: SourceSpan,
+    related: impl IntoIterator<Item = RelatedSpan>,
+) -> Result<Poison, SemanticDiagnosticError> {
+    record_root(
+        store,
+        Diagnostic::new(
+            code("MATCH_GUARD_EFFECT"),
+            Severity::Error,
+            effect_phase(),
+            "match guard cannot perform an effect",
+            PrimarySpan::Source(span),
+        )
+        .with_related(related, RelatedOrder::CodeDefined),
+    )
+}
+
 pub(crate) fn record_effect_violation(
     store: &mut DiagnosticStore,
     message: impl Into<String>,

@@ -60,19 +60,22 @@ pub(super) enum EffectDispatch {
     CallableValue,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct EffectSite {
+    pub(super) origin: OriginId,
+    pub(super) in_guard: bool,
+    pub(super) rejected_match: Option<ExprId>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct EffectCall {
-    origin: OriginId,
+    site: EffectSite,
     dispatch: EffectDispatch,
     bang: bool,
     mutable_paths: Box<[MutablePath]>,
 }
 
 impl EffectCall {
-    pub(super) const fn origin(&self) -> OriginId {
-        self.origin
-    }
-
     pub(super) const fn dispatch(&self) -> &EffectDispatch {
         &self.dispatch
     }
@@ -88,15 +91,11 @@ impl EffectCall {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct EffectMutation {
-    origin: OriginId,
+    site: EffectSite,
     path: MutablePath,
 }
 
 impl EffectMutation {
-    pub(super) const fn origin(&self) -> OriginId {
-        self.origin
-    }
-
     pub(super) const fn path(&self) -> &MutablePath {
         &self.path
     }
@@ -106,6 +105,15 @@ impl EffectMutation {
 pub(super) enum EffectOperation {
     Call(EffectCall),
     Mutation(EffectMutation),
+}
+
+impl EffectOperation {
+    pub(super) const fn site(&self) -> EffectSite {
+        match self {
+            Self::Call(call) => call.site,
+            Self::Mutation(mutation) => mutation.site,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -118,6 +126,8 @@ pub(super) struct EffectBody {
 #[derive(Debug)]
 pub(super) enum EffectBodyFact {
     Known(EffectBody),
+    // Written operations can establish diagnostics, never a callable summary.
+    RejectedCoverage(EffectBody),
     Poisoned { owner: DefId, poison: Poison },
     Unperformed { owner: DefId },
 }
@@ -125,7 +135,7 @@ pub(super) enum EffectBodyFact {
 impl EffectBodyFact {
     pub(super) const fn owner(&self) -> DefId {
         match self {
-            Self::Known(body) => body.owner(),
+            Self::Known(body) | Self::RejectedCoverage(body) => body.owner(),
             Self::Poisoned { owner, .. } | Self::Unperformed { owner } => *owner,
         }
     }
@@ -133,7 +143,7 @@ impl EffectBodyFact {
     pub(super) const fn known(&self) -> Option<&EffectBody> {
         match self {
             Self::Known(body) => Some(body),
-            Self::Poisoned { .. } | Self::Unperformed { .. } => None,
+            Self::RejectedCoverage(_) | Self::Poisoned { .. } | Self::Unperformed { .. } => None,
         }
     }
 }
@@ -179,11 +189,19 @@ pub(super) fn collect_effect_bodies(
         let signature = signatures
             .callable(*signature_id)
             .ok_or(EffectBodyError::UnknownCallableSignature(*signature_id))?;
-        if signature.body().is_none()
-            || !matches!(body_types.body(declaration.id()), FactState::Known(_))
-        {
+        if signature.body().is_none() {
             continue;
         }
+        let rejected = match body_types.body(declaration.id()) {
+            FactState::Known(_) => None,
+            FactState::Poisoned(_) => {
+                let Some(sites) = body_types.rejected_coverage.body(declaration.id()) else {
+                    continue;
+                };
+                Some(sites)
+            }
+            FactState::NotApplicable | FactState::Unperformed => continue,
+        };
         let module = collection
             .module(declaration.id().module())
             .ok_or(EffectBodyError::UnknownModule(declaration.id().module()))?;
@@ -215,11 +233,21 @@ pub(super) fn collect_effect_bodies(
             body_types,
             trait_evidence,
             boundary_parameters,
+            rejected,
             operations: Vec::new(),
             blocking: EffectBodyState::Unblocked,
         };
         let mut state = FlowState::default();
         collector.visit_expression(root, &mut state)?;
+        let effects = EffectBody {
+            owner: declaration.id(),
+            signature: *signature_id,
+            operations: collector.operations.into_boxed_slice(),
+        };
+        if rejected.is_some() {
+            bodies.push(EffectBodyFact::RejectedCoverage(effects));
+            continue;
+        }
         bodies.push(match collector.blocking {
             EffectBodyState::Poisoned(pending) => EffectBodyFact::Poisoned {
                 owner: declaration.id(),
@@ -228,11 +256,7 @@ pub(super) fn collect_effect_bodies(
             EffectBodyState::Unperformed => EffectBodyFact::Unperformed {
                 owner: declaration.id(),
             },
-            EffectBodyState::Unblocked => EffectBodyFact::Known(EffectBody {
-                owner: declaration.id(),
-                signature: *signature_id,
-                operations: collector.operations.into_boxed_slice(),
-            }),
+            EffectBodyState::Unblocked => EffectBodyFact::Known(effects),
         });
     }
     bodies.sort_by_key(EffectBodyFact::owner);
@@ -273,6 +297,7 @@ struct BodyCollector<'analysis> {
     body_types: &'analysis BodyTypes,
     trait_evidence: &'analysis TraitEvidence,
     boundary_parameters: BTreeSet<LocalBindingId>,
+    rejected: Option<&'analysis BTreeMap<ExprId, Poison>>,
     operations: Vec<EffectOperation>,
     blocking: EffectBodyState,
 }
@@ -321,7 +346,7 @@ impl BodyCollector<'_> {
     fn record_call(
         &mut self,
         expression: ExprId,
-        origin: OriginId,
+        site: EffectSite,
         state: &FlowState,
     ) -> Result<(), EffectBodyError> {
         let key = ExpressionKey::new(self.module, expression);
@@ -431,7 +456,7 @@ impl BodyCollector<'_> {
             }
         };
         self.operations.push(EffectOperation::Call(EffectCall {
-            origin,
+            site,
             dispatch,
             bang,
             mutable_paths: mutable_paths.into_boxed_slice(),
@@ -465,10 +490,21 @@ impl BodyCollector<'_> {
         initializer_roots: &BTreeSet<MutableRoot>,
         state: &mut FlowState,
     ) -> Result<(), EffectBodyError> {
-        let bindings = self
-            .names
-            .pattern_bindings(self.module, self.body, pattern)?;
-        for binding in bindings {
+        let view = self.names.body_bindings(self.module, pattern.body());
+        let Some(bindings) = view.as_ref().and_then(|view| view.root(pattern)) else {
+            // Resolution does not activate a redeclared pattern or its initializer.
+            if self.rejected.is_some() {
+                return Ok(());
+            }
+            return Err(EffectBodyError::MissingBindingRoot(pattern));
+        };
+        for &binding in bindings {
+            // A rejected match initializer need not establish a binding type.
+            if self.rejected.is_some()
+                && !matches!(self.body_types.local(binding), FactState::Known(_))
+            {
+                continue;
+            }
             if self.binding_is_reference(binding)? {
                 let roots = if initializer_roots.is_empty() {
                     BTreeSet::from([MutableRoot::Unknown])
@@ -657,6 +693,7 @@ pub(super) enum EffectBodyError {
     WrongBodyExpression(ExprId),
     WrongBodyStatement(StmtId),
     PatternBinding(PatternBindingQueryError),
+    MissingBindingRoot(PatternId),
     MissingLocalType(LocalBindingId),
     UnknownCallableInstance(crate::CallableInstanceId),
     UnknownCallableSignature(CallableSignatureId),

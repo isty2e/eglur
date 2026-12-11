@@ -1,13 +1,15 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use eglur_diagnostics::{DiagnosticStore, RelatedSpan, SourceSpan};
+use eglur_diagnostics::{DiagnosticStore, Poison, RelatedSpan, SourceSpan};
 use eglur_source::FileId;
 
-use crate::diagnostic::record_effect_violation;
+use crate::diagnostic::{
+    SemanticDiagnosticError, record_effect_violation, record_match_guard_effect,
+};
 use crate::{
-    CanonicalTarget, DeclarationCollection, DeclarationSignatures, DefId, FactState, NameKey,
-    SemanticSource,
+    BodyTypes, CanonicalTarget, DeclarationCollection, DeclarationSignatures, DefId, FactState,
+    NameKey, SemanticSource,
 };
 
 use super::EffectSummary;
@@ -18,6 +20,7 @@ pub(super) fn authorize_effects(
     collection: &DeclarationCollection,
     sources: &[SemanticSource<'_>],
     signatures: &DeclarationSignatures,
+    body_types: &BodyTypes,
     body_facts: &[EffectBodyFact],
     facts: &EffectFacts,
     diagnostics: &mut DiagnosticStore,
@@ -30,64 +33,76 @@ pub(super) fn authorize_effects(
         return Err(EffectAuthorizationError::DuplicateSource);
     }
 
-    for body in body_facts.iter().filter_map(EffectBodyFact::known) {
+    for fact in body_facts {
+        let body = match fact {
+            EffectBodyFact::Known(body)
+                if matches!(facts.source_summary(body.owner()), FactState::Known(_)) =>
+            {
+                body
+            }
+            EffectBodyFact::RejectedCoverage(body) => body,
+            _ => continue,
+        };
         let signature = signatures.callable(body.signature()).ok_or(
             EffectAuthorizationError::UnknownCallableSignature(body.signature()),
         )?;
-        if signature.is_bang() || !matches!(facts.source_summary(body.owner()), FactState::Known(_))
-        {
-            continue;
-        }
-        let caller = source_callable_name(collection, body.owner())?;
+        let rejected = body_types.rejected_coverage.body(body.owner());
         for operation in body.operations() {
-            match operation {
-                EffectOperation::Mutation(mutation)
-                    if classify_paths(std::slice::from_ref(mutation.path()))
-                        != PathScope::Local =>
-                {
-                    record_violation(
-                        collection,
-                        &source_map,
-                        body.owner(),
-                        mutation.origin(),
-                        &caller,
-                        "assignment target",
-                        None,
-                        diagnostics,
-                    )?;
-                }
-                EffectOperation::Mutation(_) => {}
-                EffectOperation::Call(call) => {
-                    let Some(summary) = call_summary(facts, call) else {
-                        continue;
-                    };
-                    let violates = if call.is_bang() {
-                        !local_bang_exception(call, &summary)
-                    } else {
-                        !matches!(
-                            transfer_call(&summary, call.mutable_paths()),
-                            EffectSummary::Known(summary) if summary.is_pure()
-                        )
-                    };
-                    if violates {
-                        let callee = call_target_name(collection, call)?;
-                        let related = call_related_span(collection, &source_map, call)?;
-                        record_violation(
-                            collection,
-                            &source_map,
-                            body.owner(),
-                            call.origin(),
-                            &caller,
-                            &callee,
-                            related,
-                            diagnostics,
-                        )?;
-                    }
-                }
+            let site = operation.site();
+            if !site.in_guard
+                && (signature.is_bang() || rejected.is_some() && site.rejected_match.is_none())
+            {
+                continue;
+            }
+            if !violates_purity(facts, operation) {
+                continue;
+            }
+            let span = source_span(collection, &source_map, body.owner(), site.origin)?;
+            let related = match operation {
+                EffectOperation::Mutation(_) => None,
+                EffectOperation::Call(call) => call_related_span(collection, &source_map, call)?,
+            };
+            let failure = if site.in_guard {
+                record_match_guard_effect(diagnostics, span, related)?
+            } else {
+                let caller = source_callable_name(collection, body.owner())?;
+                let callee = match operation {
+                    EffectOperation::Mutation(_) => "assignment target".to_owned(),
+                    EffectOperation::Call(call) => call_target_name(collection, call)?,
+                };
+                record_violation(span, &caller, &callee, related, diagnostics)?
+            };
+            if let Some(coverage) = site.rejected_match.and_then(|id| rejected?.get(&id)) {
+                diagnostics
+                    .select_preceding_roots(&failure, coverage)
+                    .map_err(SemanticDiagnosticError::from)?;
             }
         }
     }
     Ok(())
+}
+
+fn violates_purity(facts: &EffectFacts, operation: &EffectOperation) -> bool {
+    match operation {
+        EffectOperation::Mutation(mutation) => {
+            classify_paths(std::slice::from_ref(mutation.path())) != PathScope::Local
+        }
+        // No summary can discharge a bang call without a mutable path.
+        EffectOperation::Call(call) if call.is_bang() && call.mutable_paths().is_empty() => true,
+        EffectOperation::Call(call) => {
+            let Some(summary) = call_summary(facts, call) else {
+                return false;
+            };
+            if call.is_bang() {
+                !local_bang_exception(call, &summary)
+            } else {
+                !matches!(
+                    transfer_call(&summary, call.mutable_paths()),
+                    EffectSummary::Known(summary) if summary.is_pure()
+                )
+            }
+        }
+    }
 }
 
 fn call_summary(facts: &EffectFacts, call: &EffectCall) -> Option<EffectSummary> {
@@ -108,29 +123,20 @@ fn local_bang_exception(call: &EffectCall, summary: &EffectSummary) -> bool {
         && classify_paths(call.mutable_paths()) == PathScope::Local
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "diagnostic provenance is explicit"
-)]
 fn record_violation(
-    collection: &DeclarationCollection,
-    sources: &BTreeMap<FileId, &SemanticSource<'_>>,
-    owner: DefId,
-    origin: eglur_hir::OriginId,
+    span: SourceSpan,
     caller: &str,
     callee: &str,
     related: Option<RelatedSpan>,
     diagnostics: &mut DiagnosticStore,
-) -> Result<(), EffectAuthorizationError> {
-    let span = source_span(collection, sources, owner, origin)?;
+) -> Result<Poison, SemanticDiagnosticError> {
     let message = if callee == "assignment target" {
         format!("non-bang function `{caller}` cannot mutate non-local assignment target")
     } else {
         format!("non-bang function `{caller}` cannot call `{callee}`")
     };
     let help = format!("mark caller as `{caller}!` or remove the effectful operation");
-    record_effect_violation(diagnostics, message, span, help, related, caller, callee)?;
-    Ok(())
+    record_effect_violation(diagnostics, message, span, help, related, caller, callee)
 }
 
 fn source_callable_name(

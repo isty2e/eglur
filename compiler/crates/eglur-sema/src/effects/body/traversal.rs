@@ -17,6 +17,8 @@ enum Step<'hir> {
     Assign(OriginId, ExprId, ExprId),
     Escape(ExprId),
     Match(ExprId, &'hir [MatchArm]),
+    EndGuard,
+    RestoreRejectedMatch(Option<ExprId>),
     Fork(Vec<Branch<'hir>>),
     StartBranch(Branch<'hir>),
     FinishBranch,
@@ -30,11 +32,25 @@ impl BodyCollector<'_> {
         state: &mut FlowState,
     ) -> Result<(), EffectBodyError> {
         let mut pending = vec![Step::Expression(expression)];
+        let mut in_guard = false;
+        let mut rejected_match = None;
         while let Some(step) = pending.pop() {
+            let site = |origin| EffectSite {
+                origin,
+                in_guard,
+                rejected_match,
+            };
             match step {
-                Step::Expression(id) => self.schedule_expression(id, &mut pending)?,
+                Step::Expression(id) => {
+                    if self.rejected.is_some_and(|sites| sites.contains_key(&id)) {
+                        pending.push(Step::RestoreRejectedMatch(rejected_match.replace(id)));
+                    }
+                    self.schedule_expression(id, &mut pending)?;
+                }
+                Step::RestoreRejectedMatch(previous) => rejected_match = previous,
+                Step::EndGuard => in_guard = false,
                 Step::Statement(id) => self.schedule_statement(id, &mut pending)?,
-                Step::Call(id, origin) => self.record_call(id, origin, state)?,
+                Step::Call(id, origin) => self.record_call(id, site(origin), state)?,
                 Step::Bind(pattern, initializer) => {
                     let roots = initializer.map_or_else(
                         || Ok(BTreeSet::new()),
@@ -43,7 +59,7 @@ impl BodyCollector<'_> {
                     self.bind_aliases(pattern, &roots, state)?;
                 }
                 Step::Assign(origin, target, value) => {
-                    self.finish_assignment(origin, target, value, state)?;
+                    self.finish_assignment(site(origin), target, value, state)?;
                 }
                 Step::Escape(id) => state.mark_escaping(self.expression_roots(id, state)?),
                 Step::Match(scrutinee, arms) => {
@@ -71,6 +87,10 @@ impl BodyCollector<'_> {
                         self.bind_aliases(arm.pattern, &roots, state)?;
                         pending.push(Step::Expression(arm.value));
                         if let Some(guard) = &arm.guard {
+                            if !in_guard {
+                                in_guard = true;
+                                pending.push(Step::EndGuard);
+                            }
                             pending.push(Step::Expression(guard.condition));
                         }
                     }
@@ -322,7 +342,7 @@ impl BodyCollector<'_> {
 
     fn finish_assignment(
         &mut self,
-        origin: OriginId,
+        site: EffectSite,
         target: ExprId,
         value: ExprId,
         state: &mut FlowState,
@@ -332,10 +352,18 @@ impl BodyCollector<'_> {
             .expression(target)
             .ok_or(EffectBodyError::WrongBodyExpression(target))?;
         if !matches!(target_expression.kind(), ExprKind::Hole) {
+            if self.rejected.is_some()
+                && !matches!(
+                    self.body_types.expression(ExpressionKey::new(self.module, target)),
+                    FactState::Known(typed) if typed.place().is_some_and(crate::TypedPlace::is_writable)
+                )
+            {
+                return Ok(());
+            }
             let target_roots = self.assignment_roots(target, state)?;
             self.operations
                 .push(EffectOperation::Mutation(EffectMutation {
-                    origin,
+                    site,
                     path: MutablePath::new(target_roots.iter().cloned()),
                 }));
             if target_roots.iter().any(|root| {
