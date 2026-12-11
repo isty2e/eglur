@@ -928,6 +928,124 @@ impl ArmSearch {
 mod tests {
     use super::*;
 
+    fn assert_enum_match(source: &str, expected: Result<&[bool], &str>) {
+        use crate::body_types::checker::test_support::with_checker;
+        use eglur_diagnostics::Severity;
+
+        with_checker(source, |checker| {
+            checker.check_all().unwrap();
+            assert_eq!(checker.recorder.unavailable_count(), 0, "{source}");
+
+            let diagnostics =
+                std::mem::replace(checker.diagnostics, DiagnosticStore::new()).finalize(None);
+            let errors = diagnostics
+                .diagnostics()
+                .iter()
+                .filter(|d| d.severity() == Severity::Error)
+                .map(|d| d.code().as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(errors, expected.err().as_slice(), "{source}");
+
+            if let Ok(entries) = expected {
+                let arms = checker
+                    .match_arms
+                    .values()
+                    .next()
+                    .unwrap_or_else(|| panic!("missing arm facts: {source}"));
+                assert_eq!(
+                    arms.iter().map(|a| a.can_enter()).collect::<Vec<_>>(),
+                    entries,
+                    "{source}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn enum_guard_prefixes_match_concrete_input_sets() {
+        use std::fmt::Write;
+
+        #[derive(Clone, Copy)]
+        enum Guard {
+            Absent,
+            Conditional,
+            EarlyReturn,
+        }
+
+        // Each bit is a value: A(false), A(true), B(false), B(true). Dead has none.
+        let patterns = [
+            ("Tag::A(false)", 0b0001),
+            ("Tag::A(true)", 0b0010),
+            ("Tag::A(_)", 0b0011),
+            ("Tag::B(false)", 0b0100),
+            ("Tag::B(true)", 0b1000),
+            ("Tag::B(_)", 0b1100),
+            ("_", 0b1111),
+        ];
+        let arms = patterns
+            .into_iter()
+            .flat_map(|(pat, set)| {
+                [Guard::Absent, Guard::Conditional, Guard::EarlyReturn]
+                    .map(|guard| (pat, set, guard))
+            })
+            .collect::<Vec<_>>();
+
+        for &first in &arms {
+            for &second in &arms {
+                let mut source = String::from(
+                    "enum Tag { A(Bool)\nB(Bool)\nDead(Never) }\n\
+                     fn test(n: i64) -> Bool = true\n\
+                     fn pick(x: Tag, flag: Bool) -> i64 = match x {\n",
+                );
+                let mut live = 0b1111;
+                let mut uncovered = live;
+                let mut shadowed = false;
+                let mut entries = Vec::new();
+
+                for (pat, set, guard) in [first, second] {
+                    entries.push(live & set != 0);
+                    shadowed |= uncovered & set == 0;
+                    let suffix = match guard {
+                        Guard::Absent => {
+                            live &= !set;
+                            uncovered &= !set;
+                            ""
+                        }
+                        Guard::Conditional => " if flag",
+                        Guard::EarlyReturn => {
+                            live &= !set;
+                            " if test({ return 7 })"
+                        }
+                    };
+                    writeln!(source, "{pat}{suffix} => 1,").unwrap();
+                }
+
+                // Probe every legal next pattern without consuming any more inputs.
+                for (pat, set) in patterns {
+                    if uncovered & set != 0 {
+                        writeln!(source, "{pat} if flag => 2,").unwrap();
+                        entries.push(live & set != 0);
+                    }
+                }
+                if uncovered != 0 {
+                    if !shadowed {
+                        // Even a guard that always returns cannot close the match.
+                        assert_enum_match(&format!("{source}}}\n"), Err("MATCH_NON_EXHAUSTIVE"));
+                    }
+                    source.push_str("_ => 3\n");
+                    entries.push(live != 0);
+                }
+                source.push_str("}\n");
+
+                if shadowed {
+                    assert_enum_match(&source, Err("MATCH_UNREACHABLE_ARM"));
+                } else {
+                    assert_enum_match(&source, Ok(&entries));
+                }
+            }
+        }
+    }
+
     #[test]
     fn every_value_of_a_narrower_integer_type_cannot_close_the_scrutinee_domain() {
         let patterns: Vec<_> = (u8::MIN..=u8::MAX)
