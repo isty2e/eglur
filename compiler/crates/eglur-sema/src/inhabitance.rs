@@ -3,15 +3,17 @@ use std::fmt;
 
 use crate::{
     CanonicalTarget, DeclarationSignature, DeclarationSignatures, ExternalDefId, FactState,
-    GenericParameterId, IntrinsicNominal, NominalHead, TrustedTypeExpr, TypeId, TypeKind,
+    GenericParameterId, IntrinsicNominal, NominalHead, SubstId, TrustedTypeExpr, TypeId, TypeKind,
     TypeStoreError,
 };
 
 mod fixed_point;
+mod intrinsics;
 pub(crate) mod match_domains;
 pub(crate) mod source_enums;
 
 use fixed_point::{NodeFormula, NodeId};
+use intrinsics::IntrinsicInhabitance;
 
 /// Conservative proof state for whether a well-formed type has a value.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -265,8 +267,8 @@ impl From<TypeStoreError> for InhabitanceError {
     }
 }
 
-struct ActiveNominal {
-    arguments: Box<[TypeId]>,
+struct ActiveDeclaration {
+    substitution: SubstId,
     node: NodeId,
 }
 
@@ -275,7 +277,7 @@ struct InhabitanceGraph<'facts> {
     trusted: &'facts BTreeMap<ExternalDefId, NominalInhabitanceRule>,
     nodes: Vec<NodeFormula>,
     by_type: BTreeMap<TypeId, NodeId>,
-    active: BTreeMap<NominalHead, ActiveNominal>,
+    active_declarations: BTreeMap<CanonicalTarget, ActiveDeclaration>,
     uninhabited: NodeId,
     unknown: NodeId,
     inhabited: NodeId,
@@ -296,7 +298,7 @@ impl<'facts> InhabitanceGraph<'facts> {
             trusted,
             nodes,
             by_type: BTreeMap::new(),
-            active: BTreeMap::new(),
+            active_declarations: BTreeMap::new(),
             uninhabited: 0,
             unknown: 1,
             inhabited: 2,
@@ -318,30 +320,27 @@ impl<'facts> InhabitanceGraph<'facts> {
             TypeKind::Reference { referent, .. } => self.product_node([referent])?,
             TypeKind::Tuple(elements) => self.product_node(elements.iter().copied())?,
             TypeKind::ErrorUnion(members) => self.sum_node(members.iter().copied())?,
-            TypeKind::Nominal { head, substitution } => {
-                let arguments = self
-                    .signatures
-                    .types()
-                    .substitution(substitution)?
-                    .to_vec()
-                    .into_boxed_slice();
-                if let Some(active) = self.active.get(&head) {
-                    if active.arguments == arguments {
+            TypeKind::Nominal {
+                head: NominalHead::Intrinsic(_),
+                ..
+            } => return self.build_intrinsic(ty),
+            TypeKind::Nominal {
+                head: NominalHead::Declaration(target),
+                substitution,
+            } => {
+                if let Some(active) = self.active_declarations.get(&target) {
+                    if active.substitution == substitution {
                         return Ok(active.node);
                     }
                     return Ok(self.unknown);
                 }
                 let node = self.add_node(NodeFormula::Constant(Inhabitance::Uninhabited));
                 self.by_type.insert(ty, node);
-                self.active.insert(
-                    head.clone(),
-                    ActiveNominal {
-                        arguments: arguments.clone(),
-                        node,
-                    },
-                );
-                let formula = self.nominal_formula(&head, &arguments)?;
-                let removed = self.active.remove(&head);
+                self.active_declarations
+                    .insert(target.clone(), ActiveDeclaration { substitution, node });
+                let arguments = self.signatures.types().substitution(substitution)?.to_vec();
+                let formula = self.declaration_formula(&target, &arguments)?;
+                let removed = self.active_declarations.remove(&target);
                 debug_assert!(removed.is_some());
                 self.nodes[node] = formula;
                 return Ok(node);
@@ -356,37 +355,25 @@ impl<'facts> InhabitanceGraph<'facts> {
         Ok(node)
     }
 
-    fn nominal_formula(
+    fn declaration_formula(
         &mut self,
-        head: &NominalHead,
+        target: &CanonicalTarget,
         arguments: &[TypeId],
     ) -> Result<NodeFormula, InhabitanceError> {
-        match head {
-            NominalHead::Declaration(CanonicalTarget::Primitive(primitive)) => Err(
-                InhabitanceError::TypeStore(TypeStoreError::PrimitiveNominalHead(*primitive)),
-            ),
-            NominalHead::Declaration(CanonicalTarget::Intrinsic(intrinsic)) => Err(
-                InhabitanceError::TypeStore(TypeStoreError::IntrinsicDeclarationHead(*intrinsic)),
-            ),
-            NominalHead::Intrinsic(IntrinsicNominal::Opt) => {
-                Ok(NodeFormula::Constant(Inhabitance::Inhabited))
-            }
-            NominalHead::Intrinsic(IntrinsicNominal::Res) => {
-                self.sum_formula(arguments.iter().copied())
-            }
-            NominalHead::Intrinsic(IntrinsicNominal::Box | IntrinsicNominal::Own) => {
-                self.product_formula(arguments.iter().copied())
-            }
-            NominalHead::Declaration(CanonicalTarget::Source(declaration)) => {
-                self.declared_nominal_formula(CanonicalTarget::Source(*declaration), arguments)
-            }
-            NominalHead::Declaration(CanonicalTarget::External(declaration)) => {
-                let target = CanonicalTarget::External(declaration.clone());
+        match target {
+            CanonicalTarget::Primitive(primitive) => Err(InhabitanceError::TypeStore(
+                TypeStoreError::PrimitiveNominalHead(*primitive),
+            )),
+            CanonicalTarget::Intrinsic(intrinsic) => Err(InhabitanceError::TypeStore(
+                TypeStoreError::IntrinsicDeclarationHead(*intrinsic),
+            )),
+            CanonicalTarget::Source(_) => self.declared_nominal_formula(target.clone(), arguments),
+            CanonicalTarget::External(declaration) => {
                 if matches!(
-                    self.signatures.declaration(&target),
+                    self.signatures.declaration(target),
                     FactState::Known(DeclarationSignature::Enum { .. })
                 ) {
-                    self.declared_nominal_formula(target, arguments)
+                    self.declared_nominal_formula(target.clone(), arguments)
                 } else {
                     self.trusted_nominal_formula(declaration, arguments)
                 }

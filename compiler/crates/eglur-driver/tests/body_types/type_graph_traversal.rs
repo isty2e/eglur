@@ -85,6 +85,16 @@ fn shallow_bindings_can_infer_deep_option_types() {
 }
 
 #[test]
+fn intrinsic_nesting_across_shallow_aliases_preserves_empty_matches() {
+    let mut source = String::from("type Step0 = Never\n");
+    for n in 1..=512 {
+        writeln!(source, "type Step{n} = Res[Box[Step{}], Never]", n - 1).unwrap();
+    }
+    source.push_str("fn absurd(x: Step512) -> Never = match x {}\nfn main!() -> Unit = ()");
+    super::pattern_checks::check(&source, None);
+}
+
+#[test]
 fn inferred_type_mismatch_renders_the_complete_actual_type() {
     let depth = 512;
     let catalog = TrustedCatalog::first_slice().unwrap();

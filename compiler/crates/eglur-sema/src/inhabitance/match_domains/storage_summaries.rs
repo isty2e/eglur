@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{MatchDomains, Possibility};
-use crate::inhabitance::{InhabitanceError, InhabitanceFacts, field_type, variant_members};
+use crate::inhabitance::{
+    InhabitanceError, InhabitanceFacts, IntrinsicInhabitance, field_type, variant_members,
+};
 use crate::{
     CanonicalTarget, DeclarationSignature, DeclarationSignatures, DefId, FactState,
-    GenericParameterId, IntrinsicNominal, NominalHead, TypeId, TypeKind,
+    GenericParameterId, NominalHead, TypeId, TypeKind,
 };
 
 use Possibility::{Impossible, Possible, Unclassified};
@@ -355,12 +357,10 @@ impl Term {
                         substitution,
                     } => {
                         let args = signatures.types().substitution(*substitution)?;
-                        match head {
-                            IntrinsicNominal::Opt => constant(Possible),
-                            IntrinsicNominal::Res => aggregate(Fold::Sum, args),
-                            IntrinsicNominal::Box | IntrinsicNominal::Own => {
-                                aggregate(Fold::Product, args)
-                            }
+                        match head.inhabitance(args) {
+                            IntrinsicInhabitance::Inhabited => constant(Possible),
+                            IntrinsicInhabitance::Payload(ty) => aggregate(Fold::Product, &[ty]),
+                            IntrinsicInhabitance::Either(parts) => aggregate(Fold::Sum, &parts),
                         }
                     }
                     TypeKind::Nominal {

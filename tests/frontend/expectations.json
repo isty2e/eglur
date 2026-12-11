@@ -8602,6 +8602,42 @@
       "origin": {
         "kind": "inline_conformance",
         "suite_id": "core-conditionals",
+        "test_id": "CFL-nested-boxes-preserve-changed-declaration-argument-cut"
+      },
+      "public_examples": [],
+      "source": {
+        "kind": "utf8",
+        "text": "enum Grow[T] {\n  Next(Box[Box[Grow[(T, T)]]])\n}\n\nfn invalid(value: Grow[i64]) -> Never = match value {}\nfn main!() -> Res[Str, Str] = Ok(\"x\")\n"
+      }
+    },
+    {
+      "entrypoint": "compilation_unit",
+      "expectation": {
+        "diagnostic_code": null,
+        "kind": "success",
+        "primary_span": null
+      },
+      "origin": {
+        "kind": "inline_conformance",
+        "suite_id": "core-conditionals",
+        "test_id": "CFL-nested-intrinsics-preserve-empty-match-and-payload-coverage"
+      },
+      "public_examples": [],
+      "source": {
+        "kind": "utf8",
+        "text": "type Empty = Res[Res[Box[Box[Never]], Never], Never]\n\nfn absurd(value: Empty) -> Never = match value {}\nfn describe(value: Opt[Empty]) -> Str = match value { None => \"empty\" }\n\nfn main!() -> Res[Str, Str] = Ok(describe(None))\n"
+      }
+    },
+    {
+      "entrypoint": "compilation_unit",
+      "expectation": {
+        "diagnostic_code": null,
+        "kind": "success",
+        "primary_span": null
+      },
+      "origin": {
+        "kind": "inline_conformance",
+        "suite_id": "core-conditionals",
         "test_id": "CFL-nested-or-pattern-must-preserve-binding-types"
       },
       "public_examples": [],
@@ -40397,6 +40433,6 @@
       }
     }
   ],
-  "input_digest": "sha256:0be8844eb228f2ecb6b78153f7498149e8ed5c2b9d48b193f6cd38c7ec755be9",
+  "input_digest": "sha256:f7119a9da05155c99577ffbaa413fbbc6fa53e63d4078789cfa471ff8da4478a",
   "schema_version": "0.1"
 }

@@ -101,12 +101,12 @@ To preserve fast compilation, the v0.1.0 core:
     identity through permitted expressions and immutable locals, but MUST NOT
     perform pointer lifetime, provenance, alias, or liveness analysis, or any
     interprocedural escape analysis.
-24. `Never` inhabitance analysis MUST use the finite tri-state graph defined in
-    `type-system.md`. For `V` bounded normalized type/declaration nodes and `E`
+24. `Never` inhabitance analysis MUST use the finite tri-state graph and declaration
+    recursion rule in [Bounded Inhabitance Facts](type-system.md#bounded-inhabitance-facts).
+    For `V` bounded normalized type/declaration nodes and `E`
     dependency edges, monotone worklist evaluation MUST be `O(V + E)` after
     graph construction: each node can advance at most from `Uninhabited` to
-    `Unknown` to `Inhabited`. Re-entry into one nominal head with a changed
-    argument vector MUST terminate at `Unknown`; implementations MUST NOT
+    `Unknown` to `Inhabited`. Implementations MUST NOT
     enumerate transformed generic instance orbits, introduce a general subtype
     closure, search for constructors, or perform interprocedural divergence
     proof.
