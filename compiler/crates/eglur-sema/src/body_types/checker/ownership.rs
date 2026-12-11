@@ -16,7 +16,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                         source,
                         origin,
                         "OWN_REQUIRES_LOCAL_BINDING",
-                        "own requires a local binding or parameter",
+                        "a local binding or parameter is required as the operand of own",
                         BTreeMap::new(),
                     )
                     .map(Outcome::Poisoned);
@@ -121,7 +121,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     source,
                     origin,
                     "DROP_OWN_REQUIRES_MOVE",
-                    "drop_own requires an explicit move operand",
+                    "an explicit move is required after drop_own",
                     BTreeMap::new(),
                 )
                 .map(Outcome::Poisoned);

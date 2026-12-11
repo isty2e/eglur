@@ -115,7 +115,7 @@ impl<'input, 'hir> SignatureResolver<'input, 'hir> {
                             source,
                             occurrence.origin(),
                             "RAW_POINTER_TYPE_UNSUPPORTED",
-                            "raw pointer type is unsupported in this type position",
+                            UNSUPPORTED_RAW_POINTER,
                             BTreeMap::new(),
                         )?),
                         None,

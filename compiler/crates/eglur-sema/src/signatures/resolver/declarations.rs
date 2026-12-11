@@ -606,7 +606,7 @@ impl<'input, 'hir> SignatureResolver<'input, 'hir> {
                 source,
                 declaration.abi.origin(),
                 "EXTERN_ABI_UNSUPPORTED",
-                "extern ABI is unsupported in v0.1",
+                "unsupported extern abi: expected \"C\"",
                 BTreeMap::new(),
             )?;
             merge_poison(&mut poison, &found)?;

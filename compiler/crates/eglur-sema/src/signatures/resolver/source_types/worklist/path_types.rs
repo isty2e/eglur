@@ -56,7 +56,7 @@ impl<'input, 'hir> SignatureResolver<'input, 'hir> {
                         origin,
                         "UNION_TYPE_ARITY_MISMATCH",
                         format!(
-                            "Union type argument arity mismatch: expected at least 2, found {}",
+                            "union type argument arity mismatch: expected at least 2, found {}",
                             arguments.len()
                         ),
                         BTreeMap::from([
@@ -73,17 +73,7 @@ impl<'input, 'hir> SignatureResolver<'input, 'hir> {
                     return Ok(Self::position_type(Resolution::Poisoned(poison), None));
                 }
                 if position != TypePosition::ErrorChannel {
-                    let (code, message) = if position.is_extern() {
-                        (
-                            "EXTERN_SIGNATURE_UNSUPPORTED",
-                            "Union type is unsupported in an extern signature",
-                        )
-                    } else {
-                        (
-                            "UNION_TYPE_UNSUPPORTED",
-                            "Union type is unsupported outside a Res error channel",
-                        )
-                    };
+                    let (code, message) = unsupported_union(position);
                     let poison =
                         self.source_error(source, origin, code, message, BTreeMap::new())?;
                     return Ok(Self::position_type(Resolution::Poisoned(poison), None));
@@ -108,7 +98,7 @@ impl<'input, 'hir> SignatureResolver<'input, 'hir> {
                         source,
                         origin,
                         "SELF_TYPE_INVALID",
-                        "Self type is invalid outside an owning method or associated binding",
+                        INVALID_SELF_SCOPE,
                         BTreeMap::from([(
                             Box::<str>::from("position"),
                             DiagnosticDataValue::from("declaration_signature"),
