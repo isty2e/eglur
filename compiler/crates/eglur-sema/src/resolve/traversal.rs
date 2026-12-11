@@ -512,14 +512,8 @@ impl Resolver<'_, '_> {
             } => {
                 let group = self.pattern_bindings(source, body, *pattern)?;
                 if let Some(collision) = self.first_collision(&group) {
-                    let outcome = self.record_binding_collision(source, collision)?;
-                    self.record_fact(
-                        ResolutionKey::Pattern {
-                            module,
-                            pattern: *pattern,
-                        },
-                        outcome.clone(),
-                    )?;
+                    let outcome =
+                        self.record_binding_collision(module, source, *pattern, collision)?;
                     traversal.outcomes.push(outcome);
                     return Ok(());
                 }

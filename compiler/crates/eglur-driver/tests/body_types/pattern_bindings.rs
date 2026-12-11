@@ -265,6 +265,7 @@ fn alias_canonicalization_preserves_pattern_diagnostic_precedence() {
             "LET_PATTERN_UNSUPPORTED",
         ),
         ("fn f(x @ x: i64) -> i64 = 0", "PARAM_PATTERN_UNSUPPORTED"),
+        ("fn f(_: i64) -> i64 = 0", "PARAM_PATTERN_UNSUPPORTED"),
         (
             "fn f() -> i64 { let x = 0\nlet x @ x = 1\nyield 0 }",
             "LOCAL_BINDING_REDECLARATION",
@@ -722,6 +723,58 @@ fn failed_tuple_patterns_preserve_all_roots_later_bindings_and_later_bodies() {
             assert_eq!(spans.len(), snapshot.diagnostics().len());
         }
     }
+}
+
+#[test]
+fn a_redeclared_parameter_keeps_the_first_binding_and_rejects_only_its_body() {
+    let source = "fn choose(value: i64, value: Bool) -> i64 = value\n\
+                  fn next() -> Unit = ()\n";
+    let mut session = session(source);
+    let catalog = TrustedCatalog::first_slice().unwrap();
+    let analysis = session
+        .resolve(&SupportProfile::semantic_core_v1(), Some(&catalog))
+        .unwrap();
+    let resolution = analysis.resolution().unwrap();
+    let body = |name| {
+        let declaration = resolution
+            .declarations()
+            .modules()
+            .flat_map(|m| m.declarations())
+            .find(|d| d.name().is_some_and(|n| n.text() == name))
+            .unwrap();
+        resolution.body_types().body(declaration.id())
+    };
+    assert!(matches!(body("choose"), FactState::Poisoned(_)));
+    assert!(matches!(body("next"), FactState::Known(_)));
+    let [first] = resolution.names().locals() else {
+        panic!("only the first parameter introduces a local")
+    };
+    let FactState::Known(local) = resolution.body_types().local(first.id()) else {
+        panic!("the first parameter is still typed")
+    };
+    assert_eq!(
+        resolution.signatures().types().kind(local.ty()).unwrap(),
+        &TypeKind::Primitive(PrimitiveType::I64)
+    );
+
+    let snapshot = session.into_diagnostics(None);
+    assert_eq!(diagnostic_codes(&snapshot), ["LOCAL_BINDING_REDECLARATION"]);
+    let error = &snapshot.diagnostics()[0];
+    let primary = error
+        .primary_span()
+        .as_source()
+        .unwrap()
+        .file_span()
+        .range();
+    let related = error.related()[0].span().file_span().range();
+    assert_eq!(
+        primary.start().as_usize(),
+        source.find("value: Bool").unwrap()
+    );
+    assert_eq!(
+        related.start().as_usize(),
+        source.find("value: i64").unwrap()
+    );
 }
 
 #[test]

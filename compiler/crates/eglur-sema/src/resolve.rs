@@ -1815,7 +1815,9 @@ impl Resolver<'_, '_> {
 
     fn record_binding_collision(
         &mut self,
+        module: ModuleId,
         source: &SemanticSource<'_>,
+        pattern: PatternId,
         collision: BindingCollision,
     ) -> Result<VisitOutcome, NameResolutionError> {
         let poison = record_local_redeclaration(
@@ -1824,7 +1826,9 @@ impl Resolver<'_, '_> {
             self.required_span(source, collision.first)?,
             &collision.name.spelling(),
         )?;
-        Ok(VisitOutcome::Poisoned(poison))
+        let outcome = VisitOutcome::Poisoned(poison);
+        self.record_fact(ResolutionKey::Pattern { module, pattern }, outcome.clone())?;
+        Ok(outcome)
     }
 
     fn bind_group(
