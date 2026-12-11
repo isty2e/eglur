@@ -29,7 +29,7 @@ enum HeadCoverage {
     Opaque,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct LiteralValues {
     bools: u8,
     integers: BTreeMap<PrimitiveType, BTreeSet<i128>>,
@@ -86,6 +86,7 @@ enum StructuralRows {
     Unknown,
 }
 
+#[derive(Clone)]
 enum CoveredValues {
     Open {
         literals: LiteralValues,
@@ -104,7 +105,23 @@ impl Default for CoveredValues {
 }
 
 impl CoveredValues {
+    fn covers(&self, extent: PatternExtent<LiteralHead>) -> bool {
+        match self {
+            Self::Whole => true,
+            Self::Open { literals, .. } => {
+                matches!(extent, PatternExtent::Literal(lit) if literals.contains(lit.value))
+            }
+        }
+    }
+
     fn observe(&mut self, extent: PatternExtent<LiteralHead>, guarded: bool) -> HeadCoverage {
+        if guarded {
+            return if self.covers(extent) {
+                HeadCoverage::AlreadyCovered
+            } else {
+                HeadCoverage::Partial
+            };
+        }
         let Self::Open {
             literals: values,
             structural,
@@ -113,10 +130,6 @@ impl CoveredValues {
             return HeadCoverage::AlreadyCovered;
         };
         let head = match extent {
-            PatternExtent::Literal(literal) if guarded && values.contains(literal.value) => {
-                HeadCoverage::AlreadyCovered
-            }
-            _ if guarded => HeadCoverage::Partial,
             PatternExtent::Literal(literal) => {
                 let head = values.insert(literal);
                 if head == HeadCoverage::Partial && *structural == StructuralRows::OneWithMiss {
@@ -498,6 +511,92 @@ impl RemainingInputs {
     }
 }
 
+/// A constructor follows unconditional coverage until a guard stops its search.
+/// Count the remaining rows so a wildcard never scans the enum.
+struct SourceEnumInputs {
+    stopped: BTreeMap<CanonicalTarget, CoveredValues>,
+    live: usize,
+    uncertain: usize,
+    current: Option<(CanonicalTarget, PatternExtent<LiteralHead>)>,
+}
+
+impl SourceEnumInputs {
+    fn new(domain: &SourceEnumDomain, prefix: &CoveragePrefix) -> Self {
+        Self {
+            stopped: BTreeMap::new(),
+            live: if prefix.total {
+                0
+            } else {
+                domain.possible() - prefix.whole_source_variants
+            },
+            uncertain: 0,
+            current: None,
+        }
+    }
+
+    fn select(&mut self, pattern: &PatternCheck) -> Possibility {
+        self.current = pattern.constructor.clone().map(|v| (v, pattern.extent));
+        if self.live == 0 {
+            return Possibility::Impossible;
+        }
+        let Some((variant, extent)) = &self.current else {
+            return if self.live == self.uncertain {
+                Possibility::Unclassified
+            } else {
+                Possibility::Possible
+            };
+        };
+        match self.stopped.get(variant) {
+            Some(row) if row.covers(*extent) => Possibility::Impossible,
+            Some(row) if row.overlap_unknown(*extent) => Possibility::Unclassified,
+            _ => Possibility::Possible,
+        }
+    }
+
+    fn remove(&mut self, prefix: &CoveragePrefix, stopped_guard: bool) {
+        use std::collections::btree_map::Entry;
+
+        let Some((variant, extent)) = self.current.take() else {
+            self.live = 0;
+            self.uncertain = 0;
+            return;
+        };
+
+        // Copy prior literal and structural tests only at the first guard
+        // exit for this variant. Ordinary arms are already in the prefix.
+        let row = match self.stopped.entry(variant) {
+            Entry::Occupied(entry) => {
+                let row = entry.into_mut();
+                if row.may_cover_remainder() {
+                    self.uncertain -= 1;
+                }
+                row
+            }
+            Entry::Vacant(entry) if stopped_guard => {
+                if matches!(extent, PatternExtent::All) {
+                    entry.insert(CoveredValues::Whole);
+                    self.live -= 1;
+                    return;
+                }
+                let covered = prefix.variants[entry.key()].clone();
+                entry.insert(covered)
+            }
+            Entry::Vacant(entry) => {
+                if prefix.covers_variant(entry.key()) {
+                    self.live -= 1;
+                }
+                return;
+            }
+        };
+        if row.observe(extent, false) == HeadCoverage::Whole {
+            self.live -= 1;
+        }
+        if row.may_cover_remainder() {
+            self.uncertain += 1;
+        }
+    }
+}
+
 enum SearchCoverage {
     Flat(MatchDomain, CoveragePrefix),
     Nested(NestedResidualCoverage),
@@ -509,6 +608,7 @@ pub(in super::super) struct ArmSearch {
     pub(super) shadow_warnings: Vec<(PatternId, PatternId)>,
     all_patterns_checked: bool,
     remaining: [RemainingInputs; MAX_RESIDUAL_PATHS],
+    source_inputs: Option<Box<SourceEnumInputs>>,
     matched: [HeadMatch; MAX_RESIDUAL_PATHS],
     conditional_result: bool,
     unproved_fallthrough: bool,
@@ -547,6 +647,7 @@ impl ArmSearch {
     fn with_rows(coverage: SearchCoverage, empty: [bool; MAX_RESIDUAL_PATHS]) -> Self {
         Self {
             coverage,
+            source_inputs: None,
             products: patterns::ProductPatterns::default(),
             shadow_warnings: Vec::new(),
             all_patterns_checked: true,
@@ -640,7 +741,25 @@ impl ArmSearch {
             VariantRestriction::AnalyzedPossible => self.used_variant_inhabitance = true,
             VariantRestriction::None => {}
         }
+        if arm.guard.is_some()
+            && let SearchCoverage::Flat(MatchDomain::Source(en), prefix) = &self.coverage
+        {
+            self.source_inputs
+                .get_or_insert_with(|| Box::new(SourceEnumInputs::new(en, prefix)));
+        }
+        let source_entry = self
+            .source_inputs
+            .as_mut()
+            .map(|inputs| inputs.select(&pattern));
         let (heads, shadowed_by_prefix, mut conditional) = match &mut self.coverage {
+            SearchCoverage::Flat(domain, prefix) if source_entry.is_some() => {
+                let mut heads = [HeadMatch::Miss; MAX_RESIDUAL_PATHS];
+                if source_entry != Some(Possibility::Impossible) {
+                    heads[0] = pattern.extent.into();
+                }
+                let shadowed = prefix.observe(domain, arm, pattern, overlap.repeated);
+                (heads, shadowed, false)
+            }
             SearchCoverage::Flat(domain, prefix) => {
                 let head = |i| match (domain.roles(), &pattern.constructor) {
                     (Some(roles), Some(v)) if *v != roles[i] => HeadMatch::Miss,
@@ -705,13 +824,14 @@ impl ArmSearch {
         }
         let can_enter = self.matched != [HeadMatch::Miss; MAX_RESIDUAL_PATHS];
         let uncertain_fallthrough = can_enter
-            && self
-                .matched
-                .iter()
-                .zip(&self.remaining)
-                .all(|(matched, rest)| {
-                    *matched == HeadMatch::Miss || rest.state == Remainder::Uncertain
-                });
+            && (source_entry == Some(Possibility::Unclassified)
+                || self
+                    .matched
+                    .iter()
+                    .zip(&self.remaining)
+                    .all(|(matched, rest)| {
+                        *matched == HeadMatch::Miss || rest.state == Remainder::Uncertain
+                    }));
         self.conditional_result = conditional
             || uncertain_fallthrough
             || matches!(restriction, VariantRestriction::Undecided(_));
@@ -738,19 +858,29 @@ impl ArmSearch {
     }
 
     pub(super) fn keep_misses(&mut self) {
-        for (remaining, matched) in self.remaining.iter_mut().zip(self.matched) {
-            remaining.remove(matched);
-        }
+        self.remove_matches(false);
     }
 
     pub(super) fn stop_matched(&mut self) {
         if self.matched != [HeadMatch::Miss; MAX_RESIDUAL_PATHS] {
             self.products.stop_guard();
         }
-        self.keep_misses();
-        for (remaining, matched) in self.remaining.iter_mut().zip(self.matched) {
-            if matched == HeadMatch::Opaque {
-                remaining.state = Remainder::Uncertain;
+        self.remove_matches(true);
+    }
+
+    fn remove_matches(&mut self, stopped_guard: bool) {
+        if let (SearchCoverage::Flat(_, prefix), Some(inputs)) =
+            (&self.coverage, &mut self.source_inputs)
+        {
+            if self.matched[0] != HeadMatch::Miss {
+                inputs.remove(prefix, stopped_guard);
+            }
+        } else {
+            for (remaining, matched) in self.remaining.iter_mut().zip(self.matched) {
+                remaining.remove(matched);
+                if stopped_guard && matched == HeadMatch::Opaque {
+                    remaining.state = Remainder::Uncertain;
+                }
             }
         }
     }

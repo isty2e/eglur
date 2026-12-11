@@ -286,6 +286,105 @@ fn finite_match(ty: &str, prefix: &str, heads: impl Iterator<Item = String>, tai
 const TAG: &str = "enum Tag { Byte(u8)\nOther(u8)\nEnd }\n";
 
 #[test]
+fn stopped_enum_guards_exclude_only_the_matched_inputs() {
+    for (head, later, reachable) in [
+        ("Tag::Byte(_)", "Tag::Byte(0)", false),
+        ("Tag::Byte(0)", "Tag::Byte(0_0)", false),
+        ("Tag::Byte(0)", "Tag::Byte(1)", true),
+        ("Tag::Byte(0)", "Tag::Other(0)", true),
+        ("Tag::Byte(_)", "Tag::Other(_)", true),
+    ] {
+        let arms = format!(
+            "Tag::End => n(), {head} if test({{ return 7 }}) => n(), {later} => false, _ => n()"
+        );
+        check(
+            &format!("{TAG}{}", ordered("Tag", "Tag::End", &arms)),
+            reachable.then_some(("MATCH_ARM_TYPE_MISMATCH", "false")),
+        );
+    }
+}
+
+#[test]
+fn stopped_enum_guards_affect_fallback_entry_but_not_coverage_or_validation() {
+    let source = |tail: &str| {
+        let arms =
+            format!("Tag::End => n(), Tag::Bit(true) if test({{ return 7 }}) => n(), {tail}");
+        format!(
+            "enum Tag {{ Bit(Bool)\nEnd\nDead(Never) }}\n{}",
+            ordered("Tag", "Tag::Bit(test(0))", &arms)
+        )
+    };
+    check(&source("Tag::Bit(false) => n(), _ => false"), None);
+    check(
+        &source("_ => false"),
+        Some(("MATCH_ARM_TYPE_MISMATCH", "false")),
+    );
+    check(
+        &source("Tag::Bit(false) => n()"),
+        Some(("MATCH_NON_EXHAUSTIVE", "Tag::End")),
+    );
+    check(
+        &source("Tag::Bit(true) => n().0, _ => n()"),
+        Some(("TUPLE_PROJECTION_NON_TUPLE", "n().0")),
+    );
+    check(
+        &source("Tag::Bit(true) => n(), Tag::Bit(true) => n(), _ => n()"),
+        Some((UNREACHABLE, "Tag::Bit(true)")),
+    );
+}
+
+#[test]
+fn stopped_enum_guards_combine_with_earlier_and_later_literal_arms() {
+    let stopped = "Tag::Bit(true) if test({ return 7 }) => n()";
+    let ordinary = "Tag::Bit(false) => n()";
+    let other_stop = "Tag::Bit(false) if test({ return 8 }) => n()";
+    for (first, second, fallback) in [
+        (ordinary, stopped, false),
+        (stopped, ordinary, false),
+        (stopped, other_stop, false),
+        (ordinary, "Tag::Bit(true) if test(7) => n()", true),
+    ] {
+        let arms = format!("{first}, {second}, Tag::End => n(), _ => false");
+        let source = format!(
+            "enum Tag {{ Bit(Bool)\nEnd }}\n{}",
+            ordered("Tag", "Tag::End", &arms)
+        );
+        check(
+            &source,
+            fallback.then_some(("MATCH_ARM_TYPE_MISMATCH", "false")),
+        );
+    }
+}
+
+#[test]
+fn stopped_enum_guards_keep_uncertain_overlap_local_to_the_variant() {
+    let source = |arms: &str| {
+        format!(
+            "enum Tag {{ Pair(Bool, Bool)\nEnd }}\n{}",
+            ordered("Tag", "Tag::End", arms)
+        )
+    };
+    let guard = "Tag::Pair(true, _) if test({ return 7 }) => n()";
+    check(
+        &source(&format!("{guard}, Tag::Pair(true, _) => false, _ => n()")),
+        None,
+    );
+    check(
+        &source(&format!("{guard}, Tag::End => n(), _ => false")),
+        Some(("MATCH_ARM_TYPE_MISMATCH", "false")),
+    );
+    let mixed = "Tag::Pair(true, _) => n(), Tag::Pair(_, true) => n(), \
+                 Tag::Pair(false, false) if test({ return 7 }) => n()";
+    check(&source(&format!("{mixed}, _ => n()")), None);
+    let unknown = attempt(&source(&format!("{mixed}, Tag::End => n(), _ => false")));
+    assert!(
+        matches!(unknown, CompileAttempt::Unsupported(_)),
+        "{}",
+        unknown.render_human()
+    );
+}
+
+#[test]
 fn closed_source_enum_coverage_distinguishes_missing_and_guarded_variants() {
     let source = |arms: &str| {
         format!(
