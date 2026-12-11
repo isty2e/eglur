@@ -167,6 +167,33 @@ fn main!() -> Unit {{
 }
 
 #[test]
+fn stopped_enum_guards_return_bound_fields_and_preserve_other_variants() {
+    let source = r#"
+import std::test::emit!
+enum Tag { Pair(Str, Bool)
+Other(Str, Bool)
+End }
+fn test(s: Str) -> Bool = true
+fn pick(x: Tag) -> Str = match x {
+  Tag::Pair(name, ..) if test({ return name }) => "ignored",
+  Tag::Pair(..) => true,
+  Tag::Other(name, ..) => name,
+  _ => "end"
+}
+fn main!() -> Unit {
+  emit!(pick(Tag::Pair("early", true)))
+  emit!(pick(Tag::Other("other", true)))
+  emit!(pick(Tag::End))
+}
+"#;
+    let (program, catalog, profile) = compile_single(source);
+    assert_eq!(
+        completed(&program, &catalog, &profile).events(),
+        ["early", "other", "end"].map(|s| eglur_driver::RuntimeEvent::Emitted(s.into()))
+    );
+}
+
+#[test]
 fn complete_tuple_column_keeps_earlier_arms_in_source_order() {
     let source = r#"
 import std::test::emit!

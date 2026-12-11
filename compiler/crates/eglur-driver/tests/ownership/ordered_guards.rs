@@ -266,6 +266,22 @@ fn a_false_guard_preserves_the_move_but_a_pattern_miss_skips_it() {
 }
 
 #[test]
+fn stopped_enum_guards_discharge_only_the_matched_path() {
+    let make = |other: &str| {
+        format!(
+            "enum Tag {{ First(i64)\nOther(i64) }}\n\
+             fn test(n: i64) -> Bool = true\n\
+             fn f(input: Tag, x: Own[i64]) -> i64 = match input {{\n\
+             Tag::First(_) if test({{ drop_own move x\nreturn 7 }}) => 0,\n\
+             Tag::First(0) => 1, Tag::First(_) => 2, Tag::Other(_) => {other} }}\n\
+             fn main!() -> Unit {{ let n = 0\n_ = f(Tag::First(0), own n) }}\n"
+        )
+    };
+    checked(&make("{ drop_own move x\nyield 3 }"), &[]);
+    checked(&make("3"), &["OWNERSHIP_PATH_UNBALANCED"]);
+}
+
+#[test]
 fn an_integer_guard_that_returns_discharges_only_its_own_path() {
     let make = |some_other: &str, none: &str| {
         format!(
