@@ -4124,7 +4124,9 @@ Severity: `error`
 
 Trigger: the alias-expanded inline-layout graph for user `struct`/`enum` declarations contains a cycle that does not cross a recognized indirection boundary.
 
-Generic substitutions are analyzed without enumerating monomorphized instances; a repeated nominal declaration head on one substitution-aware inline path is a cycle even when its type arguments change.
+Returning to an active nominal declaration is a cycle even when its type arguments change.
+Following a stored type parameter restores the active declarations at the argument's
+origin, as defined in [Recursive Value Layout and `Box`](../language/algebraic-data.md#recursive-value-layout-and-box).
 
 Message contract summary:
 

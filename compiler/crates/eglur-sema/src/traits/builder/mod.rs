@@ -32,6 +32,8 @@ use super::overlap::{ImplBuckets, classify_overlap, target_bucket};
 mod applications;
 mod assembly;
 mod contracts;
+mod inline_layout;
+mod positions;
 mod public_contracts;
 
 use assembly::{
@@ -124,6 +126,15 @@ pub fn build_trait_environment(
         return Ok(recorder.finish(PhaseProduct::Unperformed));
     }
     if !public_contracts::validate_public_type_contracts(
+        collection,
+        sources,
+        signatures,
+        diagnostics,
+        &mut environment,
+    )? {
+        return Ok(recorder.finish(PhaseProduct::Unperformed));
+    }
+    if !inline_layout::validate(
         collection,
         sources,
         signatures,

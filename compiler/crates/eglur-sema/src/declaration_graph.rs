@@ -34,28 +34,11 @@ pub(crate) fn dependency_first_sccs(
         edges.dedup();
     }
 
-    let finishing_order = finishing_order(&forward);
-    let mut component_by_node = vec![usize::MAX; node_by_index.len()];
-    let mut components = Vec::new();
-    for &start in finishing_order.iter().rev() {
-        if component_by_node[start] != usize::MAX {
-            continue;
-        }
-        let component = components.len();
-        let mut members = Vec::new();
-        let mut stack = vec![start];
-        component_by_node[start] = component;
-        while let Some(node) = stack.pop() {
-            members.push(node_by_index[node]);
-            for &next in reverse[node].iter().rev() {
-                if component_by_node[next] == usize::MAX {
-                    component_by_node[next] = component;
-                    stack.push(next);
-                }
-            }
-        }
-        members.sort_unstable();
-        components.push(members);
+    let component_by_node = component_indices(&forward, &reverse);
+    let count = component_by_node.iter().max().map_or(0, |last| last + 1);
+    let mut components = vec![Vec::new(); count];
+    for (node, &component) in node_by_index.iter().zip(&component_by_node) {
+        components[component].push(*node);
     }
 
     let mut dependents = vec![BTreeSet::new(); components.len()];
@@ -91,6 +74,30 @@ pub(crate) fn dependency_first_sccs(
     }
     debug_assert_eq!(ordered.len(), components.len());
     Ok(ordered.into_boxed_slice())
+}
+
+/// Labels a dense graph in linear time. Edges between distinct components
+/// always go from a lower label to a higher one.
+pub(crate) fn component_indices(forward: &[Vec<usize>], reverse: &[Vec<usize>]) -> Vec<usize> {
+    let mut labels = vec![usize::MAX; forward.len()];
+    let mut component = 0;
+    for start in finishing_order(forward).into_iter().rev() {
+        if labels[start] != usize::MAX {
+            continue;
+        }
+        let mut stack = vec![start];
+        labels[start] = component;
+        while let Some(node) = stack.pop() {
+            for &next in &reverse[node] {
+                if labels[next] == usize::MAX {
+                    labels[next] = component;
+                    stack.push(next);
+                }
+            }
+        }
+        component += 1;
+    }
+    labels
 }
 
 fn finishing_order(adjacency: &[Vec<usize>]) -> Vec<usize> {
@@ -142,7 +149,7 @@ impl std::error::Error for DeclarationGraphError {}
 mod tests {
     use crate::{DefId, ModuleId};
 
-    use super::{DeclarationGraphError, dependency_first_sccs};
+    use super::{DeclarationGraphError, component_indices, dependency_first_sccs};
 
     fn node(local: usize) -> DefId {
         DefId::from_index(ModuleId::from_index(0).unwrap(), local).unwrap()
@@ -157,6 +164,17 @@ mod tests {
             .iter()
             .map(|component| component.iter().map(|member| member.local()).collect())
             .collect()
+    }
+
+    #[test]
+    fn dense_component_labels_increase_across_dependency_edges() {
+        let forward = [vec![2, 1, 2], vec![3], vec![3], vec![1, 4], vec![]];
+        let reverse = [vec![], vec![0, 3], vec![0, 0], vec![1, 2], vec![3]];
+        let labels = component_indices(&forward, &reverse);
+        assert_eq!(labels[1], labels[3]);
+        assert!(labels[0] < labels[2]);
+        assert!(labels[2] < labels[3]);
+        assert!(labels[3] < labels[4]);
     }
 
     #[test]

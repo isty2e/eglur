@@ -405,9 +405,9 @@ Inline-layout rules:
 1. Before layout analysis, the compiler MUST complete built-in-name reservation, generic arity checking, transparent-alias cycle detection/expansion, and ordinary type-position validation, in that order.
 2. Layout analysis MUST use substitution-aware inline expansion over user `struct` and `enum` storage declarations.
 3. Generic applications are not monomorphized layout-graph nodes:
-   1. actual type arguments are substituted while following an inline storage path,
-   2. cycle identity is the user nominal declaration head, independent of its actual arguments,
-   3. encountering a nominal head already active on the same inline expansion path is a cycle, including transformed recursion such as `Grow[T] -> Grow[Opt[T]]`,
+   1. expanding a field or variant payload makes its enclosing nominal declaration active on that path,
+   2. when inline storage reaches a type parameter, traversal MUST resume at the corresponding argument with the declarations that were active where the argument was supplied. The wrapper and any declarations entered since that application are no longer active on this path,
+   3. expanding an already active declaration is a cycle, even if its arguments change, as in `Grow[T] -> Grow[Opt[T]]`,
    4. substitutions from distinct generic application paths MUST NOT be merged in a way that creates a cycle absent from either concrete path.
 4. Associated-type projections in storage positions participate in the same finite analysis:
    1. a projection whose base substitution selects one impl is normalized through that impl's binding before inline traversal continues,
@@ -424,7 +424,7 @@ Inline-layout rules:
    4. callable type `Fn(...) -> ...`, whose parameter/result types are signature metadata rather than inline closure storage,
    5. opaque task completion value `Task[...]`, whose result type is not stored inline in the value,
    6. recognized runtime-sized storage families `Seq`, `Vec`, `Map`, `Set`, `Tensor`, `PVec`, `PMap`, and `PSet`.
-8. Every inline expansion path that repeats a nominal head, including a path mediated by an associated projection, MUST fail with `TYPE_RECURSIVE_LAYOUT_REQUIRES_INDIRECTION`.
+8. Every inline expansion path that returns to an active declaration, including a path through an associated projection, MUST fail with `TYPE_RECURSIVE_LAYOUT_REQUIRES_INDIRECTION`.
 9. The primary cycle edge is the earliest source-positioned field or variant-payload type occurrence that belongs to any invalid cycle; ties use owner declaration position, then target nominal declaration position.
 10. The primary diagnostic span MUST identify the selected storage occurrence.
     When related text is emitted, it SHOULD identify a deterministic cycle path
@@ -450,7 +450,15 @@ enum List {
   Cons(i64, Box[List])
   Nil
 }
+
+struct Wrapper[T] { field value: T }
+struct Nested { field value: Wrapper[Wrapper[i64]] }
+struct Node { field next: Wrapper[Node] }  # TYPE_RECURSIVE_LAYOUT_REQUIRES_INDIRECTION
 ```
+
+In `Nested`, following the outer `Wrapper`'s parameter returns to the argument
+supplied by `Nested`. The inner `Wrapper` can then expand to `i64`. In `Node`,
+the same step returns to the argument `Node` while `Node` is still active.
 
 Pattern bindings do not consume ordinary ADT payloads.
 The only ownership-bearing ADTs in v0.1 are the built-in conditional carriers;

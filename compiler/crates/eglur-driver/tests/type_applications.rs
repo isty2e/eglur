@@ -19,6 +19,9 @@ mod enum_poison;
 #[path = "type_applications/associated_bindings.rs"]
 mod associated_bindings;
 
+#[path = "type_applications/inline_layout.rs"]
+mod inline_layout;
+
 fn session(source: &str) -> CompilerSession {
     let request = FileSetRequest::new(
         [FileInput::new("main.eglur", source.as_bytes().to_vec())],
