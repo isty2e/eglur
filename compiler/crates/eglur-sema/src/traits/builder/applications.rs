@@ -120,7 +120,7 @@ pub(super) fn validate_type_applications(
     }
 }
 
-fn propagate_poison(
+pub(super) fn propagate_poison(
     signatures: &mut DeclarationSignatures,
     dependencies: &BTreeMap<CanonicalTarget, BTreeSet<CanonicalTarget>>,
     initial: impl IntoIterator<Item = (CanonicalTarget, Poison)>,
