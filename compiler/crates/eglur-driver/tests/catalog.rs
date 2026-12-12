@@ -2,15 +2,15 @@ use std::collections::BTreeMap;
 
 use eglur_diagnostics::DiagnosticSnapshot;
 use eglur_driver::{
-    CompilerSession, FileSetRequest, Phase, RuntimeHook, SessionOptions, SupportProfile,
+    CompilerSession, FileInput, FileSetRequest, Phase, RuntimeHook, SessionOptions, SupportProfile,
     SupportProfileId, SupportSchemaVersion, TrustedCatalog,
 };
 use eglur_sema::{
     CallableRequirement, CanonicalTarget, CompileCapability, DeclarationKind, DeclarationSignature,
     DemandDisposition, EffectCategory, EffectSummary, ExternalDefId, ExternalSemanticOwner,
-    FactState, IntrinsicNominal, KnownEffectSummary, LanguageItem, ResolveCapability, StateScope,
-    TensorSourceConstructor, TrustedNominalInhabitance, TrustedSignatureKind, TypeKind,
-    TypecheckCapability,
+    FactState, IntrinsicNominal, KnownEffectSummary, LanguageItem, ResolveCapability, ResolvedName,
+    SemanticFact, StateScope, TensorSourceConstructor, TrustedNominalInhabitance,
+    TrustedSignatureKind, TypeKind, TypecheckCapability,
 };
 use serde::Deserialize;
 
@@ -402,6 +402,8 @@ fn partial_catalog_covers_unknown_std_modules_and_qualified_values() {
     for source in [
         "import std::future::thing\nfn main() -> Unit = ()\n",
         "fn main() -> i64 = std::io::missing\n",
+        "fn main() -> i64 = std::io::Unknown::Member\n",
+        "fn main() -> i64 = std::io::unlisted::Enum::Member\n",
     ] {
         let request = FileSetRequest::single("main.eglur", source.as_bytes().to_vec()).unwrap();
         let profile = first_slice_profile();
@@ -423,6 +425,152 @@ fn partial_catalog_covers_unknown_std_modules_and_qualified_values() {
         let codes = diagnostic_codes(&snapshot);
         assert!(!codes.contains(&"IMPORT_NOT_FOUND"));
         assert!(!codes.contains(&"NAME_NOT_FOUND"));
+    }
+}
+
+#[test]
+fn qualified_variant_lookup_respects_module_visibility_and_owner_identity() {
+    let catalog = TrustedCatalog::first_slice().unwrap();
+    let profile = SupportProfile::semantic_core_v1();
+    for (facade, source, error) in [
+        (
+            "pub import std::prelude::Tri as Flag",
+            "fn f() -> Tri = facade::Flag::True",
+            None,
+        ),
+        (
+            "pub import std::prelude::Tri as Flag",
+            "import facade::Flag as F\nfn f() -> F = F::True",
+            None,
+        ),
+        (
+            "import std::prelude::Tri as Flag",
+            "fn f() -> Tri = facade::Flag::True",
+            Some("VISIBILITY_VIOLATION"),
+        ),
+        (
+            "pub enum Flag { True }",
+            "fn f() -> Tri = facade::Flag::True::Extra",
+            Some("NAME_NOT_FOUND"),
+        ),
+    ] {
+        let request = FileSetRequest::new(
+            [
+                FileInput::new("main.eglur", source.as_bytes().to_vec()),
+                FileInput::new("facade.eglur", facade.as_bytes().to_vec()),
+            ],
+            "main.eglur",
+            Some("."),
+        )
+        .unwrap();
+        let mut session = CompilerSession::build(request, SessionOptions::default()).unwrap();
+        let analysis = session.resolve(&profile, Some(&catalog)).unwrap();
+        if error.is_none() {
+            let target = CanonicalTarget::External(external_id("std::prelude::Tri::True"));
+            assert!(
+                analysis
+                    .resolution()
+                    .unwrap()
+                    .names()
+                    .facts()
+                    .any(|(_, fact)| {
+                        matches!(fact, SemanticFact::Known(ResolvedName::Declarations(targets))
+                    if targets.as_ref() == std::slice::from_ref(&target))
+                    }),
+                "{source}"
+            );
+            assert!(
+                analysis
+                    .trace()
+                    .missing()
+                    .map(|entry| entry.capability())
+                    .eq([CompileCapability::Typecheck(
+                        TypecheckCapability::CheckTrustedEnumVariants
+                    )])
+            );
+        } else {
+            assert!(!analysis.trace().has_missing(), "{source}");
+        }
+        assert_eq!(
+            diagnostic_codes(&session.into_diagnostics(None)),
+            error.as_slice(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn name_resolution_checks_variant_membership_before_typechecking() {
+    let catalog = TrustedCatalog::first_slice().unwrap();
+    let core = SupportProfile::semantic_core_v1();
+    let profile = SupportProfile::compile_only(
+        core.schema(),
+        SupportProfileId::new("names-only").unwrap(),
+        core.compile_capabilities()
+            .filter(|capability| matches!(capability, CompileCapability::Resolve(_))),
+    )
+    .unwrap();
+    for (source, expected) in [
+        ("fn f() -> Tri = Tri::True", None),
+        ("fn f() -> Tri = std::prelude::Tri::True", None),
+        (
+            "fn f(x: Tri) -> Bool = match x { Tri::True => true, _ => false }",
+            None,
+        ),
+        ("fn f() -> Tri = Tri::Typo", Some("NAME_NOT_FOUND")),
+        (
+            "fn f(x: Tri) -> Bool = match x { Tri::Typo => true, _ => false }",
+            Some("NAME_NOT_FOUND"),
+        ),
+        (
+            "fn f() -> Tri = std::prelude::Tri::True::Extra",
+            Some("NAME_NOT_FOUND"),
+        ),
+        (
+            "fn f() -> Tri = std::io::IoError::True",
+            Some("NAME_NOT_FOUND"),
+        ),
+        (
+            "fn f() -> Tri = std::prelude::i32::True",
+            Some("NAME_NOT_FOUND"),
+        ),
+        ("fn f() -> Tri = i32::True", Some("NAME_NOT_FOUND")),
+        ("fn f() -> Tri = Opt::True", Some("NAME_NOT_FOUND")),
+        (
+            "import std::io::TextError as T\nimport std::prelude::Tri as T\nfn f() -> Tri = T::True",
+            Some("NAME_AMBIGUOUS"),
+        ),
+        (
+            "import pkg::Missing as Tri\nfn f() -> Bool = Tri::True",
+            Some("IMPORT_NOT_FOUND"),
+        ),
+        (
+            "enum Tri { Other }\nfn f() -> Tri = Tri::True",
+            Some("NAME_NOT_FOUND"),
+        ),
+        (
+            "type Flag = Tri\nfn f() -> Flag = Flag::True",
+            Some("NAME_NOT_FOUND"),
+        ),
+    ] {
+        let request = FileSetRequest::single("main.eglur", source.as_bytes().to_vec()).unwrap();
+        let mut session = CompilerSession::build(request, SessionOptions::default()).unwrap();
+        let analysis = session.resolve(&profile, Some(&catalog)).unwrap();
+        assert!(
+            analysis
+                .trace()
+                .missing()
+                .map(|entry| entry.capability())
+                .eq([CompileCapability::Typecheck(
+                    TypecheckCapability::ResolveDeclarationSignatures
+                )]),
+            "{source}"
+        );
+        assert_eq!(
+            diagnostic_codes(&session.into_diagnostics(None)),
+            expected.as_slice(),
+            "{source}"
+        );
     }
 }
 

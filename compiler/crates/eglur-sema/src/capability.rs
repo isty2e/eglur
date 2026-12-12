@@ -57,6 +57,7 @@ pub enum TypecheckCapability {
     CheckBranching,
     AnalyzePatternCoverage,
     CheckAdvancedPatterns,
+    CheckTrustedEnumVariants,
     CheckLoops,
     CheckFailureFlow,
     InferResultBlockType,
@@ -95,6 +96,7 @@ impl TypecheckCapability {
             Self::CheckBranching => "typecheck.branching",
             Self::AnalyzePatternCoverage => "typecheck.pattern_coverage",
             Self::CheckAdvancedPatterns => "typecheck.advanced_patterns",
+            Self::CheckTrustedEnumVariants => "typecheck.trusted_enum_variants",
             Self::CheckLoops => "typecheck.loops",
             Self::CheckFailureFlow => "typecheck.failure_flow",
             Self::InferResultBlockType => "typecheck.result_block_inference",
@@ -119,7 +121,7 @@ pub enum CompileCapability {
 
 impl CompileCapability {
     /// Complete closed capability vocabulary for this compiler revision.
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 38] = [
         Self::Resolve(ResolveCapability::CollectDeclarations),
         Self::Resolve(ResolveCapability::ResolveFileSetImports),
         Self::Resolve(ResolveCapability::ResolveLexicalValues),
@@ -146,6 +148,7 @@ impl CompileCapability {
         Self::Typecheck(TypecheckCapability::CheckBranching),
         Self::Typecheck(TypecheckCapability::AnalyzePatternCoverage),
         Self::Typecheck(TypecheckCapability::CheckAdvancedPatterns),
+        Self::Typecheck(TypecheckCapability::CheckTrustedEnumVariants),
         Self::Typecheck(TypecheckCapability::CheckLoops),
         Self::Typecheck(TypecheckCapability::CheckFailureFlow),
         Self::Typecheck(TypecheckCapability::InferResultBlockType),
@@ -232,6 +235,7 @@ impl CompileCapability {
                 | TypecheckCapability::CheckBranching
                 | TypecheckCapability::AnalyzePatternCoverage
                 | TypecheckCapability::CheckAdvancedPatterns
+                | TypecheckCapability::CheckTrustedEnumVariants
                 | TypecheckCapability::CheckLoops
                 | TypecheckCapability::CheckFailureFlow
                 | TypecheckCapability::CheckClosures

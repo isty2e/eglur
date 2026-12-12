@@ -20,7 +20,9 @@ fn fingerprints(
             imports,
             sources,
             &Support,
-            resolver.external_names,
+            resolver
+                .external_names
+                .map(crate::ExternalNameInput::NamesOnly),
             diagnostics,
         )
         .unwrap(),

@@ -305,7 +305,7 @@ fn import_lookup_preserves_partial_priority_refusal_frontiers_and_binding_policy
                             &imports,
                             sources,
                             support,
-                            Some(external),
+                            Some(crate::ExternalNameInput::NamesOnly(external)),
                             &mut diagnostics,
                         ) {
                             Ok(analysis) => {

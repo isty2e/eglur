@@ -198,7 +198,7 @@ fn lookup_folds_complete_only_the_final_import_union() {
                             imports,
                             sources,
                             support,
-                            Some(external),
+                            Some(crate::ExternalNameInput::NamesOnly(external)),
                             diagnostics,
                         )
                         .unwrap()

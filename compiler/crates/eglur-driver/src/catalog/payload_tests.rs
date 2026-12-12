@@ -3,7 +3,10 @@ use crate::{
     CompileAttempt, CompileDisposition, CompilerSession, FileSetRequest, ProgramMode,
     SessionOptions, SupportProfile,
 };
-use eglur_sema::{CompileCapability, TrustedEnumField, TypecheckCapability};
+use eglur_sema::{
+    CanonicalTarget, CompileCapability, DeclarationSignature, FactState, ResolutionKey,
+    ResolvedName, SemanticFact, TrustedEnumField, TypecheckCapability,
+};
 
 const CHOICE: &str = "std::test::Choice";
 
@@ -11,10 +14,17 @@ fn choice(
     parameters: Vec<TrustedGenericParameter>,
     variants: Vec<TrustedEnumVariant>,
 ) -> TrustedCatalog {
+    try_choice(parameters, variants).unwrap()
+}
+
+fn try_choice(
+    parameters: Vec<TrustedGenericParameter>,
+    variants: Vec<TrustedEnumVariant>,
+) -> Result<TrustedCatalog, TrustedCatalogError> {
     let base = TrustedCatalog::first_slice().unwrap();
     let names = ExternalNameEnvironment::partial_standard_library(
-        base.names.modules().cloned(),
-        base.names.declarations().cloned().chain([declaration(
+        base.names().modules().cloned(),
+        base.names().declarations().cloned().chain([declaration(
             external_id(CHOICE),
             module(["std", "test"]),
             "Choice",
@@ -22,13 +32,13 @@ fn choice(
             DeclarationKind::Enum,
         )
         .unwrap()]),
-        base.names
+        base.names()
             .prelude_bindings()
             .flat_map(|(_, _, ids)| ids.iter().cloned()),
     )
     .unwrap();
     let signatures = TrustedSignatureEnvironment::with_inherent_owners(
-        base.signatures
+        base.signatures()
             .declarations()
             .cloned()
             .chain([TrustedDeclarationSignature::new(
@@ -38,7 +48,7 @@ fn choice(
                     variants: variants.into_boxed_slice(),
                 },
             )]),
-        base.signatures.inherent_owners().cloned(),
+        base.signatures().inherent_owners().cloned(),
     )
     .unwrap();
     TrustedCatalog::new_with_language_items(
@@ -49,7 +59,169 @@ fn choice(
         base.language_items,
         base.runtime_hooks,
     )
-    .unwrap()
+}
+
+#[test]
+fn tensor_source_ids_cannot_be_reused_by_variants_or_payload_fields() {
+    let cases = [
+        TrustedEnumVariant {
+            id: external_id(TENSOR_ONES),
+            ..variant("Seen", TrustedEnumPayload::Absent)
+        },
+        variant(
+            "Record",
+            TrustedEnumPayload::Named(Box::new([TrustedEnumField {
+                id: external_id(TENSOR_ZEROS),
+                name: name("value", false),
+                ty: TrustedTypeExpr::Primitive(PrimitiveType::Bool),
+            }])),
+        ),
+    ];
+    for (member, conflict) in cases.into_iter().zip([TENSOR_ONES, TENSOR_ZEROS]) {
+        assert!(matches!(
+            try_choice(vec![], vec![member]),
+            Err(TrustedCatalogError::UnexpectedGeneralSignature(id)) if id == external_id(conflict)
+        ));
+    }
+}
+
+#[test]
+fn a_complete_empty_catalog_enum_has_no_constructors() {
+    let catalog = choice(vec![], vec![]);
+    let result = compile(&catalog, "fn read() -> Choice = Choice::Missing");
+    let CompileAttempt::Rejected(rejected) = result else {
+        panic!("expected a missing name, got {}", result.render_human());
+    };
+    assert_eq!(
+        rejected.errors().first_error().code().as_str(),
+        "NAME_NOT_FOUND"
+    );
+}
+
+#[test]
+fn variant_paths_share_opaque_ids_with_normalized_signatures() {
+    let variants = [
+        ("Empty", "member-z", TrustedEnumPayload::Absent),
+        (
+            "Pair",
+            "member-a",
+            TrustedEnumPayload::Tuple(Box::new([
+                TrustedTypeExpr::Primitive(PrimitiveType::Bool),
+                TrustedTypeExpr::Primitive(PrimitiveType::Bool),
+            ])),
+        ),
+        (
+            "Record",
+            "member-c",
+            TrustedEnumPayload::Named(Box::new([TrustedEnumField {
+                id: external_id("field-id"),
+                name: name("value", false),
+                ty: TrustedTypeExpr::Primitive(PrimitiveType::Bool),
+            }])),
+        ),
+    ];
+    let catalog = choice(
+        vec![],
+        variants
+            .iter()
+            .map(|(label, id, payload)| TrustedEnumVariant {
+                id: external_id(id),
+                ..variant(label, payload.clone())
+            })
+            .collect(),
+    );
+    for ((label, id, _), (expression, pattern)) in variants.into_iter().zip([
+        ("Empty", "Empty"),
+        ("Pair(true, false)", "Pair(_, _)"),
+        ("Record { value: true }", "Record { value: _ }"),
+    ]) {
+        let source = format!(
+            "import std::test::Choice as Alias\n\
+             fn make() -> Alias = Alias::{expression}\n\
+             fn check(x: Alias) -> Bool = match x {{ std::test::Choice::{pattern} => true, _ => false }}"
+        );
+        let request = FileSetRequest::single("main.eglur", source.clone().into_bytes()).unwrap();
+        let mut session = CompilerSession::build(request, SessionOptions::default()).unwrap();
+        let analysis = session
+            .resolve(&SupportProfile::semantic_core_v1(), Some(&catalog))
+            .unwrap();
+        let resolution = analysis.resolution().unwrap();
+        let target = CanonicalTarget::External(external_id(id));
+        let uses = resolution
+            .names()
+            .facts()
+            .filter_map(|(key, fact)| match fact {
+                SemanticFact::Known(ResolvedName::Declarations(targets))
+                    if targets.as_ref() == std::slice::from_ref(&target) =>
+                {
+                    Some(key)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            uses.iter()
+                .any(|key| matches!(key, ResolutionKey::Expression { .. })),
+            "{source}"
+        );
+        assert!(
+            uses.iter()
+                .any(|key| matches!(key, ResolutionKey::Pattern { .. })),
+            "{source}"
+        );
+        assert!(matches!(
+            resolution.signatures().declaration(&target),
+            FactState::Known(DeclarationSignature::EnumVariant { owner, name: member, .. })
+                if *owner == CanonicalTarget::External(external_id(CHOICE)) && *member == name(label, false)
+        ));
+        let missing = analysis.trace().missing().collect::<Vec<_>>();
+        let [refusal] = missing.as_slice() else {
+            panic!("expected one unsupported capability for {source}: {missing:?}");
+        };
+        assert_eq!(
+            refusal.capability(),
+            CompileCapability::Typecheck(TypecheckCapability::CheckTrustedEnumVariants),
+            "{source}"
+        );
+        assert_eq!(refusal.locations().len(), 2, "{source}");
+        assert!(
+            session.into_diagnostics(None).diagnostics().is_empty(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn variant_refusal_keeps_independent_diagnostics() {
+    let catalog = choice(vec![], vec![variant("Known", TrustedEnumPayload::Absent)]);
+    let result = compile(
+        &catalog,
+        "fn f() -> Choice = Choice::Known\nfn g() -> Choice = Choice::Typo",
+    );
+    let CompileAttempt::Unsupported(attempt) = result else {
+        panic!(
+            "expected an unsupported variant, got {}",
+            result.render_human()
+        );
+    };
+    assert!(
+        attempt
+            .diagnostics()
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| diagnostic.code().as_str())
+            .eq(["NAME_NOT_FOUND"])
+    );
+    assert!(
+        attempt
+            .trace()
+            .trace()
+            .missing()
+            .map(|entry| entry.capability())
+            .eq([CompileCapability::Typecheck(
+                TypecheckCapability::CheckTrustedEnumVariants
+            )])
+    );
 }
 
 fn variant(label: &str, payload: TrustedEnumPayload) -> TrustedEnumVariant {

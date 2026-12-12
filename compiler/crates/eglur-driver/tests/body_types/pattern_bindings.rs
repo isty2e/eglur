@@ -611,8 +611,16 @@ fn enum_metadata_does_not_enable_unsupported_pattern_or_constructor_paths() {
         let analysis = unsupported
             .resolve(&without_members, Some(&catalog))
             .unwrap();
-        assert!(analysis.trace().missing().any(|entry| entry.capability()
-            == CompileCapability::Typecheck(TypecheckCapability::ResolveMembers)));
+        assert!(
+            analysis
+                .trace()
+                .missing()
+                .map(|entry| entry.capability())
+                .eq([CompileCapability::Typecheck(
+                    TypecheckCapability::CheckTrustedEnumVariants
+                )]),
+            "{source}"
+        );
         assert!(diagnostic_codes(&unsupported.into_diagnostics(None)).is_empty());
     }
 

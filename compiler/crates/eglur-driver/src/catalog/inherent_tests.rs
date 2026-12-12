@@ -85,13 +85,13 @@ fn ordinary_members_cannot_bypass_name_or_effect_admission() {
 fn complete_owner_metadata_changes_real_analysis_keys_without_changing_source_semantics() {
     let analyze = |owners: Vec<TrustedInherentOwner>| {
         let TrustedCatalog {
-            names,
-            signatures,
+            declarations,
             inhabitance,
             effects,
             language_items,
             runtime_hooks,
         } = TrustedCatalog::first_slice().unwrap();
+        let (names, signatures) = declarations.into_parts();
         let signatures = TrustedSignatureEnvironment::with_inherent_owners(
             signatures.declarations().cloned(),
             signatures
@@ -151,13 +151,13 @@ fn complete_owner_metadata_changes_real_analysis_keys_without_changing_source_se
 fn complete_empty_inventory_does_not_claim_an_unavailable_input() {
     for complete in [false, true] {
         let TrustedCatalog {
-            names,
-            signatures,
+            declarations,
             inhabitance,
             effects,
             language_items,
             runtime_hooks,
         } = TrustedCatalog::first_slice().unwrap();
+        let (names, signatures) = declarations.into_parts();
         let owner = external_id(NUMERIC_ERROR);
         let signatures = TrustedSignatureEnvironment::with_inherent_owners(
             signatures.declarations().cloned(),

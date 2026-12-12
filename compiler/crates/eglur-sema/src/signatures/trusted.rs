@@ -256,7 +256,8 @@ impl TrustedDeclarationSignature {
 /// Driver-independent, deterministically ordered trusted declaration input.
 pub struct TrustedSignatureEnvironment {
     pub(super) declarations: Box<[TrustedDeclarationSignature]>,
-    pub(super) by_id: BTreeMap<ExternalDefId, usize>,
+    all_ids: BTreeSet<ExternalDefId>,
+    variant_slots: BTreeMap<ExternalDefId, BTreeMap<NameKey, usize>>,
     hidden_callables: BTreeSet<ExternalDefId>,
     inherent_owners: BTreeMap<TrustedInherentOwnerHead, TrustedInherentOwner>,
 }
@@ -290,10 +291,12 @@ impl TrustedSignatureEnvironment {
                 ));
             }
         }
+        let mut variant_slots = BTreeMap::new();
         for declaration in &declarations {
             validate_trusted_names(declaration)?;
             if let TrustedSignatureKind::Enum { variants, .. } = declaration.kind() {
-                validate_enum_members(declaration.id(), variants, &mut all_ids)?;
+                let slots = validate_enum_members(declaration.id(), variants, &mut all_ids)?;
+                variant_slots.insert(declaration.id.clone(), slots);
             }
             if let TrustedSignatureKind::Trait {
                 associated_types, ..
@@ -332,7 +335,8 @@ impl TrustedSignatureEnvironment {
         )?;
         Ok(Self {
             declarations: declarations.into_boxed_slice(),
-            by_id,
+            all_ids,
+            variant_slots,
             hidden_callables,
             inherent_owners,
         })
@@ -340,7 +344,32 @@ impl TrustedSignatureEnvironment {
 
     #[must_use]
     pub fn declaration(&self, id: &ExternalDefId) -> Option<&TrustedDeclarationSignature> {
-        self.by_id.get(id).map(|&index| &self.declarations[index])
+        let index = self
+            .declarations
+            .binary_search_by(|decl| decl.id().cmp(id))
+            .ok()?;
+        Some(&self.declarations[index])
+    }
+
+    /// Includes nested declarations that do not have a module-level name.
+    pub(super) fn contains_id(&self, id: &ExternalDefId) -> bool {
+        self.all_ids.contains(id)
+    }
+
+    pub(crate) fn enum_variant(
+        &self,
+        owner: &ExternalDefId,
+        name: &NameKey,
+    ) -> Option<&TrustedEnumVariant> {
+        let slot = *self.variant_slots.get(owner)?.get(name)?;
+        let TrustedSignatureKind::Enum { variants, .. } = self
+            .declaration(owner)
+            .expect("indexed enum has a declaration")
+            .kind()
+        else {
+            unreachable!("only enum declarations admit variant slots")
+        };
+        Some(&variants[slot])
     }
 
     pub fn declarations(&self) -> impl ExactSizeIterator<Item = &TrustedDeclarationSignature> {
@@ -474,13 +503,13 @@ fn validate_enum_members(
     owner: &ExternalDefId,
     variants: &[TrustedEnumVariant],
     all_ids: &mut BTreeSet<ExternalDefId>,
-) -> Result<(), TrustedSignatureError> {
-    let mut names = BTreeSet::new();
-    for variant in variants {
+) -> Result<BTreeMap<NameKey, usize>, TrustedSignatureError> {
+    let mut slots = BTreeMap::new();
+    for (slot, variant) in variants.iter().enumerate() {
         if variant.name.is_bang()
             || !is_identifier_spelling(variant.name.text())
             || is_residual_constructor_name(variant.name.text())
-            || !names.insert(&variant.name)
+            || slots.insert(variant.name.clone(), slot).is_some()
         {
             return Err(TrustedSignatureError::InvalidEnumMember {
                 owner: owner.clone(),
@@ -512,7 +541,7 @@ fn validate_enum_members(
             }
         }
     }
-    Ok(())
+    Ok(slots)
 }
 
 fn validate_trusted_method_relations(

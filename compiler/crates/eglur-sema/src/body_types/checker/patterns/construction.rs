@@ -73,21 +73,13 @@ impl BodyChecker<'_, '_, '_> {
             }
             FactState::Unperformed => return Ok(Outcome::Unperformed),
         };
-        let signature = match self.signatures.declaration(&target) {
-            FactState::Known(signature) => signature,
-            FactState::Poisoned(poison) => return Ok(Outcome::Poisoned(poison.clone())),
-            FactState::Unperformed => return Ok(Outcome::Unperformed),
-            FactState::NotApplicable => {
-                return Err(BodyFlow::Internal(
-                    BodyTypingError::UnexpectedSignatureKind {
-                        target,
-                        expected: "pattern constructor target",
-                    },
-                ));
-            }
-        };
-        let kind = self.resolved_target_kind(&target, signature)?;
-        Ok(Outcome::Known((target, kind)))
+        self.with_constructor_signature(
+            source,
+            origin,
+            target,
+            "pattern constructor target",
+            |target, _, kind| (target, kind),
+        )
     }
 
     pub(super) fn pattern_constructor_contract(

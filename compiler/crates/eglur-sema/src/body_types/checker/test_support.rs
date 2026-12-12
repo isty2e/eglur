@@ -297,7 +297,7 @@ pub(super) fn with_phase_inputs(
             &imports,
             &sources,
             &Support,
-            Some(external),
+            Some(crate::ExternalNameInput::NamesOnly(external)),
             &mut diagnostics,
         )
         .unwrap(),

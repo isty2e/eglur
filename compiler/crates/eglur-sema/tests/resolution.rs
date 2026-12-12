@@ -6,9 +6,9 @@ use eglur_sema::{
     CanonicalTarget, CapabilityDemand, CompileCapability, CompileSupport, DeclarationCollection,
     DeclarationKind, DemandDisposition, ExternalDeclaration, ExternalDefId,
     ExternalNameEnvironment, FactState, ImportAnalysisUnit, ImportResolutionError, ModuleAddress,
-    NameKey, NameResolution, PhaseProduct, ResolutionKey, ResolveCapability, ResolvedImports,
-    ResolvedName, SemanticFact, SemanticSource, SourceInputError, TypecheckCapability,
-    collect_declarations, plan_imports, resolve_imports, resolve_names,
+    NameKey, NameResolution, NameResolutionError, PhaseProduct, ResolutionKey, ResolveCapability,
+    ResolvedImports, ResolvedName, SemanticFact, SemanticSource, SourceInputError,
+    TypecheckCapability, collect_declarations, plan_imports, resolve_imports, resolve_names,
 };
 use eglur_source::{FileId, LineIndex, SourceFile};
 use eglur_syntax::parse_validated;
@@ -145,6 +145,15 @@ fn analyze(
     support: &CapabilitySet,
     external: Option<&ExternalNameEnvironment>,
 ) -> Analysis {
+    try_analyze(files, units, support, external).unwrap()
+}
+
+fn try_analyze(
+    files: Vec<(&str, &str)>,
+    units: &[&[u32]],
+    support: &CapabilitySet,
+    external: Option<&ExternalNameEnvironment>,
+) -> Result<Analysis, NameResolutionError> {
     let prepared = prepare(files);
     let sources = semantic_sources(&prepared);
     let mut demands = Vec::new();
@@ -191,22 +200,21 @@ fn analyze(
         &imports,
         &sources,
         support,
-        external,
+        external.map(eglur_sema::ExternalNameInput::NamesOnly),
         &mut diagnostics,
-    )
-    .unwrap()
+    )?
     .into_parts();
     demands.extend(phase_demands);
     let PhaseProduct::Performed(names) = product else {
         panic!("name resolution always returns its partial fact table")
     };
-    Analysis {
+    Ok(Analysis {
         declarations,
         imports,
         names,
         diagnostics: diagnostics.finalize(None),
         demands,
-    }
+    })
 }
 
 fn empty_external() -> ExternalNameEnvironment {
@@ -1193,6 +1201,41 @@ fn external_callable_families_resolve_without_a_false_ambiguity() {
                         .all(|target| matches!(target, CanonicalTarget::External(_)))
         )
     }));
+}
+
+#[test]
+fn a_names_only_enum_has_no_negative_membership_evidence() {
+    let library = module(&["library"]);
+    let choice = ExternalDeclaration::new(
+        ExternalDefId::new("choice").unwrap(),
+        library.clone(),
+        NameKey::new("Choice", false).unwrap(),
+        DeclarationKind::Enum,
+    )
+    .unwrap();
+    let external = ExternalNameEnvironment::new([library], [choice], []).unwrap();
+    let files = vec![("main.eglur", "fn f() -> i64 = library::Choice::Missing\n")];
+    let capability = CompileCapability::Resolve(ResolveCapability::ResolveTrustedExternalNames);
+
+    let disabled = analyze(
+        files.clone(),
+        &[&[0]],
+        &CapabilitySet::resolver(false),
+        Some(&external),
+    );
+    assert!(codes(&disabled.diagnostics).is_empty());
+    assert!(
+        disabled
+            .demands
+            .iter()
+            .any(|demand| demand.capability() == capability
+                && demand.disposition() == DemandDisposition::Missing)
+    );
+
+    assert!(matches!(
+        try_analyze(files, &[&[0]], &CapabilitySet::resolver(true), Some(&external)),
+        Err(NameResolutionError::MissingCapabilityInput(missing)) if missing == capability
+    ));
 }
 
 #[test]

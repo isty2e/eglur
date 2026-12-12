@@ -117,11 +117,15 @@ including unary minus and fractional division. Diagnostics retain canonical
 operand types before promotion and suppress errors derived from poisoned operands.
 Constant initializers cannot execute general function calls.
 
-Source and catalog enums use the same canonical variant and payload declarations.
+Name resolution looks up variants on the enum that declares them, including
+through import aliases and public re-exports. For example, `Tri::True` resolves
+to a catalog declaration, while `Tri::Typo` reports `NAME_NOT_FOUND`. The body
+checker reports `typecheck.trusted_enum_variants` for constructors and patterns
+that use catalog variants. Execution of these variants is still unsupported.
+
 Bare match bindings are checked against the expected enum's variant names,
 including through type aliases and nested patterns. Catalog payloads also
-determine enum inhabitance. External variant construction and qualified external
-variant patterns remain unsupported.
+determine enum inhabitance.
 
 A match on a source enum can omit the wildcard when unguarded arms cover every
 possible variant. For a `Choice[T]` with variants `Value(T)` and `End`, a match
@@ -240,8 +244,7 @@ than a missing method. An embedding can supply admitted intrinsic inventories;
 this does not add runtime carriers or forward methods from their payload types.
 
 The supporting `Tri`, `Seq`, and `DomainError` declarations are available for
-type checking. External enum variant paths and their execution remain
-unsupported.
+type checking.
 
 Run the frozen corpus and all five probe groups with:
 

@@ -261,13 +261,13 @@ fn dependency_type_metadata_does_not_invent_method_inventory() {
 
 fn without_inventory(primitive: PrimitiveType) -> TrustedCatalog {
     let TrustedCatalog {
-        names,
-        signatures,
+        declarations,
         inhabitance,
         effects,
         language_items,
         runtime_hooks,
     } = TrustedCatalog::first_slice().unwrap();
+    let (names, signatures) = declarations.into_parts();
     let head = TrustedInherentOwnerHead::Primitive(primitive);
     let removed = signatures
         .inherent_owner(&head)
