@@ -370,6 +370,71 @@ fn match_result_keeps_referents_of_its_arm_bindings() {
 }
 
 #[test]
+fn copies_keep_their_roots_when_a_join_extends_the_original() {
+    let source = format!(
+        "{BUMP}{}",
+        r#"
+        fn f!(flag: Bool, target: &mut i64) -> Unit {
+            let mut x = 0
+            let mut y = 0
+            let mut alias = &mut x
+            if flag { alias = &mut y
+                yield () }
+            let saved = alias
+            bump!(alias)
+            if flag { alias = target
+                yield () }
+            match flag {
+                _ if { bump!(saved)
+                    bump!(alias)
+                    yield false } => (),
+                _ => () }
+        }
+    "#
+    );
+    assert_eq!(
+        match_errors(&source),
+        [("MATCH_GUARD_EFFECT".into(), "bump!(alias)".into())]
+    );
+}
+
+#[test]
+fn shared_aliases_follow_each_arms_escapes_and_their_join() {
+    let source = format!(
+        "{BUMP}{}",
+        r#"
+        fn f(flag: Bool) -> Unit {
+            let mut x = 0
+            let mut y = 0
+            let mut other = 0
+            let mut alias = &mut x
+            if flag { alias = &mut y
+                yield () }
+            let saved = alias
+            bump!(alias)
+            if flag {
+                let n = { yield y }
+                bump!(saved)
+                yield ()
+            } else {
+                let n = { yield other }
+                bump!(alias)
+                yield ()
+            }
+            *alias = 1
+        }
+    "#
+    );
+    assert_eq!(
+        match_errors(&source),
+        [
+            ("EFFECT_VIOLATION".into(), "bump!(saved)".into()),
+            ("EFFECT_VIOLATION".into(), "*alias = 1".into()),
+        ]
+    );
+}
+
+#[test]
 fn escaping_in_one_arm_affects_the_join_but_not_its_sibling() {
     let source = format!(
         "{BUMP}{}",

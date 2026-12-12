@@ -13,8 +13,8 @@ use crate::{
 };
 
 use super::EffectSummary;
-use super::body::{EffectBodyFact, EffectCall, EffectDispatch, EffectOperation};
-use super::inference::{EffectFacts, PathScope, classify_paths, transfer_call};
+use super::body::{EffectBodyFact, EffectCall, EffectDispatch, EffectOperation, PathScope};
+use super::inference::{EffectFacts, transfer_call};
 
 pub(super) fn authorize_effects(
     collection: &DeclarationCollection,
@@ -84,11 +84,9 @@ pub(super) fn authorize_effects(
 
 fn violates_purity(facts: &EffectFacts, operation: &EffectOperation) -> bool {
     match operation {
-        EffectOperation::Mutation(mutation) => {
-            classify_paths(std::slice::from_ref(mutation.path())) != PathScope::Local
-        }
+        EffectOperation::Mutation(mutation) => mutation.scope() != PathScope::Local,
         // No summary can discharge a bang call without a mutable path.
-        EffectOperation::Call(call) if call.is_bang() && call.mutable_paths().is_empty() => true,
+        EffectOperation::Call(call) if call.is_bang() && call.mutable_scope().is_none() => true,
         EffectOperation::Call(call) => {
             let Some(summary) = call_summary(facts, call) else {
                 return false;
@@ -97,7 +95,7 @@ fn violates_purity(facts: &EffectFacts, operation: &EffectOperation) -> bool {
                 !local_bang_exception(call, &summary)
             } else {
                 !matches!(
-                    transfer_call(&summary, call.mutable_paths()),
+                    transfer_call(&summary, call.mutable_scope()),
                     EffectSummary::Known(summary) if summary.is_pure()
                 )
             }
@@ -119,8 +117,7 @@ fn call_summary(facts: &EffectFacts, call: &EffectCall) -> Option<EffectSummary>
 
 fn local_bang_exception(call: &EffectCall, summary: &EffectSummary) -> bool {
     matches!(summary, EffectSummary::Known(known) if known.is_localizable_state_only())
-        && !call.mutable_paths().is_empty()
-        && classify_paths(call.mutable_paths()) == PathScope::Local
+        && call.mutable_scope() == Some(PathScope::Local)
 }
 
 fn record_violation(

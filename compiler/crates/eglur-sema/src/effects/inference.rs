@@ -16,7 +16,7 @@ use crate::{
 use super::authorization::authorize_effects;
 use super::body::{
     EffectBody, EffectBodyError, EffectBodyFact, EffectCall, EffectDispatch, EffectOperation,
-    MutablePath, MutableRoot, collect_effect_bodies,
+    PathScope, collect_effect_bodies,
 };
 use super::{
     EffectCategory, EffectSummary, KnownEffectSummary, StateScope, TrustedEffectEnvironment,
@@ -459,7 +459,7 @@ fn summarize_body(
     solved: &BTreeMap<CanonicalTarget, SolvedFact>,
 ) -> Result<SummaryOutcome, EffectAnalysisError> {
     summarize_contributions(body.operations().iter().map(|operation| match operation {
-        EffectOperation::Mutation(mutation) => Ok(mutation_summary(mutation.path())),
+        EffectOperation::Mutation(mutation) => Ok(mutation_summary(mutation.scope())),
         EffectOperation::Call(call) => summarize_call(call, component, current, solved),
     }))
 }
@@ -495,7 +495,7 @@ fn summarize_call(
     };
     Ok(match callee {
         SummaryOutcome::Known(summary) => {
-            SummaryOutcome::Known(transfer_call(&summary, call.mutable_paths()))
+            SummaryOutcome::Known(transfer_call(&summary, call.mutable_scope()))
         }
         blocked => blocked,
     })
@@ -515,8 +515,7 @@ fn summarize_contributions(
     Ok(SummaryOutcome::Known(summary))
 }
 
-fn mutation_summary(path: &MutablePath) -> SummaryOutcome {
-    let scope = classify_paths(std::slice::from_ref(path));
+fn mutation_summary(scope: PathScope) -> SummaryOutcome {
     SummaryOutcome::Known(match scope {
         PathScope::Local => EffectSummary::pure(),
         PathScope::Boundary => state_summary(StateScope::Localizable),
@@ -524,14 +523,14 @@ fn mutation_summary(path: &MutablePath) -> SummaryOutcome {
     })
 }
 
-pub(super) fn transfer_call(summary: &EffectSummary, paths: &[MutablePath]) -> EffectSummary {
+pub(super) fn transfer_call(summary: &EffectSummary, scope: Option<PathScope>) -> EffectSummary {
     let EffectSummary::Known(known) = summary else {
         return EffectSummary::Unknown;
     };
     if !known.contains(EffectCategory::State) || known.state_scope() == StateScope::Nonlocal {
         return summary.clone();
     }
-    match classify_paths(paths) {
+    match scope.unwrap_or(PathScope::Missing) {
         PathScope::Local => EffectSummary::Known(known.without_state()),
         PathScope::Boundary => EffectSummary::Known(
             KnownEffectSummary::new(known.categories().iter().copied(), StateScope::Localizable)
@@ -542,33 +541,6 @@ pub(super) fn transfer_call(summary: &EffectSummary, paths: &[MutablePath]) -> E
                 .expect("retaining STATE with nonlocal scope preserves summary validity"),
         ),
         PathScope::Missing => EffectSummary::Unknown,
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum PathScope {
-    Local,
-    Boundary,
-    Nonlocal,
-    Missing,
-}
-
-pub(super) fn classify_paths(paths: &[MutablePath]) -> PathScope {
-    if paths.is_empty() || paths.iter().any(|path| path.roots().is_empty()) {
-        return PathScope::Missing;
-    }
-    let mut has_boundary = false;
-    for root in paths.iter().flat_map(MutablePath::roots) {
-        match root {
-            MutableRoot::Local(_) => {}
-            MutableRoot::Boundary(_) => has_boundary = true,
-            MutableRoot::Nonlocal | MutableRoot::Unknown => return PathScope::Nonlocal,
-        }
-    }
-    if has_boundary {
-        PathScope::Boundary
-    } else {
-        PathScope::Local
     }
 }
 

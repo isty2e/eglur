@@ -1,18 +1,16 @@
-use std::rc::Rc;
-
 use super::*;
 use eglur_hir::{CallArgument, MatchArm};
 
 enum Branch<'hir> {
     Expression(ExprId),
-    MatchArm(&'hir MatchArm, Rc<BTreeSet<MutableRoot>>),
+    MatchArm(&'hir MatchArm, Roots),
     Unchanged,
 }
 
 enum Step<'hir> {
     Expression(ExprId),
     Statement(StmtId),
-    CaptureArgument(ExprId, usize),
+    CaptureArgument(ExprId),
     Call {
         key: ExpressionKey,
         origin: OriginId,
@@ -22,7 +20,7 @@ enum Step<'hir> {
     },
     Bind(PatternId, Option<ExprId>),
     AssignmentTarget(OriginId, ExprId, ExprId),
-    Assign(OriginId, ExprId, ExprId, BTreeSet<MutableRoot>),
+    Assign(OriginId, ExprId, ExprId, Roots),
     Escape(ExprId),
     Match(ExprId, &'hir [MatchArm]),
     EndGuard,
@@ -59,8 +57,8 @@ impl BodyCollector<'_> {
                 Step::RestoreRejectedMatch(previous) => rejected_match = previous,
                 Step::EndGuard => in_guard = false,
                 Step::Statement(id) => self.schedule_statement(id, &mut pending)?,
-                Step::CaptureArgument(id, slot) => {
-                    captured.push((slot, self.capture_roots(id, state)?));
+                Step::CaptureArgument(id) => {
+                    captured.push(self.capture_roots(id, state)?);
                 }
                 Step::Call {
                     key,
@@ -69,18 +67,16 @@ impl BodyCollector<'_> {
                     checked,
                     start,
                 } => {
-                    // Nested calls drain only their own operands. Publish in parameter order.
-                    captured[start..].sort_unstable_by_key(|(slot, _)| *slot);
-                    let paths = captured
+                    // Later operands can expose a captured place, but cannot retarget it.
+                    let scope = captured
                         .drain(start..)
-                        .map(|(_, roots)| MutablePath::at_use(roots, state));
-                    self.record_call(key, target, checked, site(origin), paths)?;
+                        .map(|roots| state.scope_at_use(&roots))
+                        .reduce(PathScope::join);
+                    self.record_call(key, target, checked, site(origin), scope)?;
                 }
                 Step::Bind(pattern, initializer) => {
-                    let roots = initializer.map_or_else(
-                        || Ok(BTreeSet::new()),
-                        |id| self.expression_roots(id, state),
-                    )?;
+                    let roots = initializer
+                        .map_or_else(|| Ok(Roots::default()), |id| self.capture_roots(id, state))?;
                     self.bind_aliases(pattern, &roots, state)?;
                 }
                 Step::AssignmentTarget(origin, target, value) => {
@@ -90,17 +86,16 @@ impl BodyCollector<'_> {
                     pending.push(Step::Expression(value));
                 }
                 Step::Assign(origin, target, value, roots) => {
-                    let path = MutablePath::at_use(roots, state);
-                    self.finish_assignment(site(origin), target, value, path, state)?;
+                    let scope = state.scope_at_use(&roots);
+                    self.finish_assignment(site(origin), target, value, scope, state)?;
                 }
-                Step::Escape(id) => state.mark_escaping(self.expression_roots(id, state)?),
+                Step::Escape(id) => state.mark_escaping(&self.capture_roots(id, state)?),
                 Step::Match(scrutinee, arms) => {
-                    let roots = self.expression_roots(scrutinee, state)?;
+                    let roots = self.capture_roots(scrutinee, state)?;
                     if !arms.is_empty() {
-                        let roots = Rc::new(roots);
                         pending.push(Step::Fork(
                             arms.iter()
-                                .map(|arm| Branch::MatchArm(arm, Rc::clone(&roots)))
+                                .map(|arm| Branch::MatchArm(arm, roots.clone()))
                                 .collect(),
                         ));
                     }
@@ -359,7 +354,7 @@ impl BodyCollector<'_> {
                         ..
                     })
                 ) {
-                    pending.push(Step::CaptureArgument(argument.expression(), slot));
+                    pending.push(Step::CaptureArgument(argument.expression()));
                 }
                 pending.push(Step::Expression(argument.expression()));
             }
@@ -436,7 +431,7 @@ impl BodyCollector<'_> {
         &self,
         target: ExprId,
         state: &FlowState,
-    ) -> Result<Option<BTreeSet<MutableRoot>>, EffectBodyError> {
+    ) -> Result<Option<Roots>, EffectBodyError> {
         let target_expression = self
             .body
             .expression(target)
@@ -460,19 +455,13 @@ impl BodyCollector<'_> {
         site: EffectSite,
         target: ExprId,
         value: ExprId,
-        path: MutablePath,
+        scope: PathScope,
         state: &mut FlowState,
     ) -> Result<(), EffectBodyError> {
-        let escapes = path.roots().iter().any(|root| {
-            matches!(
-                root,
-                MutableRoot::Boundary(_) | MutableRoot::Nonlocal | MutableRoot::Unknown
-            )
-        });
         self.operations
-            .push(EffectOperation::Mutation(EffectMutation { site, path }));
-        if escapes {
-            state.mark_escaping(self.expression_roots(value, state)?);
+            .push(EffectOperation::Mutation(EffectMutation { site, scope }));
+        if matches!(scope, PathScope::Boundary | PathScope::Nonlocal) {
+            state.mark_escaping(&self.capture_roots(value, state)?);
         }
         self.update_reference_alias(target, value, state)
     }

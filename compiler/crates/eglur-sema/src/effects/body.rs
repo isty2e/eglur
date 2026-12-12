@@ -1,7 +1,9 @@
 mod flow;
+mod roots;
 mod traversal;
 
 use flow::FlowState;
+use roots::{MutableRoot, Roots};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -22,33 +24,22 @@ use crate::{
     SemanticSource, TraitEvidence, TypeKind, TypeStoreError,
 };
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) enum MutableRoot {
-    Local(LocalBindingId),
-    Boundary(LocalBindingId),
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PathScope {
+    Local,
+    Boundary,
     Nonlocal,
-    Unknown,
+    Missing,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct MutablePath {
-    roots: Box<[MutableRoot]>,
-}
-
-impl MutablePath {
-    fn at_use(roots: BTreeSet<MutableRoot>, state: &FlowState) -> Self {
-        // Later operands can expose a captured place, but cannot retarget it.
-        Self {
-            roots: state
-                .account_for_escape(roots)
-                .into_iter()
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
+impl PathScope {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Missing, _) | (_, Self::Missing) => Self::Missing,
+            (Self::Nonlocal, _) | (_, Self::Nonlocal) => Self::Nonlocal,
+            (Self::Boundary, _) | (_, Self::Boundary) => Self::Boundary,
+            (Self::Local, Self::Local) => Self::Local,
         }
-    }
-
-    pub(super) fn roots(&self) -> &[MutableRoot] {
-        &self.roots
     }
 }
 
@@ -72,7 +63,8 @@ pub(super) struct EffectCall {
     site: EffectSite,
     dispatch: EffectDispatch,
     bang: bool,
-    mutable_paths: Box<[MutablePath]>,
+    // None means no mutable operand; Some(Missing) means a path lacked roots.
+    mutable_scope: Option<PathScope>,
 }
 
 impl EffectCall {
@@ -84,20 +76,20 @@ impl EffectCall {
         self.bang
     }
 
-    pub(super) fn mutable_paths(&self) -> &[MutablePath] {
-        &self.mutable_paths
+    pub(super) const fn mutable_scope(&self) -> Option<PathScope> {
+        self.mutable_scope
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct EffectMutation {
     site: EffectSite,
-    path: MutablePath,
+    scope: PathScope,
 }
 
 impl EffectMutation {
-    pub(super) const fn path(&self) -> &MutablePath {
-        &self.path
+    pub(super) const fn scope(&self) -> PathScope {
+        self.scope
     }
 }
 
@@ -379,7 +371,7 @@ impl<'analysis> BodyCollector<'analysis> {
         target: &InvocationTarget,
         checked: &CheckedInvocation,
         site: EffectSite,
-        mutable_paths: impl Iterator<Item = MutablePath>,
+        mutable_scope: Option<PathScope>,
     ) -> Result<(), EffectBodyError> {
         let (dispatch, bang) = match target {
             InvocationTarget::TensorConstructor {
@@ -435,7 +427,7 @@ impl<'analysis> BodyCollector<'analysis> {
             site,
             dispatch,
             bang,
-            mutable_paths: mutable_paths.collect(),
+            mutable_scope,
         }));
         Ok(())
     }
@@ -463,7 +455,7 @@ impl<'analysis> BodyCollector<'analysis> {
     fn bind_aliases(
         &self,
         pattern: PatternId,
-        initializer_roots: &BTreeSet<MutableRoot>,
+        initializer_roots: &Roots,
         state: &mut FlowState,
     ) -> Result<(), EffectBodyError> {
         let view = self.names.body_bindings(self.module, pattern.body());
@@ -482,12 +474,7 @@ impl<'analysis> BodyCollector<'analysis> {
                 continue;
             }
             if self.binding_is_reference(binding)? {
-                let roots = if initializer_roots.is_empty() {
-                    BTreeSet::from([MutableRoot::Unknown])
-                } else {
-                    initializer_roots.clone()
-                };
-                state.rebind(binding, roots);
+                state.rebind(binding, initializer_roots.clone().or_unknown());
             }
         }
         Ok(())
@@ -509,15 +496,8 @@ impl<'analysis> BodyCollector<'analysis> {
             return Ok(());
         };
         if self.binding_is_reference(*binding)? {
-            let roots = self.expression_roots(value, state)?;
-            state.rebind(
-                *binding,
-                if roots.is_empty() {
-                    BTreeSet::from([MutableRoot::Unknown])
-                } else {
-                    roots
-                },
-            );
+            let roots = self.capture_roots(value, state)?;
+            state.rebind(*binding, roots.or_unknown());
         }
         Ok(())
     }
@@ -536,32 +516,24 @@ impl<'analysis> BodyCollector<'analysis> {
         &self,
         target: ExprId,
         state: &FlowState,
-    ) -> Result<BTreeSet<MutableRoot>, EffectBodyError> {
+    ) -> Result<Roots, EffectBodyError> {
         let key = ExpressionKey::new(self.module, target);
         if let FactState::Known(typed) = self.body_types.expression(key)
             && let Some(crate::TypedPlaceKind::Local(binding)) =
                 typed.place().map(crate::TypedPlace::kind)
         {
-            return Ok(BTreeSet::from([MutableRoot::Local(*binding)]));
+            return Ok(Roots::single(MutableRoot::Local(*binding)));
         }
         self.capture_roots(target, state)
-    }
-
-    fn expression_roots(
-        &self,
-        expression: ExprId,
-        state: &FlowState,
-    ) -> Result<BTreeSet<MutableRoot>, EffectBodyError> {
-        Ok(state.account_for_escape(self.capture_roots(expression, state)?))
     }
 
     fn capture_roots(
         &self,
         expression: ExprId,
         state: &FlowState,
-    ) -> Result<BTreeSet<MutableRoot>, EffectBodyError> {
+    ) -> Result<Roots, EffectBodyError> {
         let mut pending = vec![expression];
-        let mut roots = BTreeSet::new();
+        let mut roots = Roots::default();
         while let Some(id) = pending.pop() {
             let key = ExpressionKey::new(self.module, id);
             if let FactState::Known(typed) = self.body_types.expression(key)
@@ -572,7 +544,7 @@ impl<'analysis> BodyCollector<'analysis> {
                         if self.boundary_parameters.contains(binding) {
                             roots.insert(MutableRoot::Boundary(*binding));
                         } else if let Some(aliases) = state.alias_roots(*binding) {
-                            roots.extend(aliases.iter().cloned());
+                            roots.extend(aliases);
                         } else {
                             roots.insert(MutableRoot::Local(*binding));
                         }
