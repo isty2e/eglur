@@ -165,6 +165,7 @@ pub struct CallableSignature {
     pub(super) id: CallableSignatureId,
     pub(super) declaration: CanonicalTarget,
     pub(super) bang: bool,
+    pub(super) is_extern: bool,
     pub(super) generic_parameters: Box<[GenericParameterId]>,
     pub(super) parameters: Box<[CallableParameter]>,
     pub(super) result: TypeId,
@@ -188,6 +189,10 @@ impl CallableSignature {
         self.bang
     }
 
+    pub(crate) const fn is_extern(&self) -> bool {
+        self.is_extern
+    }
+
     #[must_use]
     pub fn generic_parameters(&self) -> &[GenericParameterId] {
         &self.generic_parameters
@@ -208,6 +213,7 @@ impl CallableSignature {
         &self.requirements
     }
 
+    /// Source arena for parameter patterns, even when the declaration has no implementation.
     #[must_use]
     pub const fn body(&self) -> Option<BodyId> {
         self.body
@@ -238,6 +244,7 @@ impl CallableSignature {
             id: self.id,
             declaration: self.declaration.clone(),
             bang: self.bang,
+            is_extern: self.is_extern,
             generic_parameters: generic_parameters
                 .into_iter()
                 .collect::<Vec<_>>()

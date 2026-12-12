@@ -497,6 +497,14 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 .callable(signature)
                 .cloned()
                 .ok_or(BodyTypingError::UnknownCallable(signature))?;
+            if callable.is_extern() {
+                return Ok(self.unsupported(
+                    TypecheckCapability::CheckUnsafeExpressions,
+                    source,
+                    origin,
+                ));
+            }
+
             candidates.push(callable.clone());
             if callable.is_bang() {
                 continue;

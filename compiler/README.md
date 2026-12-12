@@ -117,6 +117,11 @@ including unary minus and fractional division. Diagnostics retain canonical
 operand types before promotion and suppress errors derived from poisoned operands.
 Constant initializers cannot execute general function calls.
 
+The core profile checks `extern` signatures. An unused declaration needs no
+function body. Calling an `extern` function, using it as a function value, or
+entering an `unsafe` block still reports `Unsupported` with the missing
+`typecheck.unsafe_expressions` capability.
+
 Name resolution looks up variants on the enum that declares them, including
 through import aliases and public re-exports. For example, `Tri::True` resolves
 to a catalog declaration, while `Tri::Typo` reports `NAME_NOT_FOUND`. The body

@@ -1,8 +1,12 @@
 use eglur_driver::{
     CompileAttempt, CompileAttemptError, CompileDisposition, CompilerSession, FileSetRequest,
     ProgramMode, SessionOptions, SupportProfile, SupportProfileId, SupportSchemaVersion, ToolLimit,
+    TrustedCatalog,
 };
-use eglur_sema::{CompileCapability, ResolveCapability, TypecheckCapability};
+use eglur_sema::{
+    CompileCapability, DeclarationKind, DeclarationSignature, EffectSummary, FactState,
+    PhaseProduct, ResolveCapability, TypecheckCapability,
+};
 use serde_json::Value;
 
 fn full_profile() -> SupportProfile {
@@ -151,6 +155,145 @@ fn development_projection_retains_profile_and_phase_observations() {
     ] {
         assert!(ToolLimit::new(invalid).is_none(), "accepted {invalid:?}");
     }
+}
+
+#[test]
+fn unused_extern_has_a_signature_but_no_body_to_check() {
+    let source = concat!(
+        "extern \"C\" fn c_flag(value: Bool) -> Bool\n",
+        "fn run(c_flag: Fn(Bool) -> Bool) -> Bool = c_flag(true)\n",
+        "fn main!() -> Unit = ()\n",
+    );
+    let result = attempt(source, &full_profile(), None);
+    let CompileAttempt::Succeeded(success) = &result else {
+        panic!("{}", result.render_human());
+    };
+    let resolution = success.checked_program().resolution();
+    let id = resolution
+        .declarations()
+        .modules()
+        .flat_map(|module| module.declarations())
+        .find(|declaration| declaration.kind() == DeclarationKind::ExternFunction)
+        .unwrap()
+        .id();
+    assert!(matches!(
+        resolution.signatures().source_declaration(id),
+        FactState::Known(DeclarationSignature::Callable(_))
+    ));
+    assert!(matches!(
+        resolution.body_types().body(id),
+        FactState::NotApplicable
+    ));
+    let PhaseProduct::Performed(effects) = resolution.effect_facts() else {
+        panic!("missing effect analysis");
+    };
+    assert!(matches!(
+        effects.source_summary(id),
+        FactState::Known(EffectSummary::Unknown)
+    ));
+}
+
+#[test]
+fn unused_extern_does_not_mask_source_errors() {
+    for (source, expected) in [
+        (
+            "extern \"system\" fn bad() -> Unit",
+            "EXTERN_ABI_UNSUPPORTED",
+        ),
+        (
+            "pub extern \"C\" fn bad() -> Unit",
+            "EXTERN_VISIBILITY_FORBIDDEN",
+        ),
+        (
+            "extern \"C\" fn bad(x: Unit) -> Unit",
+            "EXTERN_SIGNATURE_UNSUPPORTED",
+        ),
+        (
+            "extern \"C\" fn ok() -> Unit\nfn wrong() -> Bool = 1",
+            "RETURN_TYPE_MISMATCH",
+        ),
+    ] {
+        let source = format!("{source}\nfn main!() -> Unit = ()\n");
+        let result = attempt(&source, &full_profile(), None);
+        let CompileAttempt::Rejected(rejected) = &result else {
+            panic!("{source}: {}", result.render_human());
+        };
+        assert_eq!(
+            rejected.errors().first_error().code().as_str(),
+            expected,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn extern_operations_cannot_be_checked_as_ordinary_calls_or_values() {
+    for expression in [
+        "foreign()",
+        "(foreign)()",
+        "accept(foreign)",
+        "unsafe { foreign() }",
+    ] {
+        let source = format!(
+            "extern \"C\" fn foreign() -> Unit\n\
+             fn accept(f: Fn() -> Unit) -> Unit = ()\n\
+             fn main!() -> Unit = {expression}\n"
+        );
+        let result = attempt(&source, &full_profile(), None);
+        let CompileAttempt::Unsupported(unsupported) = &result else {
+            panic!("{expression}: {}", result.render_human());
+        };
+        assert!(
+            unsupported
+                .trace()
+                .trace()
+                .missing()
+                .map(|entry| entry.capability())
+                .eq([CompileCapability::Typecheck(
+                    TypecheckCapability::CheckUnsafeExpressions
+                )]),
+            "{expression}: {}",
+            result.render_human()
+        );
+        assert!(
+            unsupported.diagnostics().diagnostics().is_empty(),
+            "{expression}: {}",
+            result.render_human()
+        );
+    }
+}
+
+#[test]
+fn extern_refusal_preserves_independent_diagnostics() {
+    let source = concat!(
+        "fn main!() -> Unit = foreign()\n",
+        "extern \"C\" fn foreign() -> Unit\n",
+        "fn typo() -> Unit = missing\n",
+    );
+    let mut session = CompilerSession::build(
+        FileSetRequest::single("main.eglur", source.as_bytes().to_vec()).unwrap(),
+        SessionOptions::default(),
+    )
+    .unwrap();
+    session
+        .resolve_for(
+            ProgramMode::Executable,
+            &SupportProfile::semantic_core_v1(),
+            Some(&TrustedCatalog::first_slice().unwrap()),
+        )
+        .unwrap();
+    let result = CompileAttempt::finalize(session.seal(None).unwrap(), None).unwrap();
+    let CompileAttempt::Unsupported(unsupported) = &result else {
+        panic!("{}", result.render_human());
+    };
+    assert!(
+        unsupported
+            .diagnostics()
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| diagnostic.code().as_str())
+            .eq(["NAME_NOT_FOUND"])
+    );
 }
 
 #[test]

@@ -632,7 +632,8 @@ impl<'input, 'hir> SignatureResolver<'input, 'hir> {
         let parameters = declaration.parameters();
         let return_type = declaration.return_type();
         let body = declaration.body();
-        let (parameter_position, result_position) = declaration.type_positions();
+        let is_extern = matches!(declaration, SourceCallable::Extern(_));
+        let (parameter_position, result_position) = TypePosition::callable_boundaries(is_extern);
         let body_hir = hir.body(body);
         let mut resolved_parameters = Vec::with_capacity(parameters.len());
         let mut parameter_poison = PoisonAccumulator::new();
@@ -866,6 +867,7 @@ impl<'input, 'hir> SignatureResolver<'input, 'hir> {
             id,
             declaration: CanonicalTarget::Source(declaration_id),
             bang: name.is_bang(),
+            is_extern,
             generic_parameters: self.direct_generic_ids(declaration_id),
             parameters: resolved_parameters.into_boxed_slice(),
             result,

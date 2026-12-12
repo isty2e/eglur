@@ -1254,6 +1254,69 @@ mod tests {
     }
 
     #[test]
+    fn catalog_call_support_depends_on_declaration_kind() {
+        use crate::{CompilerSession, FileSetRequest, SessionOptions, SupportProfile};
+        use eglur_sema::{CompileCapability, TypecheckCapability};
+
+        for kind in [DeclarationKind::Function, DeclarationKind::ExternFunction] {
+            let id = external_id("fixture::sample");
+            let owner = module(["std", "prelude"]);
+            let names = ExternalNameEnvironment::partial_standard_library(
+                [owner.clone()],
+                [declaration(id.clone(), owner, "sample", false, kind).unwrap()],
+                [],
+            )
+            .unwrap();
+            let signature = TrustedDeclarationSignature::new(
+                id.clone(),
+                TrustedSignatureKind::Callable {
+                    bang: false,
+                    generic_parameters: Box::new([]),
+                    parameters: Box::new([]),
+                    result: TrustedTypeExpr::Primitive(PrimitiveType::Unit),
+                    requirements: Box::new([]),
+                },
+            );
+            let catalog = TrustedCatalog::new(
+                names,
+                TrustedSignatureEnvironment::new([signature]).unwrap(),
+                TrustedInhabitanceEnvironment::new([]).unwrap(),
+                TrustedEffectEnvironment::new([TrustedEffectSummary::new(
+                    id,
+                    EffectSummary::Unknown,
+                )])
+                .unwrap(),
+                [],
+            )
+            .unwrap();
+
+            let source = b"import std::prelude::sample\nfn main!() -> Unit = sample()\n";
+            let mut session = CompilerSession::build(
+                FileSetRequest::single("main.eglur", source.to_vec()).unwrap(),
+                SessionOptions::default(),
+            )
+            .unwrap();
+            let analysis = session
+                .resolve(&SupportProfile::semantic_core_v1(), Some(&catalog))
+                .unwrap();
+            let missing = analysis
+                .trace()
+                .missing()
+                .map(|entry| entry.capability())
+                .collect::<Vec<_>>();
+            let expected = (kind == DeclarationKind::ExternFunction).then_some(
+                CompileCapability::Typecheck(TypecheckCapability::CheckUnsafeExpressions),
+            );
+            let diagnostics = session.into_diagnostics(None);
+            assert!(
+                diagnostics.diagnostics().is_empty(),
+                "{kind:?}: {diagnostics:?}"
+            );
+            assert_eq!(missing, expected.as_slice(), "{kind:?}");
+        }
+    }
+
+    #[test]
     fn aggregate_rejects_cross_table_drift_and_missing_prerequisites() {
         let id = external_id("std::prelude::sample");
         let prelude = module(["std", "prelude"]);
