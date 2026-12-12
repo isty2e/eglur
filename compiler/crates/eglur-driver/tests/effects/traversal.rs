@@ -5,6 +5,9 @@ use eglur_sema::{EffectCategory, FactState, StateScope};
 const BUMP: &str = "fn bump!(value: &mut i64) -> Unit { *value = 2\nyield () }\n";
 const SET: &str = "fn set!(x: &mut i64, value: i64) -> Unit { *x = value }\n";
 
+#[path = "ordered_guards.rs"]
+mod ordered_guards;
+
 fn match_errors(source: &str) -> Vec<(String, String)> {
     let catalog = TrustedCatalog::first_slice().unwrap();
     let mut session = single(source);

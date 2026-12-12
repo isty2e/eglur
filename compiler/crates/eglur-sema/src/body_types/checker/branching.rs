@@ -107,6 +107,7 @@ pub(super) struct MatchFrame {
     strings: MatchStrings,
     search: Option<ArmSearch>,
     tuple_columns: search::TupleColumns,
+    partition: Option<search::MatchPartition>,
     entries: Vec<MatchArmControl>,
     poison: PendingPoison,
     unperformed: bool,
@@ -143,6 +144,9 @@ impl MatchFrame {
         refinement: search::TupleRefinement,
     ) -> Option<search::CheckedMatchPatterns> {
         let search = self.search.take()?;
+        if let Some(partition) = self.partition.take() {
+            partition.finish(search.head_count(), &mut self.entries);
+        }
         let missing = search.missing_entry_proof();
         let mut checked = search.finish(refinement)?;
         if self.results.has_alternative() && matches!(checked.coverage, Coverage::Exhaustive) {
@@ -433,6 +437,12 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             entries: Vec::with_capacity(expression.arms.len()),
             search: None,
             tuple_columns: search::TupleColumns::default(),
+            // Only a failed guard carries changes into another arm.
+            partition: expression
+                .arms
+                .iter()
+                .any(|arm| arm.guard.is_some())
+                .then(search::MatchPartition::default),
             expression,
             request,
             next_arm: 0,
@@ -633,6 +643,9 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 }
                 let (pattern, row, required_tuples) =
                     pattern.for_search(&mut frame.strings, context.source.file(), use_nested)?;
+                if let Some(partition) = &mut frame.partition {
+                    partition.observe(frame.next_arm, &pattern);
+                }
                 self.install_match_bindings(module, arm.pattern)?;
                 let refine_guard = arm.guard.is_some()
                     && self.recorder.supports(CompileCapability::Typecheck(
@@ -669,6 +682,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             entry,
             constructors,
             carrier: None,
+            test: MatchTest::OPAQUE,
         });
         if let Some(guard) = &arm.guard {
             let bool_ty = self.primitive(PrimitiveType::Bool)?;

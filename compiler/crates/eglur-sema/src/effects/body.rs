@@ -1,5 +1,7 @@
 mod flow;
 mod roots;
+mod routes;
+mod search;
 mod traversal;
 
 use flow::FlowState;
@@ -474,7 +476,7 @@ impl<'analysis> BodyCollector<'analysis> {
                 continue;
             }
             if self.binding_is_reference(binding)? {
-                state.rebind(binding, initializer_roots.clone().or_unknown());
+                state.rebind(binding, *initializer_roots);
             }
         }
         Ok(())
@@ -497,7 +499,7 @@ impl<'analysis> BodyCollector<'analysis> {
         };
         if self.binding_is_reference(*binding)? {
             let roots = self.capture_roots(value, state)?;
-            state.rebind(*binding, roots.or_unknown());
+            state.rebind(*binding, roots);
         }
         Ok(())
     }
@@ -515,14 +517,14 @@ impl<'analysis> BodyCollector<'analysis> {
     fn assignment_roots(
         &self,
         target: ExprId,
-        state: &FlowState,
+        state: &mut FlowState,
     ) -> Result<Roots, EffectBodyError> {
         let key = ExpressionKey::new(self.module, target);
         if let FactState::Known(typed) = self.body_types.expression(key)
             && let Some(crate::TypedPlaceKind::Local(binding)) =
                 typed.place().map(crate::TypedPlace::kind)
         {
-            return Ok(Roots::single(MutableRoot::Local(*binding)));
+            return Ok(state.maps.single(MutableRoot::Local(*binding)));
         }
         self.capture_roots(target, state)
     }
@@ -530,24 +532,29 @@ impl<'analysis> BodyCollector<'analysis> {
     fn capture_roots(
         &self,
         expression: ExprId,
-        state: &FlowState,
+        state: &mut FlowState,
     ) -> Result<Roots, EffectBodyError> {
         let mut pending = vec![expression];
         let mut roots = Roots::default();
         while let Some(id) = pending.pop() {
+            if let Some(captured) = state.result(id) {
+                roots = state.maps.union(roots, captured);
+                continue;
+            }
             let key = ExpressionKey::new(self.module, id);
             if let FactState::Known(typed) = self.body_types.expression(key)
                 && let Some(place) = typed.place()
             {
                 match place.kind() {
                     crate::TypedPlaceKind::Local(binding) => {
-                        if self.boundary_parameters.contains(binding) {
-                            roots.insert(MutableRoot::Boundary(*binding));
+                        let value = if self.boundary_parameters.contains(binding) {
+                            state.maps.single(MutableRoot::Boundary(*binding))
                         } else if let Some(aliases) = state.alias_roots(*binding) {
-                            roots.extend(aliases);
+                            aliases
                         } else {
-                            roots.insert(MutableRoot::Local(*binding));
-                        }
+                            state.maps.single(MutableRoot::Local(*binding))
+                        };
+                        roots = state.maps.union(roots, value);
                     }
                     crate::TypedPlaceKind::StoredField { receiver, .. }
                     | crate::TypedPlaceKind::TupleElement { receiver, .. } => {
@@ -601,21 +608,6 @@ impl<'analysis> BodyCollector<'analysis> {
                         pending.extend(fields.iter().rev().map(|field| field.value))
                     }
                 },
-                ExprKind::If(value) => {
-                    pending.extend(
-                        [value.then_branch]
-                            .into_iter()
-                            .chain(
-                                [value.else_branch, value.unknown_branch]
-                                    .into_iter()
-                                    .flatten(),
-                            )
-                            .rev(),
-                    );
-                }
-                ExprKind::Match(value) => {
-                    pending.extend(value.arms.iter().rev().map(|arm| arm.value))
-                }
                 _ => {
                     if let FactState::Known(typed) = self.body_types.expression(key)
                         && matches!(
@@ -623,7 +615,8 @@ impl<'analysis> BodyCollector<'analysis> {
                             Ok(TypeKind::Reference { .. })
                         )
                     {
-                        roots.insert(MutableRoot::Unknown);
+                        let unknown = state.maps.single(MutableRoot::Unknown);
+                        roots = state.maps.union(roots, unknown);
                     }
                 }
             }

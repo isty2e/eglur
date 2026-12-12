@@ -1,9 +1,11 @@
 use super::*;
 
 mod nested_residual;
+mod partition;
 mod tuple_fields;
 use nested_residual::NestedResidualCoverage;
 pub(in super::super) use nested_residual::ResidualBranch;
+pub(super) use partition::MatchPartition;
 pub(super) use tuple_fields::{TupleColumns, TupleRefinement};
 
 // Two outer constructors, each with at most two inner constructors.
@@ -617,6 +619,20 @@ pub(in super::super) struct ArmSearch {
 }
 
 impl ArmSearch {
+    pub(super) fn head_count(&self) -> Option<usize> {
+        match &self.coverage {
+            SearchCoverage::Flat(MatchDomain::Source(domain), _) => Some(domain.possible()),
+            SearchCoverage::Flat(MatchDomain::Intrinsic { heads, .. }, _) => Some(
+                heads
+                    .iter()
+                    .filter(|&&h| h != Possibility::Impossible)
+                    .count(),
+            ),
+            SearchCoverage::Nested(nested) => Some(nested.head_count()),
+            SearchCoverage::Flat(MatchDomain::Literal | MatchDomain::Open, _) => None,
+        }
+    }
+
     pub(in super::super) fn has_open_domain(&self) -> bool {
         matches!(self.coverage, SearchCoverage::Flat(MatchDomain::Open, _))
     }

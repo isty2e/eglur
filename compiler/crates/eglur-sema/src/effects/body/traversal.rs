@@ -1,10 +1,20 @@
+use super::search::{Arm, Search};
 use super::*;
-use eglur_hir::{CallArgument, MatchArm};
+use eglur_hir::{CallArgument, MatchExpr};
 
-enum Branch<'hir> {
+#[derive(Clone, Copy)]
+enum Branch {
     Expression(ExprId),
-    MatchArm(&'hir MatchArm, Roots),
     Unchanged,
+}
+
+struct MatchFrame<'hir> {
+    owner: ExprId,
+    expression: &'hir MatchExpr,
+    controls: &'hir [crate::body_types::MatchArmControl],
+    next: usize,
+    subject: Roots,
+    search: Search,
 }
 
 enum Step<'hir> {
@@ -22,12 +32,15 @@ enum Step<'hir> {
     AssignmentTarget(OriginId, ExprId, ExprId),
     Assign(OriginId, ExprId, ExprId, Roots),
     Escape(ExprId),
-    Match(ExprId, &'hir [MatchArm]),
+    Match(ExprId, &'hir MatchExpr),
+    NextArm(Box<MatchFrame<'hir>>),
+    BeginValue,
+    FinishValue(Box<MatchFrame<'hir>>, Arm),
     EndGuard,
     RestoreRejectedMatch(Option<ExprId>),
-    Fork(Vec<Branch<'hir>>),
-    StartBranch(Branch<'hir>),
-    FinishBranch,
+    Fork(Option<ExprId>, Vec<Branch>),
+    StartBranch(Branch),
+    FinishBranch(Option<ExprId>, Branch),
     Join,
 }
 
@@ -70,7 +83,7 @@ impl BodyCollector<'_> {
                     // Later operands can expose a captured place, but cannot retarget it.
                     let scope = captured
                         .drain(start..)
-                        .map(|roots| state.scope_at_use(&roots))
+                        .map(|roots| state.scope_at_use(roots))
                         .reduce(PathScope::join);
                     self.record_call(key, target, checked, site(origin), scope)?;
                 }
@@ -86,48 +99,108 @@ impl BodyCollector<'_> {
                     pending.push(Step::Expression(value));
                 }
                 Step::Assign(origin, target, value, roots) => {
-                    let scope = state.scope_at_use(&roots);
-                    self.finish_assignment(site(origin), target, value, scope, state)?;
+                    self.finish_assignment(site(origin), target, value, roots, state)?;
                 }
-                Step::Escape(id) => state.mark_escaping(&self.capture_roots(id, state)?),
-                Step::Match(scrutinee, arms) => {
-                    let roots = self.capture_roots(scrutinee, state)?;
-                    if !arms.is_empty() {
-                        pending.push(Step::Fork(
-                            arms.iter()
-                                .map(|arm| Branch::MatchArm(arm, roots.clone()))
-                                .collect(),
-                        ));
+                Step::Escape(id) => {
+                    let roots = self.capture_roots(id, state)?;
+                    state.mark_escaping(roots);
+                }
+                Step::Match(owner, expression) => {
+                    if expression.arms.is_empty() {
+                        continue;
+                    }
+                    let subject = self.capture_roots(expression.scrutinee, state)?;
+                    let controls = self
+                        .body_types
+                        .match_tests(ExpressionKey::new(self.module, owner));
+                    if controls.is_none() && self.rejected.is_none() {
+                        self.block_on_unperformed();
+                    }
+                    let controls = controls.unwrap_or_default();
+                    let search = Search::begin(state, controls);
+                    pending.push(Step::NextArm(Box::new(MatchFrame {
+                        owner,
+                        expression,
+                        controls,
+                        subject,
+                        next: 0,
+                        search,
+                    })));
+                }
+                Step::NextArm(mut frame) => {
+                    let Some(arm) = frame.expression.arms.get(frame.next) else {
+                        let result = frame.search.finish(state);
+                        state.record_result(frame.owner, result);
+                        continue;
+                    };
+                    let control = frame.controls.get(frame.next).copied();
+                    let falls_through = arm
+                        .guard
+                        .as_ref()
+                        .is_some_and(|g| self.continues(g.condition));
+                    let selected = frame.search.enter(state, control, falls_through);
+                    self.bind_aliases(arm.pattern, &frame.subject, state)?;
+                    pending.push(Step::FinishValue(frame, selected));
+                    pending.push(Step::Expression(arm.value));
+                    pending.push(Step::BeginValue);
+                    if let Some(guard) = &arm.guard {
+                        if !in_guard {
+                            in_guard = true;
+                            pending.push(Step::EndGuard);
+                        }
+                        pending.push(Step::Expression(guard.condition));
                     }
                 }
-                Step::Fork(branches) => {
-                    state.begin_fork(branches.len());
+                Step::BeginValue => state.checkpoint(),
+                Step::FinishValue(mut frame, selected) => {
+                    let arm = &frame.expression.arms[frame.next];
+                    let normal = arm
+                        .guard
+                        .as_ref()
+                        .is_none_or(|g| self.continues(g.condition))
+                        && self.continues(arm.value);
+                    let result = normal
+                        .then(|| self.capture_roots(arm.value, state))
+                        .transpose()?;
+                    frame.search.leave(state, selected, result);
+                    frame.next += 1;
+                    pending.push(Step::NextArm(frame));
+                }
+                Step::Fork(owner, branches) => {
+                    state.begin_fork();
                     pending.push(Step::Join);
                     for branch in branches.into_iter().rev() {
-                        pending.push(Step::FinishBranch);
+                        pending.push(Step::FinishBranch(owner, branch));
                         pending.push(Step::StartBranch(branch));
                     }
                 }
-                Step::StartBranch(branch) => match branch {
-                    Branch::Expression(id) => pending.push(Step::Expression(id)),
-                    Branch::MatchArm(arm, roots) => {
-                        self.bind_aliases(arm.pattern, &roots, state)?;
-                        pending.push(Step::Expression(arm.value));
-                        if let Some(guard) = &arm.guard {
-                            if !in_guard {
-                                in_guard = true;
-                                pending.push(Step::EndGuard);
-                            }
-                            pending.push(Step::Expression(guard.condition));
-                        }
+                Step::StartBranch(branch) => {
+                    state.checkpoint();
+                    if let Branch::Expression(id) = branch {
+                        pending.push(Step::Expression(id));
                     }
-                    Branch::Unchanged => {}
-                },
-                Step::FinishBranch => state.finish_arm(),
+                }
+                Step::FinishBranch(owner, branch) => {
+                    if let (Some(owner), Branch::Expression(id)) = (owner, branch)
+                        && self.continues(id)
+                    {
+                        let roots = self.capture_roots(id, state)?;
+                        state.record_result(owner, roots);
+                    }
+                    // A return still exposes its operand to the lexical effect check.
+                    state.finish_arm();
+                }
                 Step::Join => state.finish_fork(),
             }
         }
         Ok(())
+    }
+
+    fn continues(&self, id: ExprId) -> bool {
+        !matches!(
+            self.body_types.expression(ExpressionKey::new(self.module, id)),
+            FactState::Known(value) if !value.normal_continuation().is_present()
+        )
     }
 
     fn schedule_expression<'hir>(
@@ -285,11 +358,11 @@ impl BodyCollector<'_> {
                 if value.else_branch.is_none() {
                     branches.push(Branch::Unchanged);
                 }
-                pending.push(Step::Fork(branches));
+                pending.push(Step::Fork(Some(id), branches));
                 pending.push(Step::Expression(value.condition));
             }
             ExprKind::Match(value) => {
-                pending.push(Step::Match(value.scrutinee, &value.arms));
+                pending.push(Step::Match(id, value));
                 pending.push(Step::Expression(value.scrutinee));
             }
             ExprKind::Own(_)
@@ -398,17 +471,17 @@ impl BodyCollector<'_> {
                 pending.push(Step::Expression(*target));
             }
             StmtKind::While { condition, body } => {
-                pending.push(Step::Fork(vec![
-                    Branch::Unchanged,
-                    Branch::Expression(*body),
-                ]));
+                pending.push(Step::Fork(
+                    None,
+                    vec![Branch::Unchanged, Branch::Expression(*body)],
+                ));
                 pending.push(Step::Expression(*condition));
             }
             StmtKind::For { iterable, body, .. } => {
-                pending.push(Step::Fork(vec![
-                    Branch::Unchanged,
-                    Branch::Expression(*body),
-                ]));
+                pending.push(Step::Fork(
+                    None,
+                    vec![Branch::Unchanged, Branch::Expression(*body)],
+                ));
                 pending.push(Step::Expression(*iterable));
             }
             StmtKind::Return(value) => {
@@ -430,7 +503,7 @@ impl BodyCollector<'_> {
     fn capture_target(
         &self,
         target: ExprId,
-        state: &FlowState,
+        state: &mut FlowState,
     ) -> Result<Option<Roots>, EffectBodyError> {
         let target_expression = self
             .body
@@ -455,13 +528,15 @@ impl BodyCollector<'_> {
         site: EffectSite,
         target: ExprId,
         value: ExprId,
-        scope: PathScope,
+        roots: Roots,
         state: &mut FlowState,
     ) -> Result<(), EffectBodyError> {
+        let scope = state.scope_at_use(roots);
         self.operations
             .push(EffectOperation::Mutation(EffectMutation { site, scope }));
         if matches!(scope, PathScope::Boundary | PathScope::Nonlocal) {
-            state.mark_escaping(&self.capture_roots(value, state)?);
+            let stored = self.capture_roots(value, state)?;
+            state.store(roots, stored);
         }
         self.update_reference_alias(target, value, state)
     }
