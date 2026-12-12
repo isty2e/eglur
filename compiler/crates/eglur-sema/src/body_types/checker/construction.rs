@@ -643,25 +643,48 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 .expect("primitive types are not constructor targets");
             return Ok(Outcome::Poisoned(poison));
         }
+        self.with_constructor_signature(
+            source,
+            head_origin,
+            target,
+            "constructor target",
+            |declaration, signature, kind| ConstructorTarget {
+                declaration,
+                signature: signature.clone(),
+                kind,
+            },
+        )
+    }
+
+    pub(super) fn with_constructor_signature<T>(
+        &mut self,
+        source: &SemanticSource<'_>,
+        origin: OriginId,
+        target: CanonicalTarget,
+        expected: &'static str,
+        project: impl FnOnce(CanonicalTarget, &DeclarationSignature, ResolvedTargetKind) -> T,
+    ) -> Result<Outcome<T>, BodyFlow> {
         let signature = match self.signatures.declaration(&target) {
-            FactState::Known(signature) => signature.clone(),
+            FactState::Known(DeclarationSignature::EnumVariant { .. })
+                if matches!(target, CanonicalTarget::External(_)) =>
+            {
+                return Ok(self.unsupported(
+                    TypecheckCapability::CheckTrustedEnumVariants,
+                    source,
+                    origin,
+                ));
+            }
+            FactState::Known(signature) => signature,
             FactState::Poisoned(poison) => return Ok(Outcome::Poisoned(poison.clone())),
             FactState::Unperformed => return Ok(Outcome::Unperformed),
             FactState::NotApplicable => {
                 return Err(BodyFlow::Internal(
-                    BodyTypingError::UnexpectedSignatureKind {
-                        target,
-                        expected: "constructor target",
-                    },
+                    BodyTypingError::UnexpectedSignatureKind { target, expected },
                 ));
             }
         };
-        let kind = self.resolved_target_kind(&target, &signature)?;
-        Ok(Outcome::Known(ConstructorTarget {
-            declaration: target,
-            signature,
-            kind,
-        }))
+        let kind = self.resolved_target_kind(&target, signature)?;
+        Ok(Outcome::Known(project(target, signature, kind)))
     }
 
     pub(super) fn constructor_target_kind_error(
@@ -725,7 +748,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         .map(Some)
     }
 
-    pub(super) fn resolved_target_kind(
+    fn resolved_target_kind(
         &self,
         target: &CanonicalTarget,
         signature: &DeclarationSignature,

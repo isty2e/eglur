@@ -143,7 +143,7 @@ pub(super) fn with_fixture(
             &imports,
             &sources,
             &Support,
-            Some(external),
+            Some(crate::ExternalNameInput::NamesOnly(external)),
             &mut diagnostics,
         )
         .unwrap(),

@@ -3,17 +3,18 @@ use std::fmt;
 
 use eglur_eval::{RuntimeCatalog, RuntimeHook};
 use eglur_sema::{
-    DeclarationKind, EffectCategory, EffectSummary, EffectSummaryError, ExternalDeclaration,
-    ExternalDefId, ExternalEnvironmentError, ExternalNameEnvironment, ExternalSemanticOwner,
-    IntrinsicNominal, KnownEffectSummary, LanguageItem, ModuleAddress, NameKey, PrimitiveType,
-    ReferenceMutability, StateScope, TensorSourceConstructor, TrustedCallableParameter,
-    TrustedCallableRequirement, TrustedConstructorPayload, TrustedDeclarationSignature,
-    TrustedEffectEnvironment, TrustedEffectError, TrustedEffectSummary, TrustedEnumPayload,
-    TrustedEnumVariant, TrustedGenericParameter, TrustedImplMethod, TrustedInhabitanceEnvironment,
-    TrustedInhabitanceError, TrustedInhabitanceFact, TrustedLanguageItemEnvironment,
-    TrustedLanguageItemError, TrustedNominalInhabitance, TrustedSignatureEnvironment,
-    TrustedSignatureError, TrustedSignatureKind, TrustedTraitAdapter, TrustedTraitExpr,
-    TrustedTraitMethod, TrustedTypeExpr,
+    DeclarationBindingError, DeclarationKind, EffectCategory, EffectSummary, EffectSummaryError,
+    ExternalDeclaration, ExternalDefId, ExternalEnvironmentError, ExternalNameEnvironment,
+    ExternalSemanticOwner, IntrinsicNominal, KnownEffectSummary, LanguageItem, ModuleAddress,
+    NameKey, PrimitiveType, ReferenceMutability, StateScope, TensorSourceConstructor,
+    TrustedCallableParameter, TrustedCallableRequirement, TrustedConstructorPayload,
+    TrustedDeclarationSignature, TrustedDeclarations, TrustedEffectEnvironment, TrustedEffectError,
+    TrustedEffectSummary, TrustedEnumPayload, TrustedEnumVariant, TrustedGenericParameter,
+    TrustedImplMethod, TrustedInhabitanceEnvironment, TrustedInhabitanceError,
+    TrustedInhabitanceFact, TrustedLanguageItemEnvironment, TrustedLanguageItemError,
+    TrustedNominalInhabitance, TrustedSignatureEnvironment, TrustedSignatureError,
+    TrustedSignatureKind, TrustedTraitAdapter, TrustedTraitExpr, TrustedTraitMethod,
+    TrustedTypeExpr,
 };
 
 mod primitive;
@@ -42,8 +43,7 @@ const TENSOR_RAND: &str = "std::tensor::rand!";
 
 /// One validated, partial standard-library slice trusted by the compiler driver.
 pub struct TrustedCatalog {
-    names: ExternalNameEnvironment,
-    signatures: TrustedSignatureEnvironment,
+    declarations: TrustedDeclarations,
     inhabitance: TrustedInhabitanceEnvironment,
     effects: TrustedEffectEnvironment,
     language_items: TrustedLanguageItemEnvironment,
@@ -565,14 +565,14 @@ impl TrustedCatalog {
                 return Err(TrustedCatalogError::DuplicateRuntimeHook(declaration));
             }
         }
-        validate_name_signatures(&names, &signatures)?;
-        validate_inhabitance(&signatures, &inhabitance)?;
-        validate_effects(&names, &signatures, &effects)?;
-        validate_trait_adapter_effects(&signatures, &effects)?;
-        validate_runtime_hooks(&signatures, &normalized_hooks)?;
+        let declarations = TrustedDeclarations::new(names, signatures)?;
+        let signatures = declarations.signatures();
+        validate_inhabitance(signatures, &inhabitance)?;
+        validate_effects(declarations.names(), signatures, &effects)?;
+        validate_trait_adapter_effects(signatures, &effects)?;
+        validate_runtime_hooks(signatures, &normalized_hooks)?;
         Ok(Self {
-            names,
-            signatures,
+            declarations,
             inhabitance,
             effects,
             language_items,
@@ -582,12 +582,16 @@ impl TrustedCatalog {
 
     #[must_use]
     pub const fn names(&self) -> &ExternalNameEnvironment {
-        &self.names
+        self.declarations.names()
+    }
+
+    pub(crate) const fn declarations(&self) -> &TrustedDeclarations {
+        &self.declarations
     }
 
     #[must_use]
     pub const fn signatures(&self) -> &TrustedSignatureEnvironment {
-        &self.signatures
+        self.declarations.signatures()
     }
 
     #[must_use]
@@ -621,73 +625,19 @@ impl RuntimeCatalog for TrustedCatalog {
     }
 }
 
-fn validate_name_signatures(
-    names: &ExternalNameEnvironment,
-    signatures: &TrustedSignatureEnvironment,
-) -> Result<(), TrustedCatalogError> {
-    for declaration in names.declarations() {
-        match declaration.semantic_owner() {
-            ExternalSemanticOwner::General => {
-                let signature = signatures.declaration(declaration.id()).ok_or_else(|| {
-                    TrustedCatalogError::MissingSignature(declaration.id().clone())
-                })?;
-                if !matching_kinds(declaration.kind(), signature.kind()) {
-                    return Err(TrustedCatalogError::DeclarationKindMismatch(
-                        declaration.id().clone(),
-                    ));
-                }
+impl From<DeclarationBindingError> for TrustedCatalogError {
+    fn from(error: DeclarationBindingError) -> Self {
+        match error {
+            DeclarationBindingError::MissingSignature(id) => Self::MissingSignature(id),
+            DeclarationBindingError::OrphanSignature(id) => Self::OrphanSignature(id),
+            DeclarationBindingError::UnexpectedGeneralSignature(id) => {
+                Self::UnexpectedGeneralSignature(id)
             }
-            ExternalSemanticOwner::TensorSource(_) => {
-                if signatures.declaration(declaration.id()).is_some() {
-                    return Err(TrustedCatalogError::UnexpectedGeneralSignature(
-                        declaration.id().clone(),
-                    ));
-                }
+            DeclarationBindingError::DeclarationKindMismatch(id) => {
+                Self::DeclarationKindMismatch(id)
             }
         }
     }
-    for signature in signatures.declarations() {
-        let hidden_callable = signatures.is_hidden_callable(signature.id());
-        if matches!(signature.kind(), TrustedSignatureKind::Impl { .. }) || hidden_callable {
-            if names.declaration(signature.id()).is_some() {
-                return Err(TrustedCatalogError::DeclarationKindMismatch(
-                    signature.id().clone(),
-                ));
-            }
-        } else {
-            match names.declaration(signature.id()) {
-                None => return Err(TrustedCatalogError::OrphanSignature(signature.id().clone())),
-                Some(declaration)
-                    if !matches!(declaration.semantic_owner(), ExternalSemanticOwner::General) =>
-                {
-                    return Err(TrustedCatalogError::UnexpectedGeneralSignature(
-                        signature.id().clone(),
-                    ));
-                }
-                Some(_) => {}
-            }
-        }
-    }
-    Ok(())
-}
-
-fn matching_kinds(kind: DeclarationKind, signature: &TrustedSignatureKind) -> bool {
-    matches!(
-        (kind, signature),
-        (
-            DeclarationKind::Struct | DeclarationKind::OpaqueType,
-            TrustedSignatureKind::Nominal { .. }
-        ) | (DeclarationKind::Enum, TrustedSignatureKind::Enum { .. })
-            | (DeclarationKind::Trait, TrustedSignatureKind::Trait { .. })
-            | (
-                DeclarationKind::Function | DeclarationKind::ExternFunction,
-                TrustedSignatureKind::Callable { .. }
-            )
-            | (
-                DeclarationKind::IntrinsicConstructor,
-                TrustedSignatureKind::Constructor { .. }
-            )
-    )
 }
 
 fn validate_inhabitance(

@@ -92,7 +92,7 @@ fn fingerprint(texts: &[(&str, &str)], expected_edges: usize) -> SemanticFingerp
                 &imports,
                 sources,
                 &support,
-                Some(&external),
+                Some(crate::ExternalNameInput::NamesOnly(&external)),
                 &mut diagnostics,
             )
             .unwrap(),

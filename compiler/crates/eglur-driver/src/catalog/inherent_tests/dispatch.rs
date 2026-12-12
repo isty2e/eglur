@@ -121,13 +121,13 @@ fn fixture_catalog_for_heads(
     generic_head: TrustedInherentOwnerHead,
 ) -> TrustedCatalog {
     let TrustedCatalog {
-        names,
-        signatures,
+        declarations,
         inhabitance,
         effects,
         language_items,
         runtime_hooks,
     } = TrustedCatalog::first_slice().unwrap();
+    let (names, signatures) = declarations.into_parts();
     let scalar = TrustedTypeExpr::Primitive(PrimitiveType::I64);
     let unit = TrustedTypeExpr::Primitive(PrimitiveType::Unit);
     let packet = fixture_application(&generic_head, TrustedTypeExpr::GenericParameter(0));
@@ -1402,13 +1402,13 @@ fn intrinsic_complete_empty_inventory_is_negative_evidence_and_enables_receiver_
         (IntrinsicNominal::Res, "Res[i64, NumericError]"),
     ] {
         let TrustedCatalog {
-            names,
-            signatures,
+            declarations,
             inhabitance,
             effects,
             language_items,
             runtime_hooks,
         } = TrustedCatalog::first_slice().unwrap();
+        let (names, signatures) = declarations.into_parts();
         let signatures = TrustedSignatureEnvironment::with_inherent_owners(
             signatures.declarations().cloned(),
             signatures

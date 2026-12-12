@@ -25,7 +25,7 @@ use eglur_source::FileId;
 
 use crate::capability::{
     CompileCapability, CompileSupport, DemandRecorder, PhaseAnalysis, PhaseProduct,
-    ResolveCapability, TypecheckCapability,
+    ResolveCapability,
 };
 use crate::diagnostic::{
     SemanticDiagnosticError, record_local_redeclaration, record_name_ambiguous,
@@ -399,13 +399,29 @@ pub(crate) enum PatternBindingQueryError {
     },
 }
 
+/// Only a jointly validated catalog can answer questions about nested declarations.
+#[derive(Clone, Copy)]
+pub enum ExternalNameInput<'a> {
+    NamesOnly(&'a ExternalNameEnvironment),
+    Catalog(&'a crate::TrustedDeclarations),
+}
+
+impl<'a> ExternalNameInput<'a> {
+    const fn names(self) -> &'a ExternalNameEnvironment {
+        match self {
+            Self::NamesOnly(names) => names,
+            Self::Catalog(catalog) => catalog.names(),
+        }
+    }
+}
+
 /// Resolves declaration and body names without performing downstream type semantics.
 pub fn resolve_names(
     collection: &DeclarationCollection,
     imports: &ResolvedImports,
     sources: &[SemanticSource<'_>],
     support: &dyn CompileSupport,
-    external: Option<&ExternalNameEnvironment>,
+    external: Option<ExternalNameInput<'_>>,
     diagnostics: &mut DiagnosticStore,
 ) -> Result<PhaseAnalysis<NameResolution>, NameResolutionError> {
     let mut source_map = BTreeMap::new();
@@ -454,7 +470,7 @@ pub fn resolve_names(
 struct Resolver<'analysis, 'support> {
     collection: &'analysis DeclarationCollection,
     imports: &'analysis ResolvedImports,
-    external: Option<&'analysis ExternalNameEnvironment>,
+    external: Option<ExternalNameInput<'analysis>>,
     diagnostics: &'analysis mut DiagnosticStore,
     recorder: DemandRecorder<'support>,
     facts: FactTable<ResolutionKey, ResolvedName>,
@@ -469,7 +485,7 @@ struct Resolver<'analysis, 'support> {
     next_local: BTreeMap<(ModuleId, BodyId), usize>,
 }
 
-impl Resolver<'_, '_> {
+impl<'analysis> Resolver<'analysis, '_> {
     fn finish(self) -> PhaseAnalysis<NameResolution> {
         self.recorder
             .finish(PhaseProduct::Performed(NameResolution {
@@ -891,9 +907,9 @@ impl Resolver<'_, '_> {
             )
             .expect("qualified path prefixes are non-empty");
             if let Some(target_module) = self.collection.module_for_address(&address) {
-                let outcome = self.lookup_source_module_path(
+                let outcome = self.lookup_module_path(
                     source,
-                    target_module,
+                    QualifiedModule::Source(target_module),
                     &segments[prefix_len..],
                     lookup,
                     path.origin(),
@@ -1014,35 +1030,11 @@ impl Resolver<'_, '_> {
                 requirements.push(CompileCapability::Resolve(
                     ResolveCapability::ResolveTrustedExternalNames,
                 ));
-                match self.external {
-                    Some(external) => {
-                        let candidates = external.prelude_candidates(namespace, name).to_vec();
-                        if candidates.len() == 1 {
-                            NameLookupDecision::Resolved(ResolvedName::Declarations(Box::new([
-                                CanonicalTarget::External(candidates[0].clone()),
-                            ])))
-                        } else if candidates.len() > 1
-                            && Self::external_candidates_are_callable(external, &candidates)
-                        {
-                            NameLookupDecision::Resolved(ResolvedName::Declarations(
-                                candidates
-                                    .into_iter()
-                                    .map(CanonicalTarget::External)
-                                    .collect::<Vec<_>>()
-                                    .into_boxed_slice(),
-                            ))
-                        } else if candidates.len() > 1 {
-                            NameLookupDecision::Ambiguous(
-                                candidates
-                                    .iter()
-                                    .map(|candidate| candidate.as_str().to_owned())
-                                    .collect::<Vec<_>>()
-                                    .into_boxed_slice(),
-                            )
-                        } else {
-                            NameLookupDecision::NotFound
-                        }
-                    }
+                match self.external.map(ExternalNameInput::names) {
+                    Some(external) => Self::external_candidate_decision(
+                        external,
+                        external.prelude_candidates(namespace, name),
+                    ),
                     None => NameLookupDecision::MissingCapabilityInput(CompileCapability::Resolve(
                         ResolveCapability::ResolveTrustedExternalNames,
                     )),
@@ -1234,7 +1226,7 @@ impl Resolver<'_, '_> {
                             .map(|declaration| declaration.kind()),
                         CanonicalTarget::External(id) => self
                             .external
-                            .and_then(|external| external.declaration(id))
+                            .and_then(|external| external.names().declaration(id))
                             .map(|declaration| declaration.kind()),
                     };
                     kind.is_none_or(DeclarationKind::is_variant_constructor)
@@ -1252,40 +1244,63 @@ impl Resolver<'_, '_> {
         })
     }
 
-    fn lookup_source_module_path(
+    fn lookup_module_path(
         &mut self,
         source: &SemanticSource<'_>,
-        target_module: ModuleId,
+        module: QualifiedModule<'_>,
         remainder: &[NameKey],
         lookup: PathLookup,
         origin: OriginId,
         purpose: LookupPurpose,
     ) -> Result<VisitOutcome, NameResolutionError> {
-        if remainder.len() == 1 {
-            return self.lookup_source_module_name(
-                source,
-                target_module,
-                &remainder[0],
-                lookup,
-                origin,
-                purpose,
-            );
+        let (name, suffix) = remainder.split_first().expect("non-empty module suffix");
+        let head_lookup = if suffix.is_empty() {
+            lookup
+        } else {
+            PathLookup::Namespace(Namespace::Type)
+        };
+
+        // Resolve the owner before rejecting a suffix. A missing prefix in a partial
+        // catalog or a poisoned reexport is not evidence of a missing variant.
+        let head = match module {
+            QualifiedModule::Source(id) => {
+                self.lookup_source_module_name(source, id, name, head_lookup, origin, purpose)?
+            }
+            QualifiedModule::External(names, address) => {
+                let decision = if address.as_str() == "std::prelude"
+                    && head_lookup.direct_namespace() == Namespace::Type
+                    && let Some(builtin) = crate::type_namespace::builtin_prelude_binding(name)
+                {
+                    NameLookupDecision::Resolved(ResolvedName::Declarations(Box::new([builtin])))
+                } else {
+                    let candidates = head_lookup.external_candidates(names, address, name);
+                    if candidates.is_empty()
+                        && !names.standard_library_is_complete()
+                        && address.components().next() == Some("std")
+                        && !names.has_module_name(address, name)
+                    {
+                        return self.demand_unimplemented(
+                            CompileCapability::Resolve(
+                                ResolveCapability::ResolveCompleteStandardLibraryNames,
+                            ),
+                            SemanticLocation::origin(source.file(), origin),
+                        );
+                    }
+                    Self::external_candidate_decision(names, candidates)
+                };
+                self.materialize_lookup_decision(source, origin, purpose, name, &decision)?
+            }
+        };
+        match suffix {
+            [] => Ok(head),
+            [variant] if lookup.permits_variant() => {
+                self.lookup_variant_from_owner(source, head, variant, origin, purpose)
+            }
+            [.., last] if matches!(head, VisitOutcome::Resolved(_)) => {
+                self.not_found(source, last, origin, purpose)
+            }
+            _ => Ok(head),
         }
-        if remainder.len() == 2 && lookup.permits_variant() {
-            let owner = self.lookup_source_module_name(
-                source,
-                target_module,
-                &remainder[0],
-                PathLookup::Namespace(Namespace::Type),
-                origin,
-                purpose,
-            )?;
-            return self.lookup_variant_from_owner(source, owner, &remainder[1], origin, purpose);
-        }
-        self.demand_unimplemented(
-            CompileCapability::Typecheck(TypecheckCapability::ResolveMembers),
-            SemanticLocation::origin(source.file(), origin),
-        )
     }
 
     fn lookup_external_module_path(
@@ -1313,7 +1328,7 @@ impl Resolver<'_, '_> {
                     .expect("builtin prelude address is non-empty");
             if !self.external.is_some_and(|external| {
                 !lookup
-                    .external_candidates(external, &prelude, name)
+                    .external_candidates(external.names(), &prelude, name)
                     .is_empty()
             }) {
                 return self
@@ -1337,62 +1352,15 @@ impl Resolver<'_, '_> {
             if !external.has_module(&module) {
                 continue;
             }
-            if segments.len() - prefix_len != 1 {
-                return self
-                    .demand_unimplemented(
-                        CompileCapability::Typecheck(TypecheckCapability::ResolveMembers),
-                        SemanticLocation::origin(source.file(), origin),
-                    )
-                    .map(ExternalModuleLookup::Matched);
-            }
-            let name = &segments[prefix_len];
-            let candidates = lookup.external_candidates(external, &module, name).to_vec();
-            if candidates.len() == 1 {
-                return Ok(ExternalModuleLookup::Matched(VisitOutcome::Resolved(
-                    ResolvedName::Declarations(Box::new([CanonicalTarget::External(
-                        candidates[0].clone(),
-                    )])),
-                )));
-            }
-            if candidates.len() > 1 && Self::external_candidates_are_callable(external, &candidates)
-            {
-                return Ok(ExternalModuleLookup::Matched(VisitOutcome::Resolved(
-                    ResolvedName::Declarations(
-                        candidates
-                            .into_iter()
-                            .map(CanonicalTarget::External)
-                            .collect::<Vec<_>>()
-                            .into_boxed_slice(),
-                    ),
-                )));
-            }
-            if candidates.len() > 1 {
-                return self
-                    .ambiguous(
-                        source,
-                        name,
-                        origin,
-                        candidates
-                            .iter()
-                            .map(|candidate| candidate.as_str().to_owned()),
-                    )
-                    .map(ExternalModuleLookup::Matched);
-            }
-            if !external.standard_library_is_complete()
-                && module.components().next() == Some("std")
-                && !external.has_module_name(&module, name)
-            {
-                return self
-                    .demand_unimplemented(
-                        CompileCapability::Resolve(
-                            ResolveCapability::ResolveCompleteStandardLibraryNames,
-                        ),
-                        SemanticLocation::origin(source.file(), origin),
-                    )
-                    .map(ExternalModuleLookup::Matched);
-            }
             return self
-                .not_found(source, name, origin, purpose)
+                .lookup_module_path(
+                    source,
+                    QualifiedModule::External(external, &module),
+                    &segments[prefix_len..],
+                    lookup,
+                    origin,
+                    purpose,
+                )
                 .map(ExternalModuleLookup::Matched);
         }
         if !external.standard_library_is_complete()
@@ -1431,11 +1399,33 @@ impl Resolver<'_, '_> {
                 owners.iter().map(|owner| format!("{owner:?}")),
             );
         }
-        let CanonicalTarget::Source(owner) = owners[0] else {
-            return self.demand_unimplemented(
-                CompileCapability::Typecheck(TypecheckCapability::ResolveMembers),
-                SemanticLocation::origin(source.file(), origin),
-            );
+        let owner = match &owners[0] {
+            CanonicalTarget::Source(owner) => *owner,
+            CanonicalTarget::External(owner) => {
+                let Some(names) = self.require_external(source, origin)? else {
+                    return Ok(VisitOutcome::Unperformed);
+                };
+                let declaration = names
+                    .declaration(owner)
+                    .ok_or(NameResolutionError::InvalidImportFact)?;
+                if declaration.kind() != DeclarationKind::Enum {
+                    return self.not_found(source, variant, origin, purpose);
+                }
+                let Some(ExternalNameInput::Catalog(catalog)) = self.external else {
+                    return Err(NameResolutionError::MissingCapabilityInput(
+                        CompileCapability::Resolve(ResolveCapability::ResolveTrustedExternalNames),
+                    ));
+                };
+                let Some(member) = catalog.signatures().enum_variant(owner, variant) else {
+                    return self.not_found(source, variant, origin, purpose);
+                };
+                return Ok(VisitOutcome::Resolved(ResolvedName::Declarations(
+                    Box::new([CanonicalTarget::External(member.id.clone())]),
+                )));
+            }
+            CanonicalTarget::Primitive(_) | CanonicalTarget::Intrinsic(_) => {
+                return self.not_found(source, variant, origin, purpose);
+            }
         };
         let declaration = self
             .collection
@@ -1617,13 +1607,14 @@ impl Resolver<'_, '_> {
         &mut self,
         source: &SemanticSource<'_>,
         origin: OriginId,
-    ) -> Result<Option<&ExternalNameEnvironment>, NameResolutionError> {
+    ) -> Result<Option<&'analysis ExternalNameEnvironment>, NameResolutionError> {
         let capability = CompileCapability::Resolve(ResolveCapability::ResolveTrustedExternalNames);
         let location = SemanticLocation::origin(source.file(), origin);
         if !self.recorder.require(capability, location) {
             return Ok(None);
         }
         self.external
+            .map(ExternalNameInput::names)
             .map(Some)
             .ok_or(NameResolutionError::MissingCapabilityInput(capability))
     }
@@ -1637,15 +1628,31 @@ impl Resolver<'_, '_> {
             .map(|external| external.map_or(VisitOutcome::Unperformed, |_| VisitOutcome::Known))
     }
 
-    fn external_candidates_are_callable(
+    fn external_candidate_decision(
         external: &ExternalNameEnvironment,
-        candidates: &[crate::ExternalDefId],
-    ) -> bool {
-        candidates.iter().all(|candidate| {
-            external
-                .declaration(candidate)
-                .is_some_and(|declaration| declaration.kind().permits_overload_family())
-        })
+        candidates: &[ExternalDefId],
+    ) -> NameLookupDecision {
+        if candidates.is_empty() {
+            return NameLookupDecision::NotFound;
+        }
+        if candidates.len() > 1
+            && !candidates.iter().all(|candidate| {
+                external
+                    .declaration(candidate)
+                    .is_some_and(|declaration| declaration.kind().permits_overload_family())
+            })
+        {
+            return NameLookupDecision::Ambiguous(
+                candidates.iter().map(|id| id.as_str().to_owned()).collect(),
+            );
+        }
+        NameLookupDecision::Resolved(ResolvedName::Declarations(
+            candidates
+                .iter()
+                .cloned()
+                .map(CanonicalTarget::External)
+                .collect(),
+        ))
     }
 
     fn demand_unimplemented(
@@ -2266,6 +2273,11 @@ impl PathLookup {
             direct
         }
     }
+}
+
+enum QualifiedModule<'a> {
+    Source(ModuleId),
+    External(&'a ExternalNameEnvironment, &'a ModuleAddress),
 }
 
 enum ExternalModuleLookup {

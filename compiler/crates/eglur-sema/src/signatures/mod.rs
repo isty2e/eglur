@@ -1,4 +1,5 @@
 mod applications;
+mod catalog;
 mod error;
 mod execution;
 mod generics;
@@ -11,6 +12,7 @@ mod trusted_inherent;
 mod trusted_method_contracts;
 mod work;
 
+pub use catalog::{DeclarationBindingError, TrustedDeclarations};
 pub use error::SignatureResolutionError;
 pub use execution::{InterruptedSignatures, SignatureExecution, SignatureResolutionPrefix};
 pub use generics::{GenericParameterRecord, GenericParameterRecordId, GenericParameterSignature};

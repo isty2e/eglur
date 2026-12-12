@@ -212,7 +212,8 @@ pub(crate) fn resolve_sources(
                 &imports,
                 &semantic_sources,
                 profile,
-                external,
+                catalog
+                    .map(|catalog| eglur_sema::ExternalNameInput::Catalog(catalog.declarations())),
                 diagnostics,
             )
         },

@@ -84,7 +84,7 @@ fn with_resolver(text: &str, inspect: impl FnOnce(&mut Resolver<'_, '_>, &Semant
     let mut resolver = Resolver {
         collection: &collection,
         imports: &imports,
-        external: Some(&external),
+        external: Some(crate::ExternalNameInput::NamesOnly(&external)),
         diagnostics: &mut diagnostics,
         recorder: crate::DemandRecorder::new(&support),
         facts: FactTable::new(),

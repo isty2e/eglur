@@ -119,7 +119,7 @@ pub(in crate::resolve) fn with_resolver(
     let mut resolver = Resolver {
         collection: &collection,
         imports: &imports,
-        external: Some(&external),
+        external: Some(crate::ExternalNameInput::NamesOnly(&external)),
         diagnostics: &mut diagnostics,
         recorder: crate::DemandRecorder::new(support),
         facts: FactTable::new(),
