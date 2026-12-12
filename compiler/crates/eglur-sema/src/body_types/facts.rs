@@ -146,6 +146,24 @@ pub(crate) struct MatchArmControl {
     pub(super) entry: NormalContinuation,
     pub(crate) constructors: Option<ConstructorSet>,
     pub(super) carrier: Option<CarrierArm>,
+    pub(crate) test: MatchTest,
+}
+
+/// A half-open range in this match's partition of the subject. A partial
+/// test may miss even inside the range (for example, a constrained tuple).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct MatchTest {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) partial: bool,
+}
+
+impl MatchTest {
+    pub(super) const OPAQUE: Self = Self {
+        start: 0,
+        end: 1,
+        partial: true,
+    };
 }
 
 /// Whole constructors admitted at an ordered arm, in the scrutinee domain's order.
@@ -345,9 +363,16 @@ impl InvocationFact {
 
     /// Returns arguments in normative source evaluation order.
     pub fn evaluation_order(&self) -> impl ExactSizeIterator<Item = &InvocationArgument> {
+        self.evaluation_slots().map(|(_, argument)| argument)
+    }
+
+    /// Retains the parameter index when visiting arguments in source order.
+    pub(crate) fn evaluation_slots(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = (usize, &InvocationArgument)> + ExactSizeIterator {
         self.evaluation_order
             .iter()
-            .map(|&index| &self.arguments[index])
+            .map(|&index| (index, &self.arguments[index]))
     }
 }
 
@@ -621,6 +646,10 @@ impl BodyTypes {
         self.match_arms
             .get(&owner)
             .is_some_and(|arms| arms.iter().all(|arm| arm.constructors.is_some()))
+    }
+
+    pub(crate) fn match_tests(&self, owner: ExpressionKey) -> Option<&[MatchArmControl]> {
+        self.match_arms.get(&owner).map(Box::as_ref)
     }
 
     pub fn ownership_operations(

@@ -124,6 +124,12 @@ impl NestedResidualCoverage {
         std::array::from_fn(|i| i >= self.rows.len())
     }
 
+    pub(super) fn head_count(&self) -> usize {
+        (0..2)
+            .filter(|&i| self.rows.iter().any(|row| row.outer == i))
+            .count()
+    }
+
     fn extent(&self, row: &Row, pattern: &PatternCheck) -> Option<PatternExtent<LiteralHead>> {
         if let Some(head) = &pattern.constructor {
             if head != &self.outer[row.outer] {

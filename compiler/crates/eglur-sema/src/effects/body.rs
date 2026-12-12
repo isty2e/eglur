@@ -1,7 +1,11 @@
 mod flow;
+mod roots;
+mod routes;
+mod search;
 mod traversal;
 
 use flow::FlowState;
+use roots::{MutableRoot, Roots};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -17,38 +21,27 @@ use crate::resolve::PatternBindingQueryError;
 use crate::{
     BodyTypes, CallableSignature, CallableSignatureId, CanonicalTarget, CheckedDispatch,
     CheckedInvocation, DeclarationCollection, DeclarationSignature, DeclarationSignatures, DefId,
-    ExpressionKey, FactState, InvocationTarget, LocalBindingId, ModuleId, NameResolution,
-    ReduceByCommitment, ReferenceMutability, ResolutionKey, ResolvedName, SemanticSource,
-    TraitEvidence, TypeKind, TypeStoreError,
+    ExpressionKey, FactState, InvocationFact, InvocationTarget, LocalBindingId, ModuleId,
+    NameResolution, ReduceByCommitment, ReferenceMutability, ResolutionKey, ResolvedName,
+    SemanticSource, TraitEvidence, TypeKind, TypeStoreError,
 };
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) enum MutableRoot {
-    Local(LocalBindingId),
-    Boundary(LocalBindingId),
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PathScope {
+    Local,
+    Boundary,
     Nonlocal,
-    Unknown,
+    Missing,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct MutablePath {
-    roots: Box<[MutableRoot]>,
-}
-
-impl MutablePath {
-    fn new(roots: impl IntoIterator<Item = MutableRoot>) -> Self {
-        Self {
-            roots: roots
-                .into_iter()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
+impl PathScope {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Missing, _) | (_, Self::Missing) => Self::Missing,
+            (Self::Nonlocal, _) | (_, Self::Nonlocal) => Self::Nonlocal,
+            (Self::Boundary, _) | (_, Self::Boundary) => Self::Boundary,
+            (Self::Local, Self::Local) => Self::Local,
         }
-    }
-
-    pub(super) fn roots(&self) -> &[MutableRoot] {
-        &self.roots
     }
 }
 
@@ -72,7 +65,8 @@ pub(super) struct EffectCall {
     site: EffectSite,
     dispatch: EffectDispatch,
     bang: bool,
-    mutable_paths: Box<[MutablePath]>,
+    // None means no mutable operand; Some(Missing) means a path lacked roots.
+    mutable_scope: Option<PathScope>,
 }
 
 impl EffectCall {
@@ -84,20 +78,20 @@ impl EffectCall {
         self.bang
     }
 
-    pub(super) fn mutable_paths(&self) -> &[MutablePath] {
-        &self.mutable_paths
+    pub(super) const fn mutable_scope(&self) -> Option<PathScope> {
+        self.mutable_scope
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct EffectMutation {
     site: EffectSite,
-    path: MutablePath,
+    scope: PathScope,
 }
 
 impl EffectMutation {
-    pub(super) const fn path(&self) -> &MutablePath {
-        &self.path
+    pub(super) const fn scope(&self) -> PathScope {
+        self.scope
     }
 }
 
@@ -342,37 +336,46 @@ impl EffectBodyState {
     }
 }
 
-impl BodyCollector<'_> {
-    fn record_call(
+impl<'analysis> BodyCollector<'analysis> {
+    fn call_facts(
         &mut self,
-        expression: ExprId,
-        site: EffectSite,
-        state: &FlowState,
-    ) -> Result<(), EffectBodyError> {
-        let key = ExpressionKey::new(self.module, expression);
+        key: ExpressionKey,
+    ) -> Result<Option<(&'analysis InvocationFact, &'analysis CheckedInvocation)>, EffectBodyError>
+    {
         let invocation = match self.body_types.invocation(key) {
             FactState::Known(invocation) => invocation,
             FactState::Poisoned(poison) => {
                 self.block_on_poison(poison)?;
-                return Ok(());
+                return Ok(None);
             }
             FactState::Unperformed | FactState::NotApplicable => {
                 self.block_on_unperformed();
-                return Ok(());
+                return Ok(None);
             }
         };
         let checked = match self.trait_evidence.invocation(key) {
             FactState::Known(checked) => checked,
             FactState::Poisoned(poison) => {
                 self.block_on_poison(poison)?;
-                return Ok(());
+                return Ok(None);
             }
             FactState::Unperformed | FactState::NotApplicable => {
                 self.block_on_unperformed();
-                return Ok(());
+                return Ok(None);
             }
         };
-        let (dispatch, bang) = match invocation.target() {
+        Ok(Some((invocation, checked)))
+    }
+
+    fn record_call(
+        &mut self,
+        key: ExpressionKey,
+        target: &InvocationTarget,
+        checked: &CheckedInvocation,
+        site: EffectSite,
+        mutable_scope: Option<PathScope>,
+    ) -> Result<(), EffectBodyError> {
+        let (dispatch, bang) = match target {
             InvocationTarget::TensorConstructor {
                 declaration,
                 constructor,
@@ -422,44 +425,11 @@ impl BodyCollector<'_> {
                 (EffectDispatch::CallableValue, false)
             }
         };
-        let mutable_paths = match invocation.target() {
-            InvocationTarget::TensorConstructor { .. } => Vec::new(),
-            InvocationTarget::Constructor { .. } => Vec::new(),
-            InvocationTarget::CallableValue { .. } => Vec::new(),
-            InvocationTarget::Callable(instance) => {
-                let instance = self
-                    .body_types
-                    .callable_instance(*instance)
-                    .ok_or(EffectBodyError::UnknownCallableInstance(*instance))?;
-                let signature = self.signatures.callable(instance.signature()).ok_or(
-                    EffectBodyError::UnknownCallableSignature(instance.signature()),
-                )?;
-                if signature.parameters().len() != invocation.arguments().len() {
-                    return Err(EffectBodyError::InvocationArityMismatch(key));
-                }
-                signature
-                    .parameters()
-                    .iter()
-                    .zip(invocation.arguments())
-                    .filter_map(|(parameter, &argument)| {
-                        matches!(
-                            self.signatures.types().kind(parameter.ty()),
-                            Ok(TypeKind::Reference {
-                                mutability: ReferenceMutability::Mutable,
-                                ..
-                            })
-                        )
-                        .then_some(argument.expression())
-                    })
-                    .map(|argument| self.expression_roots(argument, state).map(MutablePath::new))
-                    .collect::<Result<Vec<_>, _>>()?
-            }
-        };
         self.operations.push(EffectOperation::Call(EffectCall {
             site,
             dispatch,
             bang,
-            mutable_paths: mutable_paths.into_boxed_slice(),
+            mutable_scope,
         }));
         Ok(())
     }
@@ -487,7 +457,7 @@ impl BodyCollector<'_> {
     fn bind_aliases(
         &self,
         pattern: PatternId,
-        initializer_roots: &BTreeSet<MutableRoot>,
+        initializer_roots: &Roots,
         state: &mut FlowState,
     ) -> Result<(), EffectBodyError> {
         let view = self.names.body_bindings(self.module, pattern.body());
@@ -506,12 +476,7 @@ impl BodyCollector<'_> {
                 continue;
             }
             if self.binding_is_reference(binding)? {
-                let roots = if initializer_roots.is_empty() {
-                    BTreeSet::from([MutableRoot::Unknown])
-                } else {
-                    initializer_roots.clone()
-                };
-                state.rebind(binding, roots);
+                state.rebind(binding, *initializer_roots);
             }
         }
         Ok(())
@@ -533,15 +498,8 @@ impl BodyCollector<'_> {
             return Ok(());
         };
         if self.binding_is_reference(*binding)? {
-            let roots = self.expression_roots(value, state)?;
-            state.rebind(
-                *binding,
-                if roots.is_empty() {
-                    BTreeSet::from([MutableRoot::Unknown])
-                } else {
-                    roots
-                },
-            );
+            let roots = self.capture_roots(value, state)?;
+            state.rebind(*binding, roots);
         }
         Ok(())
     }
@@ -559,41 +517,44 @@ impl BodyCollector<'_> {
     fn assignment_roots(
         &self,
         target: ExprId,
-        state: &FlowState,
-    ) -> Result<BTreeSet<MutableRoot>, EffectBodyError> {
+        state: &mut FlowState,
+    ) -> Result<Roots, EffectBodyError> {
         let key = ExpressionKey::new(self.module, target);
         if let FactState::Known(typed) = self.body_types.expression(key)
             && let Some(crate::TypedPlaceKind::Local(binding)) =
                 typed.place().map(crate::TypedPlace::kind)
         {
-            return Ok(BTreeSet::from([
-                state.account_for_escape(MutableRoot::Local(*binding))
-            ]));
+            return Ok(state.maps.single(MutableRoot::Local(*binding)));
         }
-        self.expression_roots(target, state)
+        self.capture_roots(target, state)
     }
 
-    fn expression_roots(
+    fn capture_roots(
         &self,
         expression: ExprId,
-        state: &FlowState,
-    ) -> Result<BTreeSet<MutableRoot>, EffectBodyError> {
+        state: &mut FlowState,
+    ) -> Result<Roots, EffectBodyError> {
         let mut pending = vec![expression];
-        let mut roots = BTreeSet::new();
+        let mut roots = Roots::default();
         while let Some(id) = pending.pop() {
+            if let Some(captured) = state.result(id) {
+                roots = state.maps.union(roots, captured);
+                continue;
+            }
             let key = ExpressionKey::new(self.module, id);
             if let FactState::Known(typed) = self.body_types.expression(key)
                 && let Some(place) = typed.place()
             {
                 match place.kind() {
                     crate::TypedPlaceKind::Local(binding) => {
-                        if self.boundary_parameters.contains(binding) {
-                            roots.insert(MutableRoot::Boundary(*binding));
+                        let value = if self.boundary_parameters.contains(binding) {
+                            state.maps.single(MutableRoot::Boundary(*binding))
                         } else if let Some(aliases) = state.alias_roots(*binding) {
-                            roots.extend(aliases.iter().cloned());
+                            aliases
                         } else {
-                            roots.insert(MutableRoot::Local(*binding));
-                        }
+                            state.maps.single(MutableRoot::Local(*binding))
+                        };
+                        roots = state.maps.union(roots, value);
                     }
                     crate::TypedPlaceKind::StoredField { receiver, .. }
                     | crate::TypedPlaceKind::TupleElement { receiver, .. } => {
@@ -647,21 +608,6 @@ impl BodyCollector<'_> {
                         pending.extend(fields.iter().rev().map(|field| field.value))
                     }
                 },
-                ExprKind::If(value) => {
-                    pending.extend(
-                        [value.then_branch]
-                            .into_iter()
-                            .chain(
-                                [value.else_branch, value.unknown_branch]
-                                    .into_iter()
-                                    .flatten(),
-                            )
-                            .rev(),
-                    );
-                }
-                ExprKind::Match(value) => {
-                    pending.extend(value.arms.iter().rev().map(|arm| arm.value))
-                }
                 _ => {
                     if let FactState::Known(typed) = self.body_types.expression(key)
                         && matches!(
@@ -669,16 +615,13 @@ impl BodyCollector<'_> {
                             Ok(TypeKind::Reference { .. })
                         )
                     {
-                        roots.insert(MutableRoot::Unknown);
+                        let unknown = state.maps.single(MutableRoot::Unknown);
+                        roots = state.maps.union(roots, unknown);
                     }
                 }
             }
         }
-        // Escape projection is idempotent and this query does not mutate state.
-        Ok(roots
-            .into_iter()
-            .map(|root| state.account_for_escape(root))
-            .collect())
+        Ok(roots)
     }
 }
 

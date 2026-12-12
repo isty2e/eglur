@@ -1,216 +1,137 @@
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use super::roots::RootMaps;
+use super::routes::Routes;
+use super::{ExprId, LocalBindingId, MutableRoot, PathScope, Roots};
+use std::collections::BTreeMap;
 
-use super::{LocalBindingId, MutableRoot};
-
-type Roots = BTreeSet<MutableRoot>;
-type Aliases = BTreeMap<LocalBindingId, Roots>;
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum Slot {
+    Alias(LocalBindingId),
+    Escapes,
+}
 
 #[derive(Default)]
 pub(super) struct FlowState {
-    aliases: Aliases,
-    escaped: BTreeSet<LocalBindingId>,
+    pub(super) maps: RootMaps,
+    pub(super) active: Vec<Routes>,
+    values: BTreeMap<Slot, Roots>,
+    undo: Vec<BTreeMap<Slot, Option<Roots>>>,
     forks: Vec<Fork>,
-}
-
-struct Fork {
-    arm_count: usize,
-    finished: usize,
-    arm: ArmChanges,
-    aliases_at_exit: BTreeMap<LocalBindingId, AliasContribution>,
-    escaped_at_exit: BTreeSet<LocalBindingId>,
+    results: BTreeMap<ExprId, Roots>,
 }
 
 #[derive(Default)]
-struct ArmChanges {
-    aliases: BTreeMap<LocalBindingId, AliasUndo>,
-    escaped: BTreeSet<LocalBindingId>,
-}
-
-enum AliasUndo {
-    Replaced(Option<Roots>),
-    Added { was_absent: bool, roots: Roots },
-}
-
-struct AliasContribution {
-    replacing_arms: usize,
-    roots: Roots,
+struct Fork {
+    arms: usize,
+    changes: BTreeMap<Slot, (usize, Roots)>,
 }
 
 impl FlowState {
-    pub(super) fn alias_roots(&self, binding: LocalBindingId) -> Option<&Roots> {
-        self.aliases.get(&binding)
+    pub(super) fn read(&self, slot: Slot) -> Option<Roots> {
+        match slot {
+            Slot::Escapes => Some(self.values.get(&slot).copied().unwrap_or_default()),
+            Slot::Alias(_) => self.values.get(&slot).copied(),
+        }
+    }
+
+    pub(super) fn escaped(&self) -> Roots {
+        self.values.get(&Slot::Escapes).copied().unwrap_or_default()
+    }
+
+    pub(super) fn write(&mut self, slot: Slot, value: Roots) {
+        let old = self.values.insert(slot, value);
+        if let Some(changes) = self.undo.last_mut() {
+            changes.entry(slot).or_insert(old);
+        }
+    }
+
+    pub(super) fn alias_roots(&self, binding: LocalBindingId) -> Option<Roots> {
+        self.read(Slot::Alias(binding))
     }
 
     pub(super) fn rebind(&mut self, binding: LocalBindingId, roots: Roots) {
-        let previous = self.aliases.insert(binding, roots);
-        let Some(fork) = self.forks.last_mut() else {
-            return;
+        let value = if roots.is_empty() {
+            self.maps.single(MutableRoot::Unknown)
+        } else {
+            roots
         };
+        self.write(Slot::Alias(binding), value);
+    }
 
-        match fork.arm.aliases.entry(binding) {
-            Entry::Vacant(slot) => {
-                slot.insert(AliasUndo::Replaced(previous));
-            }
-            Entry::Occupied(mut slot) => {
-                // A nested join may already have extended the value we just displaced.
-                if let AliasUndo::Added { was_absent, roots } = slot.get() {
-                    let entry = if *was_absent {
-                        None
-                    } else {
-                        let mut entry = previous.expect("an extended alias has a live value");
-                        remove_additions(&mut entry, roots);
-                        Some(entry)
-                    };
-                    slot.insert(AliasUndo::Replaced(entry));
-                }
+    pub(super) fn record_result(&mut self, id: ExprId, value: Roots) {
+        let existing = self.results.entry(id).or_default();
+        *existing = self.maps.union(*existing, value);
+    }
+
+    pub(super) fn result(&self, id: ExprId) -> Option<Roots> {
+        self.results.get(&id).copied()
+    }
+
+    pub(super) fn mark_escaping(&mut self, roots: Roots) {
+        if !roots.is_empty() {
+            let value = self.maps.union(self.escaped(), roots);
+            if value != self.escaped() {
+                self.write(Slot::Escapes, value);
             }
         }
     }
 
-    fn extend_alias(&mut self, binding: LocalBindingId, roots: Roots) {
-        if roots.is_empty() {
+    pub(super) fn store(&mut self, target: Roots, value: Roots) {
+        if value.is_empty() {
             return;
         }
-        let (live, was_absent) = match self.aliases.entry(binding) {
-            Entry::Vacant(slot) => (slot.insert(Roots::new()), true),
-            Entry::Occupied(slot) => (slot.into_mut(), false),
-        };
+        let escaped = self.maps.expose_store(target, value, self.escaped());
+        if escaped != self.escaped() {
+            self.write(Slot::Escapes, escaped);
+        }
+    }
 
-        for root in roots {
-            if live.insert(root.clone())
-                && let Some(fork) = self.forks.last_mut()
-            {
-                let undo = fork
-                    .arm
-                    .aliases
-                    .entry(binding)
-                    .or_insert_with(|| AliasUndo::Added {
-                        was_absent,
-                        roots: Roots::new(),
-                    });
-                if let AliasUndo::Added { roots, .. } = undo {
-                    roots.insert(root);
-                }
+    pub(super) fn scope_at_use(&mut self, roots: Roots) -> PathScope {
+        self.maps.scope(roots, self.escaped(), &self.active)
+    }
+
+    pub(super) fn checkpoint(&mut self) {
+        self.undo.push(BTreeMap::new());
+    }
+
+    /// Restore the entry and retain only changes visible outside this scope.
+    pub(super) fn rollback(&mut self) -> BTreeMap<Slot, Roots> {
+        let edits = self.undo.pop().expect("open flow checkpoint");
+        let mut result = BTreeMap::new();
+        for (slot, old) in edits {
+            let exit = match old {
+                Some(entry) => self.values.insert(slot, entry),
+                None => self.values.remove(&slot),
+            }
+            .expect("written slot");
+            if old.is_some() || slot == Slot::Escapes {
+                result.insert(slot, exit);
             }
         }
+        result
     }
 
-    pub(super) fn mark_escaping(&mut self, roots: impl IntoIterator<Item = MutableRoot>) {
-        for root in roots {
-            if let MutableRoot::Local(binding) = root {
-                self.escape(binding);
-            }
-        }
-    }
-
-    fn escape(&mut self, binding: LocalBindingId) {
-        if self.escaped.insert(binding)
-            && let Some(fork) = self.forks.last_mut()
-        {
-            fork.arm.escaped.insert(binding);
-        }
-    }
-
-    pub(super) fn account_for_escape(&self, root: MutableRoot) -> MutableRoot {
-        match root {
-            MutableRoot::Local(binding) if self.escaped.contains(&binding) => MutableRoot::Nonlocal,
-            other => other,
-        }
-    }
-
-    pub(super) fn begin_fork(&mut self, arm_count: usize) {
-        debug_assert_ne!(arm_count, 0);
-        self.forks.push(Fork {
-            arm_count,
-            finished: 0,
-            arm: ArmChanges::default(),
-            aliases_at_exit: BTreeMap::new(),
-            escaped_at_exit: BTreeSet::new(),
-        });
+    pub(super) fn begin_fork(&mut self) {
+        self.forks.push(Fork::default());
     }
 
     pub(super) fn finish_arm(&mut self) {
-        let fork = self
-            .forks
-            .last_mut()
-            .expect("branch belongs to an open fork");
-        debug_assert!(fork.finished < fork.arm_count);
-        fork.finished += 1;
-        let arm = std::mem::take(&mut fork.arm);
-
-        for (binding, undo) in arm.aliases {
-            let contribution = undo.rollback(binding, &mut self.aliases);
-            match fork.aliases_at_exit.entry(binding) {
-                Entry::Vacant(slot) => {
-                    slot.insert(contribution);
-                }
-                Entry::Occupied(mut slot) => {
-                    let joined = slot.get_mut();
-                    joined.replacing_arms += contribution.replacing_arms;
-                    for root in contribution.roots {
-                        joined.roots.insert(root);
-                    }
-                }
-            }
-        }
-        for binding in arm.escaped {
-            self.escaped.remove(&binding);
-            fork.escaped_at_exit.insert(binding);
+        let edits = self.rollback();
+        let fork = self.forks.last_mut().expect("open fork");
+        fork.arms += 1;
+        for (slot, exit) in edits {
+            let (count, joined) = fork.changes.entry(slot).or_default();
+            *count += 1;
+            *joined = self.maps.union(*joined, exit);
         }
     }
 
     pub(super) fn finish_fork(&mut self) {
-        let fork = self.forks.pop().expect("join belongs to an open fork");
-        debug_assert_eq!(fork.finished, fork.arm_count);
-
-        // Apply through the enclosing arm so it can still restore its own entry.
-        for (binding, exit) in fork.aliases_at_exit {
-            if exit.replacing_arms == fork.arm_count {
-                self.rebind(binding, exit.roots);
-            } else {
-                self.extend_alias(binding, exit.roots);
+        let fork = self.forks.pop().expect("open fork");
+        for (slot, (count, mut value)) in fork.changes {
+            if count < fork.arms {
+                value = self.maps.union(value, self.read(slot).expect("outer slot"));
             }
+            self.write(slot, value);
         }
-        for binding in fork.escaped_at_exit {
-            self.escape(binding);
-        }
-    }
-}
-
-impl AliasUndo {
-    fn rollback(self, binding: LocalBindingId, live: &mut Aliases) -> AliasContribution {
-        match self {
-            Self::Replaced(entry) => {
-                let exit = match entry {
-                    Some(roots) => live.insert(binding, roots),
-                    None => live.remove(&binding),
-                };
-                AliasContribution {
-                    replacing_arms: 1,
-                    roots: exit.expect("a rebound alias has an exit value"),
-                }
-            }
-            Self::Added { was_absent, roots } => {
-                if was_absent {
-                    live.remove(&binding);
-                } else {
-                    remove_additions(
-                        live.get_mut(&binding).expect("extended alias exists"),
-                        &roots,
-                    );
-                }
-                AliasContribution {
-                    replacing_arms: 0,
-                    roots,
-                }
-            }
-        }
-    }
-}
-
-fn remove_additions(live: &mut Roots, added: &Roots) {
-    for root in added {
-        let removed = live.remove(root);
-        debug_assert!(removed);
     }
 }

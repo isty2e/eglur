@@ -3,6 +3,10 @@ use eglur_driver::TrustedCatalog;
 use eglur_sema::{EffectCategory, FactState, StateScope};
 
 const BUMP: &str = "fn bump!(value: &mut i64) -> Unit { *value = 2\nyield () }\n";
+const SET: &str = "fn set!(x: &mut i64, value: i64) -> Unit { *x = value }\n";
+
+#[path = "ordered_guards.rs"]
+mod ordered_guards;
 
 fn match_errors(source: &str) -> Vec<(String, String)> {
     let catalog = TrustedCatalog::first_slice().unwrap();
@@ -80,6 +84,133 @@ fn guard_mutations_use_the_resolved_storage_roots() {
             }
         }
     }
+}
+
+#[test]
+fn guard_writes_use_the_place_selected_before_rebinding() {
+    for (initial, replacement) in [("target", "&mut local"), ("&mut local", "target")] {
+        let rhs = format!("{{ alias = {replacement}\nyield 3 }}");
+        for (operation, referent) in [
+            (format!("set!(alias, {rhs})"), initial),
+            (format!("((set!))(&mut *alias, {rhs})"), initial),
+            (format!("set!(x=alias, value={rhs})"), initial),
+            (format!("set!(value={rhs}, x=alias)"), replacement),
+            (format!("*alias = {rhs}"), initial),
+        ] {
+            let source = format!(
+                "{SET}fn f!(target: &mut i64) -> Unit {{\n\
+                 let mut local = 0\nlet mut alias = {initial}\n\
+                 match true {{ _ if {{ {operation}\nyield false }} => (), _ => () }}\n}}\n"
+            );
+            let errors = match_errors(&source);
+            if referent == "target" {
+                assert_eq!(
+                    errors,
+                    [("MATCH_GUARD_EFFECT".into(), operation)],
+                    "{source}"
+                );
+            } else {
+                assert!(errors.is_empty(), "{source}: {errors:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn named_mutable_arguments_can_capture_different_places_from_the_same_alias() {
+    let operation = "both!(second=alias, value={ alias = &mut local\nyield 3 }, first=alias)";
+    let source = format!(
+        "fn both!(first: &mut i64, value: i64, second: &mut i64) -> Unit {{\n\
+         *first = value\n*second = value\n}}\n\
+         fn f!(target: &mut i64) -> Unit {{\nlet mut local = 0\nlet mut alias = target\n\
+         match true {{ _ if {{ {operation}\nyield false }} => (), _ => () }}\n}}\n"
+    );
+    assert_eq!(
+        match_errors(&source),
+        [("MATCH_GUARD_EFFECT".into(), operation.into())]
+    );
+}
+
+#[test]
+fn mutable_receivers_and_nested_arguments_keep_independent_places() {
+    let operation = "((alias.set!))({ set!(&mut n, 4)\nalias = &mut local\nyield 3 })";
+    let source = format!(
+        "{SET}struct Counter {{\nfield mut value: i64\n\
+         fn set!(self: &mut Self, value: i64) -> Unit {{ self.value = value }}\n}}\n\
+         fn f!(target: &mut Counter) -> Unit {{\n\
+         let mut n = 0\nlet mut local = Counter {{ value: 0 }}\nlet mut alias = target\n\
+         match true {{ true if {{ {operation}\nyield false }} => () }}\n}}\n"
+    );
+    assert_eq!(
+        match_errors(&source),
+        [("MATCH_GUARD_EFFECT".into(), operation.into())]
+    );
+}
+
+#[test]
+fn assignment_and_call_summaries_use_the_original_referent() {
+    let catalog = TrustedCatalog::first_slice().unwrap();
+    for (initial, replacement) in [("&mut local", "target"), ("target", "&mut local")] {
+        let rhs = format!("{{ alias = {replacement}\nyield 3 }}");
+        for operation in [format!("*alias = {rhs}"), format!("set!(alias, {rhs})")] {
+            let source = format!(
+                "{SET}fn f!(target: &mut i64) -> Unit {{\n\
+                 let mut local = 0\nlet mut alias = {initial}\n{operation}\n}}\n"
+            );
+            let mut session = single(&source);
+            let analysis = session.resolve(&effect_profile(), Some(&catalog)).unwrap();
+            let resolution = analysis.resolution().unwrap();
+            let summary =
+                known_summary(effect_facts(resolution), source_callable(resolution, "f!"));
+            if initial == "target" {
+                assert_eq!(summary.categories(), [EffectCategory::State], "{source}");
+                assert_eq!(summary.state_scope(), StateScope::Localizable, "{source}");
+            } else {
+                assert!(summary.is_pure(), "{source}: {summary:?}");
+            }
+            assert!(session.into_diagnostics(None).diagnostics().is_empty());
+        }
+    }
+}
+
+#[test]
+fn later_operands_can_still_expose_the_original_place() {
+    for operation in [
+        "set!(alias, { alias = &mut other\nyield local })",
+        "*alias = { alias = &mut other\nyield local }",
+    ] {
+        let source = format!(
+            "{SET}fn f!() -> Unit {{\nlet mut local = 0\nlet mut other = 0\nlet mut alias = &mut local\n\
+             match true {{ _ if {{ {operation}\nyield false }} => (), _ => () }}\n}}\n"
+        );
+        assert_eq!(
+            match_errors(&source),
+            [("MATCH_GUARD_EFFECT".into(), operation.into())],
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn failed_dispatch_keeps_argument_effects_during_coverage_recovery() {
+    let operation =
+        "bounded!(alias, { set!(alias, { alias = &mut local\nyield 3 })\nyield Plain {} })";
+    let source = format!(
+        "{SET}trait Mark {{}}\nstruct Plain {{}}\n\
+         fn bounded![T: Mark](x: &mut i64, value: T) -> Unit {{ *x = 1 }}\n\
+         fn f!(target: &mut i64) -> Unit {{\nlet mut local = 0\nlet mut alias = target\n\
+         match true {{ true if {{ {operation}\nyield false }} => () }}\n}}\n"
+    );
+    assert_eq!(
+        match_errors(&source),
+        [
+            ("TRAIT_BOUND_NOT_SATISFIED".into(), operation.into()),
+            (
+                "MATCH_GUARD_EFFECT".into(),
+                "set!(alias, { alias = &mut local\nyield 3 })".into()
+            ),
+        ]
+    );
 }
 
 #[test]
@@ -239,6 +370,71 @@ fn match_result_keeps_referents_of_its_arm_bindings() {
     assert_eq!(summary.categories(), [EffectCategory::State]);
     assert_eq!(summary.state_scope(), StateScope::Localizable);
     assert!(session.into_diagnostics(None).diagnostics().is_empty());
+}
+
+#[test]
+fn copies_keep_their_roots_when_a_join_extends_the_original() {
+    let source = format!(
+        "{BUMP}{}",
+        r#"
+        fn f!(flag: Bool, target: &mut i64) -> Unit {
+            let mut x = 0
+            let mut y = 0
+            let mut alias = &mut x
+            if flag { alias = &mut y
+                yield () }
+            let saved = alias
+            bump!(alias)
+            if flag { alias = target
+                yield () }
+            match flag {
+                _ if { bump!(saved)
+                    bump!(alias)
+                    yield false } => (),
+                _ => () }
+        }
+    "#
+    );
+    assert_eq!(
+        match_errors(&source),
+        [("MATCH_GUARD_EFFECT".into(), "bump!(alias)".into())]
+    );
+}
+
+#[test]
+fn shared_aliases_follow_each_arms_escapes_and_their_join() {
+    let source = format!(
+        "{BUMP}{}",
+        r#"
+        fn f(flag: Bool) -> Unit {
+            let mut x = 0
+            let mut y = 0
+            let mut other = 0
+            let mut alias = &mut x
+            if flag { alias = &mut y
+                yield () }
+            let saved = alias
+            bump!(alias)
+            if flag {
+                let n = { yield y }
+                bump!(saved)
+                yield ()
+            } else {
+                let n = { yield other }
+                bump!(alias)
+                yield ()
+            }
+            *alias = 1
+        }
+    "#
+    );
+    assert_eq!(
+        match_errors(&source),
+        [
+            ("EFFECT_VIOLATION".into(), "bump!(saved)".into()),
+            ("EFFECT_VIOLATION".into(), "*alias = 1".into()),
+        ]
+    );
 }
 
 #[test]
