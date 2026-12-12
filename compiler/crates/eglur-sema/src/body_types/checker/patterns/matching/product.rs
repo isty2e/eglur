@@ -7,6 +7,9 @@ enum RowPart<L> {
     Constructor(CanonicalTarget),
     Field(usize),
     EndField,
+    Choice,
+    Next,
+    EndChoice,
     Literal(L),
 }
 
@@ -44,7 +47,7 @@ pub(in crate::body_types::checker) struct ProductPatterns {
     // pattern's size, even when a match contains many unrelated earlier arms.
     witnesses: HashMap<Option<CanonicalTarget>, (Rc<ProductRow>, PatternId)>,
     stopped: HashSet<Rc<ProductRow>>,
-    guarded: Option<Rc<ProductRow>>,
+    guarded: Vec<Rc<ProductRow>>,
 }
 
 #[derive(Default)]
@@ -55,13 +58,16 @@ pub(in crate::body_types::checker) struct ProductOverlap {
 }
 
 impl ProductPatterns {
+    pub(in crate::body_types::checker) fn begin_arm(&mut self) {
+        self.guarded.clear();
+    }
+
     pub(in crate::body_types::checker) fn observe(
         &mut self,
         row: Option<ProductRow>,
         head: Option<&CanonicalTarget>,
         arm: &eglur_hir::MatchArm,
     ) -> ProductOverlap {
-        self.guarded = None;
         let Some(row) = row else {
             return ProductOverlap::default();
         };
@@ -81,7 +87,7 @@ impl ProductPatterns {
                     self.witnesses.insert(head, (row, arm.pattern));
                 }
             } else if !stopped {
-                self.guarded = Some(row);
+                self.guarded.push(row);
             }
         }
         ProductOverlap {
@@ -92,9 +98,7 @@ impl ProductPatterns {
     }
 
     pub(in crate::body_types::checker) fn stop_guard(&mut self) {
-        if let Some(row) = self.guarded.take() {
-            self.stopped.insert(row);
-        }
+        self.stopped.extend(self.guarded.drain(..));
     }
 }
 
@@ -134,6 +138,7 @@ impl<'hir> ProductRowCapture<'hir> {
             PatternPlan::Child {
                 continuation:
                     PatternContinuation::Alias { .. }
+                    | PatternContinuation::Choice(_)
                     | PatternContinuation::Group
                     | PatternContinuation::Tuple { .. },
                 ..
@@ -145,6 +150,35 @@ impl<'hir> ProductRowCapture<'hir> {
     pub(super) fn enter_field(&mut self, slot: usize) {
         if let Some(parts) = &mut self.0 {
             parts.push(RowPart::Field(slot));
+        }
+    }
+
+    pub(super) fn begin_choice(&mut self) -> usize {
+        let Some(parts) = &mut self.0 else { return 0 };
+        let start = parts.len();
+        parts.push(RowPart::Choice);
+        start
+    }
+
+    pub(super) fn next_alternative(&mut self) {
+        if let Some(parts) = &mut self.0 {
+            parts.push(RowPart::Next);
+        }
+    }
+
+    pub(super) fn end_choice(
+        &mut self,
+        start: usize,
+        field: &PatternCheck<ValidatedLiteral<'hir>>,
+    ) {
+        let Some(parts) = &mut self.0 else { return };
+        if field.is_irrefutable() {
+            parts.truncate(start);
+        } else if let PatternExtent::Literal(literal) = field.extent {
+            parts.truncate(start);
+            parts.push(RowPart::Literal(literal));
+        } else {
+            parts.push(RowPart::EndChoice);
         }
     }
 
@@ -175,6 +209,9 @@ impl<'hir> ProductRowCapture<'hir> {
                 RowPart::Constructor(target) => RowPart::Constructor(target),
                 RowPart::Field(slot) => RowPart::Field(slot),
                 RowPart::EndField => RowPart::EndField,
+                RowPart::Choice => RowPart::Choice,
+                RowPart::Next => RowPart::Next,
+                RowPart::EndChoice => RowPart::EndChoice,
                 RowPart::Literal(lit) => RowPart::Literal(lit.value.for_search(strings, file)?),
             });
         }

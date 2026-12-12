@@ -50,6 +50,23 @@ fn source(width: usize, consumed: usize, selected: usize, receiver: &str, setup:
 }
 
 #[test]
+fn alternatives_share_reference_origins_only_at_the_same_projection() {
+    let source = |pattern: &str, consumed: &str| {
+        format!(
+            "fn peek(_v: &i64) -> i64 = 0\n\
+         fn f(a: i64, b: i64) -> i64 {{\nlet input = (&a, &b)\n\
+         return match input {{ {pattern} => {{ let h = own {consumed}\n\
+         let n = peek(v)\ndrop_own move h\nyield n }} }}\n}}"
+        )
+    };
+    for pattern in ["(v | v, _)", "(v, _) | (v, _)"] {
+        assert_codes(&source(pattern, "a"), &["OWNERSHIP_USE_AFTER_DISCHARGE"]);
+        assert_codes(&source(pattern, "b"), &[]);
+    }
+    super::ordered_guards::incomplete(&source("(v, _) | (_, v)", "a"));
+}
+
+#[test]
 fn named_tuple_projection_checks_only_the_selected_root() {
     for width in [2, 8] {
         let references = (0..width)

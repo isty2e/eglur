@@ -50,6 +50,9 @@ fn wildcard_copies_respect_typed_pattern_identity() {
         ("", "f16", "1.0", "1.00048828125", "1.5"),
         ("", "Opt[Bool]", "Some(true)", "Some(true)", "Some(false)"),
         ("", "Opt[i64]", "Some(1)", "Some(_)", "None"),
+        ("", "i64", "1 | 3", "1", "2"),
+        ("", "i64", "1 | 3", "3", "2"),
+        ("enum E { A\n B\n C }\n", "E", "E::A | E::C", "E::A", "E::B"),
         (
             "enum E { A(i64)\n B(i64) }\n",
             "E",

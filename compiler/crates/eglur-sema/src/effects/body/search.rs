@@ -17,14 +17,19 @@ pub(super) struct Search {
 
 pub(super) struct Arm {
     matched: Routes,
-    test: Routes,
-    partial: bool,
+    certain: Routes,
+    partial: Routes,
     falls_through: bool,
 }
 
 impl Search {
     pub(super) fn begin(state: &mut FlowState, controls: &[MatchArmControl]) -> Self {
-        let cells = controls.iter().map(|arm| arm.test.end).max().unwrap_or(1);
+        let cells = controls
+            .iter()
+            .flat_map(|arm| &arm.tests)
+            .map(|test| test.end)
+            .max()
+            .unwrap_or(1);
         state.checkpoint();
         Self {
             layer: state.active.len(),
@@ -38,38 +43,48 @@ impl Search {
     pub(super) fn enter(
         &mut self,
         state: &mut FlowState,
-        control: Option<MatchArmControl>,
+        control: Option<&MatchArmControl>,
         falls_through: bool,
     ) -> Arm {
-        let MatchTest {
-            start,
-            end,
-            partial,
-        } = control.map_or(
-            MatchTest {
-                start: 0,
-                end: self.cells,
-                partial: true,
-            },
-            |entry| entry.test,
-        );
         // Padding the last cell duplicates its membership in every test.
         let width = self.cells.next_power_of_two();
-        let test = Routes::interval(
-            self.layer,
-            width,
-            MatchTest {
-                start,
-                end: if end == self.cells { width } else { end },
-                partial,
-            },
-        );
+        let mut certain = Routes::None;
+        let mut partial = Routes::None;
+        if let Some(entry) = control.filter(|entry| !entry.tests.is_empty()) {
+            for &test in &entry.tests {
+                let interval = Routes::interval(
+                    self.layer,
+                    width,
+                    MatchTest {
+                        end: if test.end == self.cells {
+                            width
+                        } else {
+                            test.end
+                        },
+                        ..test
+                    },
+                );
+                let set = if test.partial {
+                    &mut partial
+                } else {
+                    &mut certain
+                };
+                *set = set.union(&interval);
+            }
+        } else {
+            partial = Routes::All;
+        }
+        let test = certain.union(&partial);
         let (matched, missed) = self.live.partition(&test);
         let matched = if control.is_some_and(|arm| !arm.can_enter()) {
             Routes::None
         } else {
-            if !partial && !falls_through {
-                self.live = missed;
+            if !falls_through {
+                self.live = if matches!(partial, Routes::None) {
+                    missed
+                } else {
+                    self.live.partition(&certain).1
+                };
             }
             matched
         };
@@ -84,7 +99,7 @@ impl Search {
         state.checkpoint();
         Arm {
             matched,
-            test,
+            certain,
             partial,
             falls_through,
         }
@@ -112,12 +127,13 @@ impl Search {
             let before = state.read(slot).expect("guard changed an outer slot");
             if arm.falls_through {
                 self.exits.flush(slot, before);
-                let hit = if arm.partial {
-                    state.maps.union(before, after_guard)
-                } else {
-                    after_guard
-                };
-                let next = state.maps.assign(&arm.test, before, hit);
+                let mut next = before;
+                if !matches!(arm.partial, Routes::None) {
+                    let hit = state.maps.union(before, after_guard);
+                    next = state.maps.assign(&arm.partial, before, hit);
+                }
+                // A complete alternative wins over any partial test on the same cell.
+                let next = state.maps.assign(&arm.certain, next, after_guard);
                 state.write(slot, next);
             }
             body.entry(slot).or_insert(after_guard);

@@ -406,6 +406,41 @@ pub(in super::super) enum MatchDomain {
 }
 
 impl MatchDomain {
+    pub(in super::super) fn covers_choices<'a>(
+        &self,
+        choices: impl Iterator<Item = (Option<&'a CanonicalTarget>, PatternExtent<LiteralHead>)>,
+    ) -> bool {
+        let mut rows = BTreeMap::<_, CoveredValues>::new();
+        let mut complete = 0;
+        for (head, extent) in choices {
+            if let (Self::Source(en), Some(head)) = (self, head)
+                && en.is_impossible(head)
+            {
+                continue;
+            }
+            if rows.entry(head).or_default().observe(extent, false) == HeadCoverage::Whole {
+                if head.is_none() {
+                    return true;
+                }
+                complete += 1;
+            }
+        }
+        match self {
+            Self::Source(en) => complete == en.possible(),
+            Self::Intrinsic {
+                roles: Some(roles),
+                heads,
+                ..
+            } if !heads.contains(&Possibility::Unclassified) => {
+                roles.iter().zip(heads).all(|(role, possible)| {
+                    *possible == Possibility::Impossible
+                        || matches!(rows.get(&Some(role)), Some(CoveredValues::Whole))
+                })
+            }
+            _ => false,
+        }
+    }
+
     fn roles(&self) -> Option<&[CanonicalTarget; 2]> {
         match self {
             Self::Intrinsic { roles, .. } => roles.as_ref(),
@@ -558,6 +593,9 @@ impl SourceEnumInputs {
     fn remove(&mut self, prefix: &CoveragePrefix, stopped_guard: bool) {
         use std::collections::btree_map::Entry;
 
+        if self.live == 0 {
+            return;
+        }
         let Some((variant, extent)) = self.current.take() else {
             self.live = 0;
             self.uncertain = 0;
@@ -604,6 +642,32 @@ enum SearchCoverage {
     Nested(NestedResidualCoverage),
 }
 
+impl SearchCoverage {
+    fn unreachable(&mut self) -> &mut Option<PatternId> {
+        match self {
+            Self::Flat(_, prefix) => &mut prefix.first_unreachable,
+            Self::Nested(nested) => &mut nested.first_unreachable,
+        }
+    }
+}
+
+struct GuardMatch {
+    heads: [HeadMatch; MAX_RESIDUAL_PATHS],
+    source: Option<(CanonicalTarget, PatternExtent<LiteralHead>)>,
+}
+
+/// Search visits tests in order, but a guard, a result and an ownership
+/// transfer belong to the arm, including when several alternatives match.
+pub(super) struct ArmSelection {
+    previous_unreachable: Option<PatternId>,
+    all_shadowed: bool,
+    warnings: usize,
+    carrier_start: usize,
+    entry: NormalContinuation,
+    unconditional: bool,
+    constructors: Option<ConstructorSet>,
+}
+
 pub(in super::super) struct ArmSearch {
     coverage: SearchCoverage,
     products: patterns::ProductPatterns,
@@ -612,6 +676,7 @@ pub(in super::super) struct ArmSearch {
     remaining: [RemainingInputs; MAX_RESIDUAL_PATHS],
     source_inputs: Option<Box<SourceEnumInputs>>,
     matched: [HeadMatch; MAX_RESIDUAL_PATHS],
+    guarded: Vec<GuardMatch>,
     conditional_result: bool,
     unproved_fallthrough: bool,
     used_variant_inhabitance: bool,
@@ -669,6 +734,7 @@ impl ArmSearch {
             all_patterns_checked: true,
             remaining: empty.map(RemainingInputs::new),
             matched: [HeadMatch::Miss; MAX_RESIDUAL_PATHS],
+            guarded: Vec::new(),
             conditional_result: false,
             unproved_fallthrough: false,
             used_variant_inhabitance: false,
@@ -720,12 +786,92 @@ impl ArmSearch {
 
     pub(super) fn skip_unchecked_pattern(&mut self) {
         self.all_patterns_checked = false;
+        self.reset_guard();
         self.clear_matches();
     }
 
     fn clear_matches(&mut self) {
         self.matched = [HeadMatch::Miss; MAX_RESIDUAL_PATHS];
         self.conditional_result = false;
+    }
+
+    fn reset_guard(&mut self) {
+        self.products.begin_arm();
+        self.guarded.clear();
+    }
+
+    pub(super) fn begin_arm(&mut self) -> ArmSelection {
+        self.reset_guard();
+        ArmSelection {
+            previous_unreachable: self.coverage.unreachable().take(),
+            all_shadowed: true,
+            warnings: self.shadow_warnings.len(),
+            carrier_start: match &self.coverage {
+                SearchCoverage::Flat(_, prefix) => prefix.carriers.as_ref().map_or(0, Vec::len),
+                _ => 0,
+            },
+            entry: NormalContinuation::Absent,
+            unconditional: false,
+            constructors: Some(ConstructorSet([false; 2])),
+        }
+    }
+
+    pub(super) fn include_alternative(
+        &mut self,
+        selection: &mut ArmSelection,
+        entry: NormalContinuation,
+        guarded: bool,
+    ) {
+        selection.all_shadowed &= self.coverage.unreachable().take().is_some();
+        selection.constructors = selection
+            .constructors
+            .zip(self.whole_constructors())
+            .map(|(a, b)| ConstructorSet(std::array::from_fn(|i| a.0[i] || b.0[i])));
+        if entry.is_present() {
+            selection.entry = entry;
+            selection.unconditional |= !self.conditional_result;
+        }
+        if !guarded {
+            self.remove_matches(false);
+        } else if entry.is_present() {
+            self.guarded.push(GuardMatch {
+                heads: self.matched,
+                source: self
+                    .source_inputs
+                    .as_mut()
+                    .and_then(|inputs| inputs.current.take()),
+            });
+        }
+    }
+
+    pub(super) fn finish_arm(
+        &mut self,
+        selection: ArmSelection,
+        pattern: PatternId,
+        multiple: bool,
+    ) -> (NormalContinuation, Option<ConstructorSet>) {
+        *self.coverage.unreachable() = selection
+            .previous_unreachable
+            .or(selection.all_shadowed.then_some(pattern));
+        self.conditional_result = selection.entry.is_present() && !selection.unconditional;
+        if multiple {
+            // Containment of one alternative is not containment of the arm.
+            self.shadow_warnings.truncate(selection.warnings);
+            if let SearchCoverage::Flat(_, prefix) = &mut self.coverage
+                && let Some(carriers) = &mut prefix.carriers
+            {
+                let mut combined = CarrierArm {
+                    may_select_present: false,
+                    binding: None,
+                };
+                for fact in carriers.drain(selection.carrier_start..) {
+                    combined.may_select_present |= fact.may_select_present;
+                    combined.binding = combined.binding.or(fact.binding);
+                }
+                carriers.push(combined);
+            }
+        }
+        (selection.entry, selection.constructors)
     }
 
     pub(super) fn enter(
@@ -859,7 +1005,7 @@ impl ArmSearch {
         }
     }
 
-    pub(super) fn whole_constructors(&self) -> Option<ConstructorSet> {
+    fn whole_constructors(&self) -> Option<ConstructorSet> {
         let heads = match &self.coverage {
             SearchCoverage::Flat(domain, _) => {
                 domain.roles()?;
@@ -873,15 +1019,17 @@ impl ArmSearch {
             .then(|| ConstructorSet(heads.map(|head| head == HeadMatch::All)))
     }
 
-    pub(super) fn keep_misses(&mut self) {
-        self.remove_matches(false);
-    }
-
     pub(super) fn stop_matched(&mut self) {
-        if self.matched != [HeadMatch::Miss; MAX_RESIDUAL_PATHS] {
+        if !self.guarded.is_empty() {
             self.products.stop_guard();
         }
-        self.remove_matches(true);
+        for matched in std::mem::take(&mut self.guarded) {
+            self.matched = matched.heads;
+            if let Some(inputs) = &mut self.source_inputs {
+                inputs.current = matched.source;
+            }
+            self.remove_matches(true);
+        }
     }
 
     fn remove_matches(&mut self, stopped_guard: bool) {
@@ -996,6 +1144,9 @@ mod tests {
             ("Tag::B(false)", 0b0100),
             ("Tag::B(true)", 0b1000),
             ("Tag::B(_)", 0b1100),
+            ("Tag::A(false) | Tag::B(true)", 0b1001),
+            ("Tag::B(true) | Tag::B(false)", 0b1100),
+            ("Tag::A(true) | Tag::A(_) | Tag::A(true)", 0b0011),
             ("_", 0b1111),
         ];
         let arms = patterns

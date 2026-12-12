@@ -141,12 +141,12 @@ impl TypedOwnershipOperation {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct MatchArmControl {
     pub(super) entry: NormalContinuation,
     pub(crate) constructors: Option<ConstructorSet>,
     pub(super) carrier: Option<CarrierArm>,
-    pub(crate) test: MatchTest,
+    pub(crate) tests: Vec<MatchTest>,
 }
 
 /// A half-open range in this match's partition of the subject. A partial
@@ -156,14 +156,6 @@ pub(crate) struct MatchTest {
     pub(crate) start: usize,
     pub(crate) end: usize,
     pub(crate) partial: bool,
-}
-
-impl MatchTest {
-    pub(super) const OPAQUE: Self = Self {
-        start: 0,
-        end: 1,
-        partial: true,
-    };
 }
 
 /// Whole constructors admitted at an ordered arm, in the scrutinee domain's order.
@@ -188,11 +180,11 @@ impl RejectedMatchCoverage {
 }
 
 impl MatchArmControl {
-    pub(crate) fn can_enter(self) -> bool {
+    pub(crate) fn can_enter(&self) -> bool {
         self.entry.is_present()
     }
 
-    pub(crate) fn carrier(self) -> Option<CarrierArm> {
+    pub(crate) fn carrier(&self) -> Option<CarrierArm> {
         self.carrier
     }
 }
@@ -635,11 +627,11 @@ impl BodyTypes {
         self.ownership_operations.state(&key)
     }
 
-    pub(crate) fn match_arm(&self, region: &ControlRegionKey) -> Option<MatchArmControl> {
+    pub(crate) fn match_arm(&self, region: &ControlRegionKey) -> Option<&MatchArmControl> {
         let ControlRegionKey::MatchArm { owner, arm } = region else {
             return None;
         };
-        self.match_arms.get(owner)?.get(*arm).copied()
+        self.match_arms.get(owner)?.get(*arm)
     }
 
     pub(crate) fn has_whole_constructor_entries(&self, owner: ExpressionKey) -> bool {

@@ -53,6 +53,9 @@ mod pattern_checks;
 #[path = "body_types/numeric_traversal.rs"]
 mod numeric_traversal;
 
+#[path = "body_types/or_patterns.rs"]
+mod or_patterns;
+
 #[path = "body_types/pattern_bindings.rs"]
 mod pattern_bindings;
 
