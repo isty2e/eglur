@@ -96,6 +96,75 @@ fn field_alternatives_preserve_closed_domains_and_ordered_guards() {
 }
 
 #[test]
+fn regrouping_one_field_preserves_coverage() {
+    for alternatives in [
+        "(None | Some(true)) | Some(false)",
+        "None | (Some(true) | Some(false))",
+    ] {
+        check(
+            &pick("(Opt[Bool], i64)", &format!("({alternatives}, n) => n")),
+            None,
+        );
+        check(
+            &pick(
+                "Opt[Opt[Bool]]",
+                &format!("Some({alternatives}) => 1, None => 0"),
+            ),
+            None,
+        );
+    }
+
+    check(
+        &pick(
+            "(Opt[Bool], Opt[Bool])",
+            "((Some(true | true) | None) | Some(false), Some(false) | (None | Some(true))) => 1",
+        ),
+        None,
+    );
+
+    let missing = "((None | Some(true)) | None, n)";
+    check(
+        &pick("(Opt[Bool], i64)", &format!("{missing} => n")),
+        Some(("MATCH_NON_EXHAUSTIVE", missing)),
+    );
+}
+
+#[test]
+fn regrouping_compares_tests_without_flattening_binding_diagnostics() {
+    let repeated = "Some(0 | (1 | 2))";
+    check(
+        &pick(
+            "Opt[u8]",
+            &format!("Some(n @ (0 | 1) | n @ 2) => 1, {repeated} if flag => 2, _ => 3"),
+        ),
+        Some(("MATCH_UNREACHABLE_ARM", repeated)),
+    );
+    check(
+        &pick(
+            "Opt[u8]",
+            "Some(0 | 1 | 2) => 1, Some(0 | (1 | 3)) => 2, _ => 3",
+        ),
+        None,
+    );
+    check(
+        &pick("Opt[u8]", "Some(n | (0 | 1)) => 1, _ => 2"),
+        Some(("MATCH_BINDING_MISMATCH", "(0 | 1)")),
+    );
+}
+
+#[test]
+fn regrouping_a_stopped_field_does_not_add_a_result_edge() {
+    check(
+        "fn test(n: i64) -> Bool = true\n\
+         fn f(p: Opt[u8]) -> i64 = match p {\n\
+         Some(0 | 1 | 2) if test({ return 4 }) => 1,\n\
+         Some((0 | 1) | 2) => true, _ => 3 }\n\
+         fn main!() -> Unit = ()",
+        None,
+    );
+}
+
+#[test]
 fn many_independent_choices_do_not_require_enumerating_complete_paths() {
     let fields = (0..64)
         .map(|i| format!("b{i} | b{i}"))

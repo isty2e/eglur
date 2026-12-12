@@ -282,6 +282,17 @@ fn stopped_enum_guards_discharge_only_the_matched_path() {
 }
 
 #[test]
+fn regrouping_a_stopped_field_does_not_add_a_discharge_path() {
+    checked(
+        "fn test(n: i64) -> Bool = true\n\
+         fn f(p: Opt[u8], root: Own[i64]) -> i64 = match p {\n\
+         Some(0 | (1 | 2)) if test({ drop_own move root\nreturn 4 }) => 1,\n\
+         Some(0 | 1 | 2) => 2, _ => { drop_own move root\nyield 3 } }",
+        &[],
+    );
+}
+
+#[test]
 fn an_integer_guard_that_returns_discharges_only_its_own_path() {
     let make = |some_other: &str, none: &str| {
         format!(

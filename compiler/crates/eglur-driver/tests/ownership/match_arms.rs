@@ -54,6 +54,16 @@ fn or_pattern_owns_the_carrier_once_and_runs_one_guard() {
 }
 
 #[test]
+fn regrouping_preserves_the_alias_of_an_owned_payload() {
+    checked(
+        "fn release(r: Opt[Own[i64]]) -> i64 = match move r {
+        Some(x @ (_ | _) | x) => { drop_own move x
+        yield 1 }, None => 0 }",
+        &[],
+    );
+}
+
+#[test]
 fn boolean_arms_discharge_on_reachable_paths_only() {
     let prefix = "fn f(flag: Bool, root: Own[i64]) -> Unit = match flag";
     checked(
