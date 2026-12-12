@@ -324,6 +324,14 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         callable: CallableSignature,
     ) -> Result<InvocationPlan, BodyFlow> {
         let source = context.source;
+        if callable.is_extern() {
+            return Ok(InvocationPlan::Complete(self.unsupported(
+                TypecheckCapability::CheckUnsafeExpressions,
+                source,
+                origin,
+            )));
+        }
+
         let slots = match self.bind_call_slots(source, origin, request.original, &callable, call)? {
             Outcome::Known(slots) => slots,
             outcome => return Ok(InvocationPlan::Complete(outcome.map(|_| unreachable!()))),

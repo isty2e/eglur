@@ -299,16 +299,6 @@ impl<'hir> SourceCallable<'hir> {
             Self::Extern(declaration) => declaration.body,
         }
     }
-
-    fn type_positions(self) -> (TypePosition, TypePosition) {
-        match self {
-            Self::Function(_) => (
-                TypePosition::CallableBoundary,
-                TypePosition::CallableBoundary,
-            ),
-            Self::Extern(_) => (TypePosition::ExternParameter, TypePosition::ExternReturn),
-        }
-    }
 }
 
 struct SignatureResolver<'input, 'hir> {
@@ -456,6 +446,14 @@ enum TypePosition {
 }
 
 impl TypePosition {
+    const fn callable_boundaries(is_extern: bool) -> (Self, Self) {
+        if is_extern {
+            (Self::ExternParameter, Self::ExternReturn)
+        } else {
+            (Self::CallableBoundary, Self::CallableBoundary)
+        }
+    }
+
     const fn is_extern(self) -> bool {
         matches!(
             self,

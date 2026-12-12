@@ -744,22 +744,12 @@ impl<'input, 'hir> SignatureResolver<'input, 'hir> {
                     requirements,
                     ..
                 } => {
-                    let external_kind = self
+                    let is_extern = self
                         .external_names
                         .and_then(|names| names.declaration(declaration.id()))
-                        .map(|external| external.kind());
-                    let parameter_position =
-                        if external_kind == Some(DeclarationKind::ExternFunction) {
-                            TypePosition::ExternParameter
-                        } else {
-                            TypePosition::CallableBoundary
-                        };
-                    let result_position = if external_kind == Some(DeclarationKind::ExternFunction)
-                    {
-                        TypePosition::ExternReturn
-                    } else {
-                        TypePosition::CallableBoundary
-                    };
+                        .is_some_and(|external| external.kind() == DeclarationKind::ExternFunction);
+                    let (parameter_position, result_position) =
+                        TypePosition::callable_boundaries(is_extern);
                     let parameters = parameters
                         .iter()
                         .map(|parameter| {
@@ -799,6 +789,7 @@ impl<'input, 'hir> SignatureResolver<'input, 'hir> {
                         id,
                         declaration: target.clone(),
                         bang: *bang,
+                        is_extern,
                         generic_parameters,
                         parameters: parameters.into_boxed_slice(),
                         result,

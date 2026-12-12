@@ -91,7 +91,10 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                         .callable(callable)
                         .cloned()
                         .ok_or(BodyTypingError::UnknownCallable(callable))?;
-                    if callable.body().is_some() {
+                    if callable.is_extern() {
+                        self.bodies
+                            .insert(declaration, SemanticFact::NotApplicable)?;
+                    } else if callable.body().is_some() {
                         self.check_callable_body(declaration, &callable)?;
                     }
                 }
