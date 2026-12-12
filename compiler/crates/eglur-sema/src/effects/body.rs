@@ -17,9 +17,9 @@ use crate::resolve::PatternBindingQueryError;
 use crate::{
     BodyTypes, CallableSignature, CallableSignatureId, CanonicalTarget, CheckedDispatch,
     CheckedInvocation, DeclarationCollection, DeclarationSignature, DeclarationSignatures, DefId,
-    ExpressionKey, FactState, InvocationTarget, LocalBindingId, ModuleId, NameResolution,
-    ReduceByCommitment, ReferenceMutability, ResolutionKey, ResolvedName, SemanticSource,
-    TraitEvidence, TypeKind, TypeStoreError,
+    ExpressionKey, FactState, InvocationFact, InvocationTarget, LocalBindingId, ModuleId,
+    NameResolution, ReduceByCommitment, ReferenceMutability, ResolutionKey, ResolvedName,
+    SemanticSource, TraitEvidence, TypeKind, TypeStoreError,
 };
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -36,11 +36,11 @@ pub(super) struct MutablePath {
 }
 
 impl MutablePath {
-    fn new(roots: impl IntoIterator<Item = MutableRoot>) -> Self {
+    fn at_use(roots: BTreeSet<MutableRoot>, state: &FlowState) -> Self {
+        // Later operands can expose a captured place, but cannot retarget it.
         Self {
-            roots: roots
-                .into_iter()
-                .collect::<BTreeSet<_>>()
+            roots: state
+                .account_for_escape(roots)
                 .into_iter()
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
@@ -342,37 +342,46 @@ impl EffectBodyState {
     }
 }
 
-impl BodyCollector<'_> {
-    fn record_call(
+impl<'analysis> BodyCollector<'analysis> {
+    fn call_facts(
         &mut self,
-        expression: ExprId,
-        site: EffectSite,
-        state: &FlowState,
-    ) -> Result<(), EffectBodyError> {
-        let key = ExpressionKey::new(self.module, expression);
+        key: ExpressionKey,
+    ) -> Result<Option<(&'analysis InvocationFact, &'analysis CheckedInvocation)>, EffectBodyError>
+    {
         let invocation = match self.body_types.invocation(key) {
             FactState::Known(invocation) => invocation,
             FactState::Poisoned(poison) => {
                 self.block_on_poison(poison)?;
-                return Ok(());
+                return Ok(None);
             }
             FactState::Unperformed | FactState::NotApplicable => {
                 self.block_on_unperformed();
-                return Ok(());
+                return Ok(None);
             }
         };
         let checked = match self.trait_evidence.invocation(key) {
             FactState::Known(checked) => checked,
             FactState::Poisoned(poison) => {
                 self.block_on_poison(poison)?;
-                return Ok(());
+                return Ok(None);
             }
             FactState::Unperformed | FactState::NotApplicable => {
                 self.block_on_unperformed();
-                return Ok(());
+                return Ok(None);
             }
         };
-        let (dispatch, bang) = match invocation.target() {
+        Ok(Some((invocation, checked)))
+    }
+
+    fn record_call(
+        &mut self,
+        key: ExpressionKey,
+        target: &InvocationTarget,
+        checked: &CheckedInvocation,
+        site: EffectSite,
+        mutable_paths: impl Iterator<Item = MutablePath>,
+    ) -> Result<(), EffectBodyError> {
+        let (dispatch, bang) = match target {
             InvocationTarget::TensorConstructor {
                 declaration,
                 constructor,
@@ -422,44 +431,11 @@ impl BodyCollector<'_> {
                 (EffectDispatch::CallableValue, false)
             }
         };
-        let mutable_paths = match invocation.target() {
-            InvocationTarget::TensorConstructor { .. } => Vec::new(),
-            InvocationTarget::Constructor { .. } => Vec::new(),
-            InvocationTarget::CallableValue { .. } => Vec::new(),
-            InvocationTarget::Callable(instance) => {
-                let instance = self
-                    .body_types
-                    .callable_instance(*instance)
-                    .ok_or(EffectBodyError::UnknownCallableInstance(*instance))?;
-                let signature = self.signatures.callable(instance.signature()).ok_or(
-                    EffectBodyError::UnknownCallableSignature(instance.signature()),
-                )?;
-                if signature.parameters().len() != invocation.arguments().len() {
-                    return Err(EffectBodyError::InvocationArityMismatch(key));
-                }
-                signature
-                    .parameters()
-                    .iter()
-                    .zip(invocation.arguments())
-                    .filter_map(|(parameter, &argument)| {
-                        matches!(
-                            self.signatures.types().kind(parameter.ty()),
-                            Ok(TypeKind::Reference {
-                                mutability: ReferenceMutability::Mutable,
-                                ..
-                            })
-                        )
-                        .then_some(argument.expression())
-                    })
-                    .map(|argument| self.expression_roots(argument, state).map(MutablePath::new))
-                    .collect::<Result<Vec<_>, _>>()?
-            }
-        };
         self.operations.push(EffectOperation::Call(EffectCall {
             site,
             dispatch,
             bang,
-            mutable_paths: mutable_paths.into_boxed_slice(),
+            mutable_paths: mutable_paths.collect(),
         }));
         Ok(())
     }
@@ -566,14 +542,20 @@ impl BodyCollector<'_> {
             && let Some(crate::TypedPlaceKind::Local(binding)) =
                 typed.place().map(crate::TypedPlace::kind)
         {
-            return Ok(BTreeSet::from([
-                state.account_for_escape(MutableRoot::Local(*binding))
-            ]));
+            return Ok(BTreeSet::from([MutableRoot::Local(*binding)]));
         }
-        self.expression_roots(target, state)
+        self.capture_roots(target, state)
     }
 
     fn expression_roots(
+        &self,
+        expression: ExprId,
+        state: &FlowState,
+    ) -> Result<BTreeSet<MutableRoot>, EffectBodyError> {
+        Ok(state.account_for_escape(self.capture_roots(expression, state)?))
+    }
+
+    fn capture_roots(
         &self,
         expression: ExprId,
         state: &FlowState,
@@ -674,11 +656,7 @@ impl BodyCollector<'_> {
                 }
             }
         }
-        // Escape projection is idempotent and this query does not mutate state.
-        Ok(roots
-            .into_iter()
-            .map(|root| state.account_for_escape(root))
-            .collect())
+        Ok(roots)
     }
 }
 

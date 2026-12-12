@@ -345,9 +345,16 @@ impl InvocationFact {
 
     /// Returns arguments in normative source evaluation order.
     pub fn evaluation_order(&self) -> impl ExactSizeIterator<Item = &InvocationArgument> {
+        self.evaluation_slots().map(|(_, argument)| argument)
+    }
+
+    /// Retains the parameter index when visiting arguments in source order.
+    pub(crate) fn evaluation_slots(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = (usize, &InvocationArgument)> + ExactSizeIterator {
         self.evaluation_order
             .iter()
-            .map(|&index| &self.arguments[index])
+            .map(|&index| (index, &self.arguments[index]))
     }
 }
 

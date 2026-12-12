@@ -111,11 +111,17 @@ impl FlowState {
         }
     }
 
-    pub(super) fn account_for_escape(&self, root: MutableRoot) -> MutableRoot {
-        match root {
-            MutableRoot::Local(binding) if self.escaped.contains(&binding) => MutableRoot::Nonlocal,
-            other => other,
+    pub(super) fn account_for_escape(&self, mut roots: Roots) -> Roots {
+        if !self.escaped.is_empty() {
+            let original_len = roots.len();
+            roots.retain(|root| {
+                !matches!(root, MutableRoot::Local(binding) if self.escaped.contains(binding))
+            });
+            if roots.len() != original_len {
+                roots.insert(MutableRoot::Nonlocal);
+            }
         }
+        roots
     }
 
     pub(super) fn begin_fork(&mut self, arm_count: usize) {

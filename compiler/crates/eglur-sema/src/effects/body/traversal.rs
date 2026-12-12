@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use super::*;
-use eglur_hir::MatchArm;
+use eglur_hir::{CallArgument, MatchArm};
 
 enum Branch<'hir> {
     Expression(ExprId),
@@ -12,9 +12,17 @@ enum Branch<'hir> {
 enum Step<'hir> {
     Expression(ExprId),
     Statement(StmtId),
-    Call(ExprId, OriginId),
+    CaptureArgument(ExprId, usize),
+    Call {
+        key: ExpressionKey,
+        origin: OriginId,
+        target: &'hir InvocationTarget,
+        checked: &'hir CheckedInvocation,
+        start: usize,
+    },
     Bind(PatternId, Option<ExprId>),
-    Assign(OriginId, ExprId, ExprId),
+    AssignmentTarget(OriginId, ExprId, ExprId),
+    Assign(OriginId, ExprId, ExprId, BTreeSet<MutableRoot>),
     Escape(ExprId),
     Match(ExprId, &'hir [MatchArm]),
     EndGuard,
@@ -32,6 +40,7 @@ impl BodyCollector<'_> {
         state: &mut FlowState,
     ) -> Result<(), EffectBodyError> {
         let mut pending = vec![Step::Expression(expression)];
+        let mut captured = Vec::new();
         let mut in_guard = false;
         let mut rejected_match = None;
         while let Some(step) = pending.pop() {
@@ -45,12 +54,28 @@ impl BodyCollector<'_> {
                     if self.rejected.is_some_and(|sites| sites.contains_key(&id)) {
                         pending.push(Step::RestoreRejectedMatch(rejected_match.replace(id)));
                     }
-                    self.schedule_expression(id, &mut pending)?;
+                    self.schedule_expression(id, &mut pending, captured.len())?;
                 }
                 Step::RestoreRejectedMatch(previous) => rejected_match = previous,
                 Step::EndGuard => in_guard = false,
                 Step::Statement(id) => self.schedule_statement(id, &mut pending)?,
-                Step::Call(id, origin) => self.record_call(id, site(origin), state)?,
+                Step::CaptureArgument(id, slot) => {
+                    captured.push((slot, self.capture_roots(id, state)?));
+                }
+                Step::Call {
+                    key,
+                    origin,
+                    target,
+                    checked,
+                    start,
+                } => {
+                    // Nested calls drain only their own operands. Publish in parameter order.
+                    captured[start..].sort_unstable_by_key(|(slot, _)| *slot);
+                    let paths = captured
+                        .drain(start..)
+                        .map(|(_, roots)| MutablePath::at_use(roots, state));
+                    self.record_call(key, target, checked, site(origin), paths)?;
+                }
                 Step::Bind(pattern, initializer) => {
                     let roots = initializer.map_or_else(
                         || Ok(BTreeSet::new()),
@@ -58,8 +83,15 @@ impl BodyCollector<'_> {
                     )?;
                     self.bind_aliases(pattern, &roots, state)?;
                 }
-                Step::Assign(origin, target, value) => {
-                    self.finish_assignment(site(origin), target, value, state)?;
+                Step::AssignmentTarget(origin, target, value) => {
+                    if let Some(roots) = self.capture_target(target, state)? {
+                        pending.push(Step::Assign(origin, target, value, roots));
+                    }
+                    pending.push(Step::Expression(value));
+                }
+                Step::Assign(origin, target, value, roots) => {
+                    let path = MutablePath::at_use(roots, state);
+                    self.finish_assignment(site(origin), target, value, path, state)?;
                 }
                 Step::Escape(id) => state.mark_escaping(self.expression_roots(id, state)?),
                 Step::Match(scrutinee, arms) => {
@@ -107,6 +139,7 @@ impl BodyCollector<'_> {
         &mut self,
         id: ExprId,
         pending: &mut Vec<Step<'hir>>,
+        capture_start: usize,
     ) -> Result<(), EffectBodyError>
     where
         Self: 'hir,
@@ -130,35 +163,30 @@ impl BodyCollector<'_> {
             | ExprKind::Unsafe(operand)
             | ExprKind::Result(operand)
             | ExprKind::Checked(operand) => pending.push(Step::Expression(*operand)),
-            ExprKind::Call(call) => {
-                pending.push(Step::Call(id, expression.origin()));
-                pending.extend(
-                    call.arguments
-                        .iter()
-                        .rev()
-                        .map(|arg| Step::Expression(arg.value)),
-                );
-                pending.push(Step::Expression(call.callee));
-            }
-            ExprKind::CatalogCall(call) => {
-                pending.push(Step::Call(id, expression.origin()));
-                pending.extend(
-                    call.arguments
-                        .iter()
-                        .rev()
-                        .map(|arg| Step::Expression(arg.value)),
-                );
-            }
-            ExprKind::DTypeCall(call) => {
-                pending.push(Step::Call(id, expression.origin()));
-                pending.extend(
-                    call.arguments
-                        .iter()
-                        .rev()
-                        .map(|arg| Step::Expression(arg.value)),
-                );
-                pending.push(Step::Expression(call.callee));
-            }
+            ExprKind::Call(call) => self.schedule_call(
+                id,
+                expression.origin(),
+                Some(call.callee),
+                &call.arguments,
+                pending,
+                capture_start,
+            )?,
+            ExprKind::CatalogCall(call) => self.schedule_call(
+                id,
+                expression.origin(),
+                None,
+                &call.arguments,
+                pending,
+                capture_start,
+            )?,
+            ExprKind::DTypeCall(call) => self.schedule_call(
+                id,
+                expression.origin(),
+                Some(call.callee),
+                &call.arguments,
+                pending,
+                capture_start,
+            )?,
             ExprKind::Member { receiver, .. } => {
                 if !matches!(
                     self.names.fact(ResolutionKey::Expression {
@@ -183,16 +211,14 @@ impl BodyCollector<'_> {
                             .ordinary
                             .as_ref()
                             .expect("ordinary commitment retains an ordinary candidate");
-                        pending.push(Step::Call(id, expression.origin()));
-                        pending.extend(
-                            ordinary
-                                .call
-                                .arguments
-                                .iter()
-                                .rev()
-                                .map(|arg| Step::Expression(arg.value)),
-                        );
-                        pending.push(Step::Expression(ordinary.call.callee));
+                        self.schedule_call(
+                            id,
+                            expression.origin(),
+                            Some(ordinary.call.callee),
+                            &ordinary.call.arguments,
+                            pending,
+                            capture_start,
+                        )?;
                     }
                     FactState::Known(ReduceByCommitment::TensorSingle) => {
                         let single = candidate
@@ -285,6 +311,73 @@ impl BodyCollector<'_> {
         Ok(())
     }
 
+    fn schedule_call<'hir>(
+        &mut self,
+        id: ExprId,
+        origin: OriginId,
+        callee: Option<ExprId>,
+        arguments: &[CallArgument],
+        pending: &mut Vec<Step<'hir>>,
+        capture_start: usize,
+    ) -> Result<(), EffectBodyError>
+    where
+        Self: 'hir,
+    {
+        let key = ExpressionKey::new(self.module, id);
+        let facts = self.call_facts(key)?;
+        if let Some((invocation, checked)) = facts {
+            pending.push(Step::Call {
+                key,
+                origin,
+                target: invocation.target(),
+                checked,
+                start: capture_start,
+            });
+        }
+
+        if let Some((invocation, CheckedInvocation::Static { .. })) = facts
+            && let InvocationTarget::Callable(instance) = invocation.target()
+        {
+            let instance = self
+                .body_types
+                .callable_instance(*instance)
+                .ok_or(EffectBodyError::UnknownCallableInstance(*instance))?;
+            let signature = self.signatures.callable(instance.signature()).ok_or(
+                EffectBodyError::UnknownCallableSignature(instance.signature()),
+            )?;
+            let parameters = signature.parameters();
+            if parameters.len() != invocation.arguments().len() {
+                return Err(EffectBodyError::InvocationArityMismatch(key));
+            }
+
+            // Static method slots already include the receiver, even for grouped callees.
+            for (slot, argument) in invocation.evaluation_slots().rev() {
+                if matches!(
+                    self.signatures.types().kind(parameters[slot].ty()),
+                    Ok(TypeKind::Reference {
+                        mutability: ReferenceMutability::Mutable,
+                        ..
+                    })
+                ) {
+                    pending.push(Step::CaptureArgument(argument.expression(), slot));
+                }
+                pending.push(Step::Expression(argument.expression()));
+            }
+        } else {
+            // Visit written children even when the call itself has no usable facts.
+            pending.extend(
+                arguments
+                    .iter()
+                    .rev()
+                    .map(|arg| Step::Expression(arg.value)),
+            );
+            if let Some(callee) = callee {
+                pending.push(Step::Expression(callee));
+            }
+        }
+        Ok(())
+    }
+
     fn schedule_statement(
         &self,
         id: StmtId,
@@ -306,8 +399,7 @@ impl BodyCollector<'_> {
                 }
             }
             StmtKind::Assign { target, value } => {
-                pending.push(Step::Assign(statement.origin(), *target, *value));
-                pending.push(Step::Expression(*value));
+                pending.push(Step::AssignmentTarget(statement.origin(), *target, *value));
                 pending.push(Step::Expression(*target));
             }
             StmtKind::While { condition, body } => {
@@ -340,42 +432,48 @@ impl BodyCollector<'_> {
         Ok(())
     }
 
+    fn capture_target(
+        &self,
+        target: ExprId,
+        state: &FlowState,
+    ) -> Result<Option<BTreeSet<MutableRoot>>, EffectBodyError> {
+        let target_expression = self
+            .body
+            .expression(target)
+            .ok_or(EffectBodyError::WrongBodyExpression(target))?;
+        if matches!(target_expression.kind(), ExprKind::Hole) {
+            return Ok(None);
+        }
+        if self.rejected.is_some()
+            && !matches!(
+                self.body_types.expression(ExpressionKey::new(self.module, target)),
+                FactState::Known(typed) if typed.place().is_some_and(crate::TypedPlace::is_writable)
+            )
+        {
+            return Ok(None);
+        }
+        self.assignment_roots(target, state).map(Some)
+    }
+
     fn finish_assignment(
         &mut self,
         site: EffectSite,
         target: ExprId,
         value: ExprId,
+        path: MutablePath,
         state: &mut FlowState,
     ) -> Result<(), EffectBodyError> {
-        let target_expression = self
-            .body
-            .expression(target)
-            .ok_or(EffectBodyError::WrongBodyExpression(target))?;
-        if !matches!(target_expression.kind(), ExprKind::Hole) {
-            if self.rejected.is_some()
-                && !matches!(
-                    self.body_types.expression(ExpressionKey::new(self.module, target)),
-                    FactState::Known(typed) if typed.place().is_some_and(crate::TypedPlace::is_writable)
-                )
-            {
-                return Ok(());
-            }
-            let target_roots = self.assignment_roots(target, state)?;
-            self.operations
-                .push(EffectOperation::Mutation(EffectMutation {
-                    site,
-                    path: MutablePath::new(target_roots.iter().cloned()),
-                }));
-            if target_roots.iter().any(|root| {
-                matches!(
-                    root,
-                    MutableRoot::Boundary(_) | MutableRoot::Nonlocal | MutableRoot::Unknown
-                )
-            }) {
-                state.mark_escaping(self.expression_roots(value, state)?);
-            }
-            self.update_reference_alias(target, value, state)?;
+        let escapes = path.roots().iter().any(|root| {
+            matches!(
+                root,
+                MutableRoot::Boundary(_) | MutableRoot::Nonlocal | MutableRoot::Unknown
+            )
+        });
+        self.operations
+            .push(EffectOperation::Mutation(EffectMutation { site, path }));
+        if escapes {
+            state.mark_escaping(self.expression_roots(value, state)?);
         }
-        Ok(())
+        self.update_reference_alias(target, value, state)
     }
 }
