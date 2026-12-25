@@ -1,5 +1,7 @@
 use super::*;
 
+pub(super) mod alternatives;
+
 #[derive(Default)]
 pub(in super::super) struct PatternBindingScratch {
     modules: Vec<Vec<Option<BodyScratch>>>,

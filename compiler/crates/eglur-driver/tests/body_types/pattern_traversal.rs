@@ -231,29 +231,33 @@ fn deep_pattern_duplicate_check_follows_type_compatibility() {
 }
 
 #[test]
+fn deep_or_patterns_share_a_typed_binding() {
+    let source = option_match(240, "i64", "value | value", "value");
+    check_pattern(&source, &[], |resolution, trace| {
+        assert!(!trace.has_missing());
+        assert_i64_binding(resolution, "value");
+        assert_eq!(resolution.names().locals().len(), 2);
+    });
+}
+
+#[test]
 fn deep_unsupported_patterns_leave_bindings_unperformed() {
-    for (declarations, ty, pattern) in [
-        ("", "i64", "value | value"),
-        (
-            "enum Named[T] { Value { item: T } }\n",
-            "Named[i64]",
-            "Named::Value { item: value }",
-        ),
-    ] {
-        let source = format!("{declarations}{}", option_match(240, ty, pattern, "value"));
-        check_pattern(&source, &[], |resolution, trace| {
-            assert!(matches!(local(resolution, "value"), FactState::Unperformed));
-            assert_eq!(
-                trace
-                    .missing()
-                    .map(|entry| entry.capability())
-                    .collect::<Vec<_>>(),
-                [CompileCapability::Typecheck(
-                    TypecheckCapability::CheckAdvancedPatterns
-                )]
-            );
-        });
-    }
+    let source = format!(
+        "enum Named[T] {{ Value {{ item: T }} }}\n{}",
+        option_match(240, "Named[i64]", "Named::Value { item: value }", "value")
+    );
+    check_pattern(&source, &[], |resolution, trace| {
+        assert!(matches!(local(resolution, "value"), FactState::Unperformed));
+        assert_eq!(
+            trace
+                .missing()
+                .map(|entry| entry.capability())
+                .collect::<Vec<_>>(),
+            [CompileCapability::Typecheck(
+                TypecheckCapability::CheckAdvancedPatterns
+            )]
+        );
+    });
 }
 
 #[test]

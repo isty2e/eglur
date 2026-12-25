@@ -44,7 +44,7 @@ impl MatchPartition {
         for row in self.heads.into_values() {
             let end = start + row.cells.len() + usize::from(!row.complete);
             for (index, extent) in row.tests {
-                arms[index].test = match extent {
+                arms[index].tests.push(match extent {
                     PatternExtent::Literal(cell) => MatchTest {
                         start: start + cell,
                         end: start + cell + 1,
@@ -55,16 +55,16 @@ impl MatchPartition {
                         end,
                         partial: !matches!(extent, PatternExtent::All),
                     },
-                };
+                });
             }
             start = end;
         }
         for index in self.wildcards {
-            arms[index].test = MatchTest {
+            arms[index].tests.push(MatchTest {
                 start: 0,
                 end: start.max(1),
                 partial: false,
-            };
+            });
         }
     }
 }

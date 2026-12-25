@@ -37,6 +37,33 @@ pub(super) fn checked(source: &str, expected: &[&str]) -> DiagnosticSnapshot {
 }
 
 #[test]
+fn or_pattern_owns_the_carrier_once_and_runs_one_guard() {
+    checked(
+        "fn release(r: Res[Own[i64], Str]) -> i64 = match move r {
+        (whole @ Ok(_)) | (whole @ Err(_)) => { drop_own move whole
+        yield 1 } }",
+        &[],
+    );
+    checked(
+        "fn choose(p: Opt[(Bool, Bool)], side: Own[i64]) -> i64 = match p {
+        Some((x, _)) | Some((_, x)) if { drop_own move side
+        yield x } => 1, Some(_) => 0, None => { drop_own move side
+        yield 2 } }",
+        &[],
+    );
+}
+
+#[test]
+fn regrouping_preserves_the_alias_of_an_owned_payload() {
+    checked(
+        "fn release(r: Opt[Own[i64]]) -> i64 = match move r {
+        Some(x @ (_ | _) | x) => { drop_own move x
+        yield 1 }, None => 0 }",
+        &[],
+    );
+}
+
+#[test]
 fn boolean_arms_discharge_on_reachable_paths_only() {
     let prefix = "fn f(flag: Bool, root: Own[i64]) -> Unit = match flag";
     checked(

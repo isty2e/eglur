@@ -633,42 +633,57 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             search.skip_unchecked_pattern();
         }
         match pattern {
-            Outcome::Known(mut pattern) => {
-                let restriction = self.selected_variant_restriction(&pattern)?;
-                if arm.guard.is_none()
-                    && let Some(test) =
-                        pattern.take_field_test(&mut frame.strings, context.source.file())?
-                {
-                    frame.tuple_columns.record(frame.next_arm, test);
-                }
-                let (pattern, row, required_tuples) =
-                    pattern.for_search(&mut frame.strings, context.source.file(), use_nested)?;
-                if let Some(partition) = &mut frame.partition {
-                    partition.observe(frame.next_arm, &pattern);
-                }
+            Outcome::Known(patterns) => {
                 self.install_match_bindings(module, arm.pattern)?;
-                let refine_guard = arm.guard.is_some()
-                    && self.recorder.supports(CompileCapability::Typecheck(
-                        TypecheckCapability::AnalyzeInhabitance,
-                    ));
-                while let Some(leaf) = frame
-                    .search
-                    .as_ref()
-                    .and_then(|search| search.pending_leaf(&pattern, refine_guard))
-                {
-                    self.check_match_leaf(&mut frame.search, leaf)?;
+                let multiple = patterns.len() > 1;
+                if arm.guard.is_none() {
+                    frame.tuple_columns.count_rows(patterns.len());
                 }
-                if let Some(search) = &mut frame.search {
-                    let witness = if search.needs_witness(&pattern) {
-                        self.match_entry_possibility(pattern.witness.as_ref(), &required_tuples)?
-                    } else {
-                        (Possibility::Unclassified, false)
-                    };
-                    entry = entry.strict(search.enter(arm, pattern, row, witness, restriction));
-                    constructors = search.whole_constructors();
-                    if arm.guard.is_none() {
-                        search.keep_misses();
+                let mut selection = frame.search.as_mut().map(ArmSearch::begin_arm);
+                for mut pattern in patterns {
+                    let restriction = self.selected_variant_restriction(&pattern)?;
+                    if arm.guard.is_none()
+                        && let Some(test) =
+                            pattern.take_field_test(&mut frame.strings, context.source.file())?
+                    {
+                        frame.tuple_columns.record(frame.next_arm, test);
                     }
+                    let (pattern, row, required_tuples) = pattern.for_search(
+                        &mut frame.strings,
+                        context.source.file(),
+                        use_nested,
+                    )?;
+                    if let Some(partition) = &mut frame.partition {
+                        partition.observe(frame.next_arm, &pattern);
+                    }
+                    let refine_guard = arm.guard.is_some()
+                        && self.recorder.supports(CompileCapability::Typecheck(
+                            TypecheckCapability::AnalyzeInhabitance,
+                        ));
+                    while let Some(leaf) = frame
+                        .search
+                        .as_ref()
+                        .and_then(|search| search.pending_leaf(&pattern, refine_guard))
+                    {
+                        self.check_match_leaf(&mut frame.search, leaf)?;
+                    }
+                    if let (Some(search), Some(selection)) = (&mut frame.search, &mut selection) {
+                        let witness = if search.needs_witness(&pattern) {
+                            self.match_entry_possibility(
+                                pattern.witness.as_ref(),
+                                &required_tuples,
+                            )?
+                        } else {
+                            (Possibility::Unclassified, false)
+                        };
+                        let path = search.enter(arm, pattern, row, witness, restriction);
+                        search.include_alternative(selection, path, arm.guard.is_some());
+                    }
+                }
+                if let (Some(search), Some(selection)) = (&mut frame.search, selection) {
+                    let (path, heads) = search.finish_arm(selection, arm.pattern, multiple);
+                    entry = entry.strict(path);
+                    constructors = heads;
                 }
             }
             Outcome::Poisoned(found) => {
@@ -682,7 +697,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             entry,
             constructors,
             carrier: None,
-            test: MatchTest::OPAQUE,
+            tests: Vec::new(),
         });
         if let Some(guard) = &arm.guard {
             let bool_ty = self.primitive(PrimitiveType::Bool)?;

@@ -133,7 +133,7 @@ impl BodyCollector<'_> {
                         state.record_result(frame.owner, result);
                         continue;
                     };
-                    let control = frame.controls.get(frame.next).copied();
+                    let control = frame.controls.get(frame.next);
                     let falls_through = arm
                         .guard
                         .as_ref()

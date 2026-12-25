@@ -447,13 +447,35 @@ impl BodyAnalyzer<'_> {
         subject: &ValueProvenance,
         state: &mut FlowState,
     ) -> Result<(), OwnershipAnalysisError> {
-        use std::borrow::Cow;
-
         if !state.has_input() || subject.is_empty() {
             return Ok(());
         }
-        let mut pending = vec![(pattern, Cow::Borrowed(subject))];
-        while let Some((id, provenance)) = pending.pop() {
+        enum Step {
+            Visit(PatternId),
+            Field(usize, PatternId),
+            LeaveField,
+        }
+        let mut pending = vec![Step::Visit(pattern)];
+        let mut path = Vec::new();
+        let mut projections: Vec<ValueProvenance> = Vec::new();
+        let mut alternatives = None;
+        while let Some(step) = pending.pop() {
+            let id = match step {
+                Step::Visit(id) => id,
+                Step::Field(index, id) => {
+                    let field = projections.last().unwrap_or(subject).projected(index);
+                    projections.push(field);
+                    path.push(index);
+                    pending.push(Step::LeaveField);
+                    id
+                }
+                Step::LeaveField => {
+                    projections.pop();
+                    path.pop();
+                    continue;
+                }
+            };
+            let provenance = projections.last().unwrap_or(subject);
             let pattern = self
                 .body
                 .pattern(id)
@@ -471,35 +493,46 @@ impl BodyAnalyzer<'_> {
                             body: self.body.id(),
                             origin: name.origin(),
                         })?;
-                    let holds_reference = self.binding_contains_reference(binding)?;
-                    if holds_reference {
-                        self.record_local_region(binding);
-                    }
                     if let PatternKind::Alias { pattern, .. } = pattern.kind() {
-                        if holds_reference {
-                            state.set_alias(binding, provenance.as_ref().clone());
+                        pending.push(Step::Visit(*pattern));
+                    }
+                    if self.binding_contains_reference(binding)? {
+                        if let Some(paths) = &mut alternatives {
+                            // Alternatives share a local, not necessarily its source.
+                            // Only an identical projection establishes one origin
+                            // without knowing which alternative was selected.
+                            match BTreeMap::entry(paths, binding) {
+                                std::collections::btree_map::Entry::Occupied(previous) => {
+                                    if previous.get() != &path {
+                                        self.unperformed = true;
+                                    }
+                                    continue;
+                                }
+                                std::collections::btree_map::Entry::Vacant(slot) => {
+                                    slot.insert(path.clone());
+                                }
+                            }
                         }
-                        pending.push((*pattern, provenance));
-                    } else if holds_reference {
-                        state.set_alias(binding, provenance.into_owned());
+                        self.record_local_region(binding);
+                        state.set_alias(binding, provenance.clone());
                     }
                 }
-                PatternKind::Group(inner) => pending.push((*inner, provenance)),
+                PatternKind::Group(inner) => pending.push(Step::Visit(*inner)),
+                PatternKind::Or(patterns) => {
+                    alternatives.get_or_insert_with(BTreeMap::new);
+                    pending.extend(patterns.iter().rev().copied().map(Step::Visit));
+                }
                 PatternKind::Tuple(elements) => {
                     for (index, element) in elements.iter().enumerate().rev() {
                         if let eglur_hir::PatternElement::Pattern(inner) = element {
-                            let projected = provenance.projected(index);
-                            if !projected.is_empty() {
-                                pending.push((*inner, Cow::Owned(projected)));
-                            }
+                            pending.push(Step::Field(index, *inner));
                         }
                     }
                 }
                 PatternKind::Wildcard | PatternKind::Unit | PatternKind::Literal(_) => {}
-                PatternKind::Or(_)
-                | PatternKind::Struct { .. }
-                | PatternKind::Variant { .. }
-                | PatternKind::Invalid => self.unperformed = true,
+                PatternKind::Struct { .. } | PatternKind::Variant { .. } | PatternKind::Invalid => {
+                    self.unperformed |= !provenance.is_empty()
+                }
             }
         }
         Ok(())

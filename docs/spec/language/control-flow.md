@@ -74,6 +74,11 @@ Rules:
 1. Scrutinee expression MUST be evaluated exactly once.
 2. Arms are tested in source order, top-to-bottom.
 3. The first arm whose pattern matches and whose guard (if present) evaluates to `true` is selected.
+   At each `|`, try alternatives from left to right. The first one that
+   matches supplies the bindings. Discard bindings from failed alternatives.
+   Once the entire pattern matches, evaluate the arm's guard at most once.
+   If the guard is false, continue with the next arm without retrying any
+   alternative, including one nested inside the pattern.
 4. Except for the valid zero-arm case in Rule 14, compilation MUST fail with
    `MATCH_NON_EXHAUSTIVE` if any possible scrutinee value is left uncovered.
    For a fixed-width integer, `Nat`, or `PositiveNat`, unguarded integer
@@ -150,6 +155,18 @@ Rules:
 17. Pattern, guard, arm-expression, effect, and ownership validation still runs
     for every written arm before coverage and reachability diagnostics under the
     precedence below.
+
+For example, both alternatives below match `pair`. The first binds `x` to
+`false`, so the guard fails and the match returns `0`. Write two guarded
+arms to try the second binding after the first guard fails.
+
+```eglur
+let pair = (false, true)
+let result_code = match pair {
+  (x, true) | (false, x) if x => 1,
+  _ => 0,
+}
+```
 
 v0.1 required pattern set:
 

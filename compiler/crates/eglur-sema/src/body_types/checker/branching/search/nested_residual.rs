@@ -80,7 +80,7 @@ pub(super) struct NestedResidualCoverage {
     option_roles: Option<[CanonicalTarget; 2]>,
     rows: Box<[Row]>,
     analyzed: bool,
-    first_unreachable: Option<PatternId>,
+    pub(super) first_unreachable: Option<PatternId>,
     unclassified_entry: bool,
 }
 

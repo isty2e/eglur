@@ -17,6 +17,60 @@ fn run_conditional_fixture(id: &str) -> eglur_driver::CompletedExecution {
 }
 
 #[test]
+fn or_pattern_commits_the_first_binding_before_the_guard() {
+    for (id, expected) in [
+        ("CFL-or-patterns-may-share-one-binding-name-and-type", "4"),
+        (
+            "CFL-false-guard-skips-remaining-or-pattern-alternatives",
+            "0",
+        ),
+    ] {
+        let result = run_conditional_fixture(id);
+        assert_eq!(ok_str(result.value()), expected);
+    }
+}
+
+#[test]
+fn nested_alternatives_roll_back_failed_bindings_and_do_not_retry_the_guard() {
+    for (input, expected) in [
+        ("(false, true)", "0"),
+        ("(false, false)", "0"),
+        ("(true, true)", "1"),
+    ] {
+        let source = format!(
+            "fn main!() -> Res[Str, Str] {{\n let p = Some({input})\n\
+             let n = match p {{ Some((x, true) | (false, x)) if x => 1, _ => 0 }}\n\
+             yield Ok(to_str(n)) }}"
+        );
+        let (program, catalog, profile) = compile_single(&source);
+        assert_eq!(
+            ok_str(completed(&program, &catalog, &profile).value()),
+            expected
+        );
+    }
+}
+
+#[test]
+fn reversing_alternatives_changes_the_value_seen_by_the_guard() {
+    for (pattern, expected) in [
+        ("(x, true) | (false, x)", "0"),
+        ("(false, x) | (x, true)", "1"),
+        ("(x, false) | (false, x)", "1"),
+    ] {
+        let source = format!(
+            "fn main!() -> Res[Str, Str] {{\n let p = (false, true)\n\
+             let n = match p {{ {pattern} if x => 1, _ => 0 }}\n\
+             yield Ok(to_str(n)) }}"
+        );
+        let (program, catalog, profile) = compile_single(&source);
+        assert_eq!(
+            ok_str(completed(&program, &catalog, &profile).value()),
+            expected
+        );
+    }
+}
+
+#[test]
 fn contained_product_pattern_keeps_first_match() {
     let result = run_conditional_fixture("CFL-contained-product-pattern-keeps-first-match");
     assert_eq!(result.process_status(), 0);

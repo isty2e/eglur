@@ -354,6 +354,22 @@ tests:
     value:
       kind: Ok
       repr: '"4"'
+- id: CFL-false-guard-skips-remaining-or-pattern-alternatives
+  category: control_flow
+  title: a false guard advances to the next arm even when another alternative matches
+  code: |
+    fn main!() -> Res[Str, Str] {
+      let pair = (false, true)
+      let n = match pair {
+        (x, true) | (false, x) if x => 1,
+        _ => 0,
+      }
+      yield Ok(to_str(n))
+    }
+  expect:
+    value:
+      kind: Ok
+      repr: '"0"'
 - id: CFL-nested-or-pattern-must-preserve-binding-types
   category: control_flow
   title: nested or-pattern alternatives must preserve same-named binding types

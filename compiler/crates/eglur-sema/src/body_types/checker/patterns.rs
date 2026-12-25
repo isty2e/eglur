@@ -23,9 +23,47 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         context: BodyContext<'_, '_>,
         root: PatternId,
         overlap: Option<(OriginId, OriginId)>,
+        alternatives: bindings::alternatives::Alternatives<'_>,
     ) -> Result<Option<Poison>, BodyFlow> {
         let source = context.source;
-        if let Some(duplicate) = self.pattern_bindings.duplicate(context.module, root) {
+        if alternatives.has_choices() {
+            if let Some(failure) = alternatives.failure() {
+                use bindings::alternatives::BindingFailure;
+                let name = failure.name;
+                let mut data = BTreeMap::new();
+                let reason = match failure.kind {
+                    BindingFailure::Duplicate => {
+                        return self
+                            .type_error(
+                                source,
+                                failure.origin,
+                                "PATTERN_DUPLICATE_BINDING",
+                                format!("pattern binding `{name}` is duplicated"),
+                                BTreeMap::from([("name".into(), name.into())]),
+                            )
+                            .map(Some);
+                    }
+                    BindingFailure::Missing => "missing_binding",
+                    BindingFailure::Extra => "extra_binding",
+                    BindingFailure::Type(left, right) => {
+                        data.insert("left_type".into(), self.format_type(left)?.into());
+                        data.insert("right_type".into(), self.format_type(right)?.into());
+                        "binding_type"
+                    }
+                };
+                data.insert("binding".into(), name.into());
+                data.insert("reason".into(), reason.into());
+                return self
+                    .type_error(
+                        source,
+                        failure.origin,
+                        "MATCH_BINDING_MISMATCH",
+                        format!("match binding mismatch for `{name}` between alternatives"),
+                        data,
+                    )
+                    .map(Some);
+            }
+        } else if let Some(duplicate) = self.pattern_bindings.duplicate(context.module, root) {
             let pattern = context
                 .body
                 .pattern(duplicate.pattern)

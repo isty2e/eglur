@@ -1,3 +1,4 @@
+use super::bindings::alternatives::{Alternatives, Choice};
 use super::*;
 
 mod product;
@@ -33,6 +34,19 @@ struct ValidatedLiteral<'hir> {
 enum ValidatedValue<'hir> {
     Known(PatternValue),
     String(&'hir Literal),
+}
+
+impl ValidatedLiteral<'_> {
+    fn same_test(self, other: Self) -> bool {
+        self.exact_domain == other.exact_domain
+            && match (self.value, other.value) {
+                (ValidatedValue::Known(a), ValidatedValue::Known(b)) => a == b,
+                (ValidatedValue::String(a), ValidatedValue::String(b)) => a
+                    .string_value()
+                    .is_some_and(|text| Some(text) == b.string_value()),
+                _ => false,
+            }
+    }
 }
 
 pub(in super::super) struct ValidatedMatchPattern<'hir> {
@@ -75,8 +89,29 @@ impl<'hir> TupleProjection<'hir> {
 
 struct PatternRequirements {
     tuple_types: Option<Vec<TypeId>>,
-    selected_variants: Option<Vec<(TypeId, CanonicalTarget)>>,
+    selected_variants: Option<Vec<Requirement>>,
     include_intrinsic_variants: bool,
+    choice_depth: usize,
+}
+
+enum Requirement {
+    Variant(TypeId, CanonicalTarget),
+    Begin,
+    Next,
+    End,
+}
+
+impl PatternRequirements {
+    fn choice(&mut self, boundary: Requirement) {
+        match boundary {
+            Requirement::Begin => self.choice_depth += 1,
+            Requirement::End => self.choice_depth -= 1,
+            _ => {}
+        }
+        if let Some(requirements) = &mut self.selected_variants {
+            requirements.push(boundary);
+        }
+    }
 }
 
 impl ValidatedMatchPattern<'_> {
@@ -175,6 +210,7 @@ enum PatternPlan<'hir> {
 }
 
 enum PatternContinuation<'hir> {
+    Choice(Box<ChoiceFrame<'hir>>),
     Alias {
         binding: LocalBindingId,
         expected: TypeId,
@@ -194,6 +230,32 @@ enum PatternContinuation<'hir> {
         declaration: CanonicalTarget,
         check: PatternCheck<ValidatedLiteral<'hir>>,
     },
+}
+
+struct ChoiceFrame<'hir> {
+    patterns: &'hir [PatternId],
+    index: usize,
+    bindings: Choice<'hir>,
+    row_start: Option<usize>,
+}
+
+// Binding validation visits every written choice. Coverage and structural
+// equality see a single ordered choice until another field is entered.
+struct FieldChoice<'hir> {
+    depth: usize,
+    tests: Vec<PatternCheck<ValidatedLiteral<'hir>>>,
+    alias: Option<LocalBindingId>,
+}
+
+impl<'hir> FieldChoice<'hir> {
+    fn push(&mut self, mut check: PatternCheck<ValidatedLiteral<'hir>>) {
+        // An alias around a group also binds branches emitted before the
+        // walk returns to the alias itself.
+        if let Some(binding) = self.alias {
+            check = check.bind_whole(binding);
+        }
+        self.tests.push(check);
+    }
 }
 
 struct PatternElementCursor<'hir> {
@@ -234,12 +296,14 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         pattern_id: PatternId,
         expected: TypeId,
         search: Option<&branching::ArmSearch>,
-    ) -> Result<Outcome<ValidatedMatchPattern<'body>>, BodyFlow> {
+    ) -> Result<Outcome<Vec<ValidatedMatchPattern<'body>>>, BodyFlow> {
         context
             .body
             .pattern(pattern_id)
             .ok_or(BodyTypingError::WrongBodyPattern(pattern_id))?;
         self.pattern_bindings.begin(context.module, pattern_id);
+        let mut alternatives = Alternatives::default();
+        let mut leaves: Vec<ValidatedMatchPattern<'body>> = Vec::new();
         let mut owners = matches!(
             self.signatures.types().ownership_root(expected)?,
             Some(crate::OwnershipRoot::Optional { .. } | crate::OwnershipRoot::Result { .. })
@@ -248,19 +312,23 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         let mut pending = (pattern_id, expected);
         let mut continuations = Vec::new();
         let mut field_depth = 0usize;
+        let mut field_choices = Vec::<FieldChoice>::new();
         let mut projection = TupleProjection::default();
         let tuple_scrutinee = matches!(self.signatures.types().kind(expected)?, TypeKind::Tuple(_));
         let capture_witness = search.is_some_and(branching::ArmSearch::checks_nested);
-        let mut requirements = PatternRequirements {
+        let new_requirements = || PatternRequirements {
+            choice_depth: 0,
             tuple_types: capture_witness.then(Vec::new),
             selected_variants: search.map(|_| Vec::new()),
             include_intrinsic_variants: search.is_some_and(branching::ArmSearch::has_open_domain),
         };
         let never = self.signatures.types().never();
-        let mut row = ProductRowCapture::new(matches!(
+        let mut requirements = new_requirements();
+        let capture_row = matches!(
             self.signatures.types().kind(expected)?,
             TypeKind::Nominal { .. } | TypeKind::Tuple(_)
-        ));
+        );
+        let mut row = ProductRowCapture::new(capture_row);
         loop {
             let mut expected_type = pending.1;
             let mut plan = self.prepare_match_pattern(
@@ -269,6 +337,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 pending.1,
                 owners.as_mut(),
                 &mut requirements,
+                &mut alternatives,
             )?;
             row.visit(&plan);
             if pending.1 == never
@@ -282,13 +351,29 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                         pattern,
                         expected,
                         field,
-                        continuation,
+                        mut continuation,
                     } => {
                         if let Some(slot) = field {
                             row.enter_field(slot);
                             field_depth += 1;
                         }
-                        continuations.push((continuation, field, expected_type));
+                        let active = field_choices.last_mut().filter(|f| f.depth == field_depth);
+                        match (&mut continuation, active) {
+                            (PatternContinuation::Choice(choice), None) if field_depth != 0 => {
+                                field_choices.push(FieldChoice {
+                                    depth: field_depth,
+                                    tests: Vec::new(),
+                                    alias: None,
+                                });
+                                choice.row_start = Some(row.begin_choice());
+                                requirements.choice(Requirement::Begin);
+                            }
+                            (PatternContinuation::Alias { binding, .. }, Some(field)) => {
+                                field.alias.get_or_insert(*binding);
+                            }
+                            _ => {}
+                        }
+                        continuations.push((continuation, field, expected_type, leaves.len()));
                         pending = (pattern, expected);
                         break;
                     }
@@ -306,23 +391,115 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                                 None => PatternWitness::Value(expected_type),
                             });
                         }
-                        let Some((continuation, field, parent_type)) = continuations.pop() else {
+                        let Some((continuation, field, parent_type, start)) = continuations.pop()
+                        else {
                             if matches!(outcome, Outcome::Known(_))
                                 && let Some(poison) = self.match_binding_error(
                                     context,
                                     pattern_id,
                                     owners.and_then(|b| b.overlap),
+                                    alternatives,
                                 )?
                             {
                                 return Ok(Outcome::Poisoned(poison));
                             }
-                            return Ok(outcome.map(|head| ValidatedMatchPattern {
-                                head,
-                                product: row,
-                                requirements,
-                                projection,
+                            return Ok(outcome.map(|head| {
+                                if leaves.is_empty() {
+                                    leaves.push(ValidatedMatchPattern {
+                                        head,
+                                        product: row,
+                                        requirements,
+                                        projection,
+                                    });
+                                }
+                                leaves
                             }));
                         };
+                        if let PatternContinuation::Choice(mut choice) = continuation {
+                            let Outcome::Known(child) = outcome else {
+                                return Ok(outcome.map(|_| unreachable!()));
+                            };
+                            let id = choice.patterns[choice.index];
+                            let origin = context
+                                .body
+                                .pattern(id)
+                                .ok_or(BodyTypingError::WrongBodyPattern(id))?
+                                .origin();
+                            choice.index += 1;
+                            let next = choice.patterns.get(choice.index).copied();
+                            alternatives.finish_branch(
+                                &mut choice.bindings,
+                                origin,
+                                next.is_some(),
+                            );
+
+                            if field_depth == 0 {
+                                // Top-level alternatives feed ordered search one at a time.
+                                if leaves.len() == start {
+                                    leaves.push(ValidatedMatchPattern {
+                                        head: child,
+                                        product: std::mem::replace(
+                                            &mut row,
+                                            ProductRowCapture::new(capture_row),
+                                        ),
+                                        requirements: std::mem::replace(
+                                            &mut requirements,
+                                            new_requirements(),
+                                        ),
+                                        projection: std::mem::take(&mut projection),
+                                    });
+                                }
+                            } else if next.is_some() {
+                                field_choices
+                                    .last_mut()
+                                    .expect("open field choice")
+                                    .push(child);
+                                row.next_alternative();
+                                requirements.choice(Requirement::Next);
+                            } else {
+                                // The last branch of a nested choice also ends the
+                                // enclosing alternative. Only the outer choice reduces it.
+                                let check = if let Some(start) = choice.row_start {
+                                    let mut field = field_choices.pop().expect("open field choice");
+                                    field.push(child);
+                                    let check = self.field_choice(parent_type, field.tests)?;
+                                    row.end_choice(start, &check);
+                                    requirements.choice(Requirement::End);
+                                    check
+                                } else {
+                                    child
+                                };
+                                expected_type = parent_type;
+                                plan = PatternPlan::Complete(Outcome::Known(check));
+                                continue;
+                            }
+                            if let Some(next) = next {
+                                continuations.push((
+                                    PatternContinuation::Choice(choice),
+                                    None,
+                                    parent_type,
+                                    leaves.len(),
+                                ));
+                                pending = (next, parent_type);
+                                break;
+                            }
+                            expected_type = parent_type;
+                            plan =
+                                PatternPlan::Complete(Outcome::Known(PatternCheck::irrefutable()));
+                            continue;
+                        }
+                        if let PatternContinuation::Alias { binding, .. } = &continuation {
+                            if field_depth == 0 {
+                                for leaf in &mut leaves[start..] {
+                                    leaf.head.binding = Some(RootPatternBinding::Whole(*binding));
+                                }
+                            } else if let Some(field) = field_choices.last_mut()
+                                && field.depth == field_depth
+                                && field.alias == Some(*binding)
+                            {
+                                field.alias = None;
+                            }
+                        }
                         if let Some(slot) = field {
                             row.leave_field();
                             field_depth -= 1;
@@ -342,6 +519,47 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         }
     }
 
+    fn field_choice<'body>(
+        &mut self,
+        ty: TypeId,
+        fields: Vec<PatternCheck<ValidatedLiteral<'body>>>,
+    ) -> Result<PatternCheck<ValidatedLiteral<'body>>, BodyFlow> {
+        if let Some(index) = fields.iter().position(PatternCheck::is_irrefutable) {
+            return Ok(fields.into_iter().nth(index).expect("irrefutable choice"));
+        }
+        if let Some(first) = fields.first()
+            && first.constructor.is_none()
+            && let PatternExtent::Literal(literal) = first.extent
+            && fields.iter().skip(1).all(|field| field.constructor.is_none()
+                && matches!(field.extent, PatternExtent::Literal(other) if literal.same_test(other)))
+        {
+            return Ok(fields.into_iter().next().expect("first literal"));
+        }
+        let complete = self.tuple_field_domain(ty)?.is_some_and(|domain| {
+            domain.covers_choices(fields.iter().map(|field| {
+                let extent = match field.extent {
+                    PatternExtent::All => PatternExtent::All,
+                    PatternExtent::Literal(ValidatedLiteral {
+                        value: ValidatedValue::Known(value),
+                        exact_domain,
+                    }) => PatternExtent::Literal(LiteralHead {
+                        value,
+                        exact_domain,
+                    }),
+                    _ => PatternExtent::Partial,
+                };
+                (field.constructor.as_ref(), extent)
+            }))
+        });
+        let mut field = if complete {
+            PatternCheck::irrefutable()
+        } else {
+            PatternCheck::partial()
+        };
+        field.requires_never = fields.iter().all(|f| f.requires_never);
+        Ok(field)
+    }
+
     fn prepare_match_pattern<'body>(
         &mut self,
         context: BodyContext<'_, 'body>,
@@ -349,6 +567,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         expected: TypeId,
         owners: Option<&mut CarrierBindings>,
         requirements: &mut PatternRequirements,
+        alternatives: &mut Alternatives<'body>,
     ) -> Result<PatternPlan<'body>, BodyFlow> {
         let BodyContext {
             module,
@@ -405,6 +624,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 )?;
                 self.pattern_bindings
                     .observe(binding, pattern_id, name.origin())?;
+                alternatives.bind(binding, name, expected);
                 self.pattern_bindings.type_binding(binding, expected)?;
                 if let Some(owners) = owners
                     && self.signatures.types().ownership_root(expected)?.is_some()
@@ -427,6 +647,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 )?;
                 self.pattern_bindings
                     .observe(binding, pattern_id, name.origin())?;
+                alternatives.bind(binding, name, expected);
                 let enclosing = match owners {
                     Some(owners) if self.signatures.types().ownership_root(expected)?.is_some() => {
                         owners.enter_alias(name.origin())
@@ -513,7 +734,9 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 }
             }
             PatternKind::Tuple(elements) => {
-                if let Some(tuples) = &mut requirements.tuple_types {
+                if requirements.choice_depth == 0
+                    && let Some(tuples) = &mut requirements.tuple_types
+                {
                     tuples.push(expected);
                 }
                 self.prepare_tuple_pattern(context, pattern_id, elements, expected)
@@ -521,13 +744,24 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             PatternKind::Variant { payload, .. } => {
                 self.prepare_variant_pattern(context, pattern_id, payload, expected, requirements)
             }
-            PatternKind::Or(_) | PatternKind::Struct { .. } => {
-                Ok(PatternPlan::Complete(self.unsupported(
-                    TypecheckCapability::CheckAdvancedPatterns,
-                    source,
-                    pattern.origin(),
-                )))
-            }
+            PatternKind::Or(patterns) => Ok(PatternPlan::Child {
+                pattern: *patterns
+                    .first()
+                    .ok_or(BodyTypingError::WrongBodyPattern(pattern_id))?,
+                expected,
+                field: None,
+                continuation: PatternContinuation::Choice(Box::new(ChoiceFrame {
+                    patterns,
+                    index: 0,
+                    bindings: alternatives.begin(),
+                    row_start: None,
+                })),
+            }),
+            PatternKind::Struct { .. } => Ok(PatternPlan::Complete(self.unsupported(
+                TypecheckCapability::CheckAdvancedPatterns,
+                source,
+                pattern.origin(),
+            ))),
             PatternKind::Invalid => Ok(PatternPlan::Complete(Outcome::Poisoned(
                 source.invalid_poison(pattern.origin()).cloned().ok_or(
                     BodyTypingError::MissingOriginSpan {
@@ -767,7 +1001,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     && (requirements.include_intrinsic_variants
                         || matches!(contract.declaration, CanonicalTarget::Source(_)))
                 {
-                    variants.push((expected, contract.declaration.clone()));
+                    variants.push(Requirement::Variant(expected, contract.declaration.clone()));
                 }
                 let mut cursor = PatternElementCursor::new(elements);
                 let Some((pattern, type_index)) = cursor.next(arity) else {
@@ -830,6 +1064,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         owners: Option<&mut CarrierBindings>,
     ) -> Result<PatternPlan<'body>, BodyFlow> {
         match continuation {
+            PatternContinuation::Choice(_) => unreachable!("choices resume in the pattern walk"),
             PatternContinuation::Alias {
                 binding,
                 expected,
@@ -1165,10 +1400,43 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         ));
         let mut result = VariantRestriction::None;
         if let Some(variants) = &pattern.requirements.selected_variants {
-            for (ty, head) in variants {
-                result.include(self.variant_possibility(*ty, head)?, supported);
-                if matches!(result, VariantRestriction::Impossible) {
-                    break;
+            use VariantRestriction as R;
+            let mut stack = Vec::new();
+            for requirement in variants {
+                match requirement {
+                    Requirement::Variant(ty, head) => {
+                        if !matches!(result, R::Impossible) {
+                            result.include(self.variant_possibility(*ty, head)?, supported);
+                        }
+                    }
+                    Requirement::Begin => {
+                        stack.push((result, R::Impossible));
+                        result = R::None;
+                    }
+                    Requirement::Next | Requirement::End => {
+                        let (prefix, previous) = stack.pop().expect("open pattern choice");
+                        let any = match (previous, result) {
+                            (R::None, _) | (_, R::None) => R::None,
+                            (R::AnalyzedPossible, _) | (_, R::AnalyzedPossible) => {
+                                R::AnalyzedPossible
+                            }
+                            (R::Undecided(c), _) | (_, R::Undecided(c)) => R::Undecided(c),
+                            _ => R::Impossible,
+                        };
+                        if matches!(requirement, Requirement::Next) {
+                            stack.push((prefix, any));
+                            result = R::None;
+                        } else {
+                            result = match (prefix, any) {
+                                (R::Impossible, _) | (_, R::Impossible) => R::Impossible,
+                                (R::Undecided(c), _) | (_, R::Undecided(c)) => R::Undecided(c),
+                                (R::AnalyzedPossible, _) | (_, R::AnalyzedPossible) => {
+                                    R::AnalyzedPossible
+                                }
+                                _ => R::None,
+                            };
+                        }
+                    }
                 }
             }
         }
