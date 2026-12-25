@@ -32,25 +32,60 @@ impl TupleRefinement {
 #[derive(Default)]
 pub(in super::super) struct TupleColumns {
     columns: BTreeMap<usize, Column>,
+    refinement: TupleRefinement,
     unguarded: usize,
 }
 
 struct Column {
     ty: TypeId,
+    rows: usize,
+    used_inhabitance: bool,
     tests: Vec<(usize, Option<CanonicalTarget>, PatternExtent<LiteralHead>)>,
 }
 
 impl TupleColumns {
-    pub(in super::super) fn count_rows(&mut self, count: usize) {
-        self.unguarded += count;
-    }
-
-    pub(in super::super) fn record(&mut self, arm: usize, test: patterns::FieldTest) {
-        let column = self.columns.entry(test.slot).or_insert_with(|| Column {
-            ty: test.ty,
-            tests: Vec::new(),
-        });
-        column.tests.push((arm, test.constructor, test.extent));
+    pub(in super::super) fn record(&mut self, arm: usize, row: patterns::ProjectedRow) {
+        use patterns::ProjectedRow;
+        self.unguarded += 1;
+        match row {
+            ProjectedRow::Complete { used_inhabitance } => {
+                // A complete row needs no other proof. Prefer one with no dependencies.
+                if !matches!(self.refinement.verdict, Some(FieldVerdict::Complete))
+                    || !used_inhabitance
+                {
+                    self.refinement = TupleRefinement {
+                        verdict: Some(FieldVerdict::Complete),
+                        used_inhabitance,
+                    };
+                }
+            }
+            ProjectedRow::NeedsInhabitance => {
+                self.refinement
+                    .verdict
+                    .get_or_insert(FieldVerdict::NeedsInhabitance);
+            }
+            ProjectedRow::Column {
+                slot,
+                ty,
+                first,
+                rest,
+                used_inhabitance,
+            } => {
+                let column = self.columns.entry(slot).or_insert_with(|| Column {
+                    ty,
+                    rows: 0,
+                    used_inhabitance: false,
+                    tests: Vec::new(),
+                });
+                column.rows += 1;
+                column.used_inhabitance |= used_inhabitance;
+                column.tests.push((arm, first.0, first.1));
+                column
+                    .tests
+                    .extend(rest.into_iter().map(|(c, e)| (arm, c, e)));
+            }
+            ProjectedRow::Other => {}
+        }
     }
 
     pub(in super::super) fn resolve(
@@ -59,10 +94,13 @@ impl TupleColumns {
         tuple: TypeId,
         arms: &[eglur_hir::MatchArm],
     ) -> Result<TupleRefinement, BodyFlow> {
-        if self.columns.is_empty() {
-            return Ok(TupleRefinement::default());
+        if matches!(self.refinement.verdict, Some(FieldVerdict::Complete)) {
+            return Ok(self.refinement);
         }
-        let mut missing_inhabitance = false;
+        let mut missing_inhabitance = matches!(
+            self.refinement.verdict,
+            Some(FieldVerdict::NeedsInhabitance)
+        );
         for column in self.columns.into_values() {
             let Some(domain) = checker.tuple_field_domain(column.ty)? else {
                 missing_inhabitance = true;
@@ -72,7 +110,7 @@ impl TupleColumns {
                 continue;
             }
             // Full coverage is monotone under extra arms. A missing value is not.
-            let exclusive = column.tests.len() == self.unguarded;
+            let exclusive = column.rows == self.unguarded;
             let mut prefix = CoveragePrefix::new(&domain);
             // No ordered entry analysis runs for a projected field. An unsettled
             // constructor must not become a positive proof by enumerating its name.
@@ -97,7 +135,7 @@ impl TupleColumns {
             return Ok(match possible {
                 Possibility::Possible => TupleRefinement {
                     verdict: Some(verdict),
-                    used_inhabitance: used || domain.uses_inhabitance(),
+                    used_inhabitance: used || domain.uses_inhabitance() || column.used_inhabitance,
                 },
                 Possibility::Unclassified if !used => TupleRefinement {
                     verdict: Some(FieldVerdict::NeedsInhabitance),

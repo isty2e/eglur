@@ -65,19 +65,61 @@ fn a_complete_column_needs_no_help_from_other_columns() {
 
 #[test]
 fn a_complete_column_does_not_remove_a_later_arm() {
-    let arms = "(true, _) => 0, (false, _) => 1, _ => false";
+    for arms in [
+        "(true, _) => 0, (false, _) => 1, _ => false",
+        "(true | false, _) => 0, _ => false",
+        "(true, _) | (false, _) => 0, _ => false",
+    ] {
+        check(
+            &pick("(Bool, Bool)", arms),
+            Some(("MATCH_ARM_TYPE_MISMATCH", "false")),
+        );
+    }
+    for consumed in [
+        "(true, _) => { drop_own move r }, (false, _) => { drop_own move r }",
+        "(true | false, _) => { drop_own move r }",
+    ] {
+        let source = format!(
+            "fn f(x: (Bool, Bool), r: Own[i64]) -> Unit = match x {{ {consumed}, _ => () }}\nfn main!() -> Unit = ()"
+        );
+        let result = attempt(&source);
+        let eglur_driver::CompileAttempt::Rejected(errors) = result else {
+            panic!("{}", result.render_human())
+        };
+        assert_eq!(
+            errors.errors().first_error().code().as_str(),
+            "OWNERSHIP_PATH_UNBALANCED"
+        );
+    }
+}
+
+#[test]
+fn tuple_choice_tests_survive_a_complete_projection() {
+    for arms in [
+        "(true | false, true) => 0, (_, true) => 1, _ => 2",
+        "(true | false, _) => 0, _ if flag => 1, _ => 2",
+        "(true | false, true) => 0, (_, false) => 1",
+        "(true | false, true | false) => 0",
+    ] {
+        check(&pick("(Bool, Bool)", arms), None);
+    }
+    for pattern in ["(true | false, _)", "(_, _)"] {
+        let arms = format!("{pattern} => 0, {pattern} if flag => 1, _ => 2");
+        check(
+            &pick("(Bool, Bool)", &arms),
+            Some(("MATCH_UNREACHABLE_ARM", pattern)),
+        );
+    }
     check(
-        &pick("(Bool, Bool)", arms),
-        Some(("MATCH_ARM_TYPE_MISMATCH", "false")),
+        &pick("(Bool, Bool)", "(_, _) => 0, _ => 1"),
+        Some(("MATCH_UNREACHABLE_ARM", "_")),
     );
-    let source = "fn f(x: (Bool, Bool), r: Own[i64]) -> Unit = match x { (true, _) => { drop_own move r }, (false, _) => { drop_own move r }, _ => () }\nfn main!() -> Unit = ()";
-    let result = attempt(source);
-    let eglur_driver::CompileAttempt::Rejected(errors) = result else {
-        panic!("{}", result.render_human())
-    };
-    assert_eq!(
-        errors.errors().first_error().code().as_str(),
-        "OWNERSHIP_PATH_UNBALANCED"
+    check(
+        &pick(
+            "((Bool, Bool), Bool)",
+            "((true | false, _), _) => 0, _ => 1",
+        ),
+        None,
     );
 }
 
@@ -174,12 +216,12 @@ fn tuple_arms_cannot_select_an_impossible_variant() {
 }
 
 #[test]
-fn tuple_variant_requirements_in_a_reduced_profile() {
+fn tuple_inhabitance_demands_follow_the_proof() {
     use eglur_driver::{
         CompileAttempt, CompileDisposition, ProgramMode, SupportProfile, SupportProfileId,
         TrustedCatalog,
     };
-    use eglur_sema::{CompileCapability, TypecheckCapability};
+    use eglur_sema::{CompileCapability, DemandDisposition, TypecheckCapability};
     let cap = CompileCapability::Typecheck(TypecheckCapability::AnalyzeInhabitance);
     let full = SupportProfile::semantic_core_v1();
     let reduced = SupportProfile::compile_only(
@@ -189,6 +231,26 @@ fn tuple_variant_requirements_in_a_reduced_profile() {
     )
     .unwrap();
     let catalog = TrustedCatalog::first_slice().unwrap();
+    let verify = |source: &str, profile: &SupportProfile, demand, expected| {
+        let mut session = super::session(source);
+        let analysis = session
+            .resolve_for(ProgramMode::Executable, profile, Some(&catalog))
+            .unwrap();
+        let actual = analysis
+            .trace()
+            .entries()
+            .iter()
+            .find(|entry| entry.capability() == cap)
+            .map(|entry| entry.disposition());
+        assert_eq!(actual, demand, "{source}");
+        let attempt = CompileAttempt::finalize(session.seal(None).unwrap(), None).unwrap();
+        assert_eq!(
+            attempt.disposition(),
+            expected,
+            "{source}: {}",
+            attempt.render_human()
+        );
+    };
     for (field, pattern, expected) in [
         ("Tag", "Tag::Dead(_)", CompileDisposition::Unsupported),
         ("Opt[Never]", "Some(_)", CompileDisposition::Unsupported),
@@ -202,21 +264,88 @@ fn tuple_variant_requirements_in_a_reduced_profile() {
                 &format!("({pattern}, _) => 1, _ => 2")
             )
         );
-        let mut session = super::session(&source);
-        let analysis = session
-            .resolve_for(ProgramMode::Executable, &reduced, Some(&catalog))
-            .unwrap();
-        assert_eq!(
-            analysis
-                .trace()
-                .missing()
-                .any(|entry| entry.capability() == cap),
-            expected == CompileDisposition::Unsupported,
-            "{source}"
+        verify(
+            &source,
+            &reduced,
+            (expected == CompileDisposition::Unsupported).then_some(DemandDisposition::Missing),
+            expected,
         );
-        let attempt = CompileAttempt::finalize(session.seal(None).unwrap(), None).unwrap();
-        assert_eq!(attempt.disposition(), expected, "{source}");
     }
+    let tag = |third: &str, ty: &str, arms: &str| {
+        format!("enum Tag {{ A\nB\n{third} }}\n{}", pick(ty, arms))
+    };
+    let pair = "(Tag, Bool)";
+    for third in ["Dead(Never)", "C"] {
+        for arms in [
+            "(Tag::A | Tag::B, _) => 1, _ => 2",
+            "(Tag::A, _) | (Tag::B, _) => 1, _ => 2",
+            "(Tag::A | Tag::B, _) if flag => 1, _ => 2",
+            "(Tag::A | Tag::B, _) => 1, (_, true | false) => 2",
+            "(_, true | false) => 2, (Tag::A | Tag::B, _) => 1",
+        ] {
+            for profile in [&full, &reduced] {
+                verify(
+                    &tag(third, pair, arms),
+                    profile,
+                    None,
+                    CompileDisposition::Succeeded,
+                );
+            }
+        }
+    }
+    for (ty, pattern) in [
+        (pair, "(Tag::A | Tag::B, _)"),
+        ("((Tag, Bool), Bool)", "((Tag::A | Tag::B, _), _)"),
+        (pair, "(Tag::A | Tag::B, true | false)"),
+    ] {
+        let source = tag("Dead(Never)", ty, &format!("{pattern} => 1"));
+        verify(
+            &source,
+            &full,
+            Some(DemandDisposition::Satisfied),
+            CompileDisposition::Succeeded,
+        );
+        verify(
+            &source,
+            &reduced,
+            Some(DemandDisposition::Missing),
+            CompileDisposition::Unsupported,
+        );
+        for profile in [&full, &reduced] {
+            let fallback = tag("Dead(Never)", ty, &format!("{pattern} => 1, _ => 2"));
+            verify(&fallback, profile, None, CompileDisposition::Succeeded);
+        }
+    }
+    for arms in [
+        "((true | false, _) | (_, Tag::A | Tag::B), _) => 1",
+        "((_, Tag::A | Tag::B) | (true | false, _), _) => 1",
+    ] {
+        let source = tag("Dead(Never)", "((Bool, Tag), Bool)", arms);
+        for profile in [&full, &reduced] {
+            verify(&source, profile, None, CompileDisposition::Succeeded);
+        }
+    }
+    let live = |arms| tag("C", pair, arms);
+    let gap = live("(Tag::A | Tag::B, _) => 1");
+    verify(
+        &gap,
+        &full,
+        Some(DemandDisposition::Satisfied),
+        CompileDisposition::Rejected,
+    );
+    verify(
+        &gap,
+        &reduced,
+        Some(DemandDisposition::Missing),
+        CompileDisposition::Unsupported,
+    );
+    check(&gap, Some(("MATCH_NON_EXHAUSTIVE", "(Tag::A | Tag::B, _)")));
+    check(&live("(Tag::A | Tag::B, _) => 1, (Tag::C, _) => 2"), None);
+    let mixed = live("(Tag::A | Tag::B, _) => 1, (_, true) => 2");
+    assert_eq!(
+        attempt(&mixed).disposition(),
+        CompileDisposition::Unsupported
+    );
 }
 
 #[test]

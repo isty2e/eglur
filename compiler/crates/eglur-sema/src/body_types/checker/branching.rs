@@ -636,17 +636,13 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             Outcome::Known(patterns) => {
                 self.install_match_bindings(module, arm.pattern)?;
                 let multiple = patterns.len() > 1;
-                if arm.guard.is_none() {
-                    frame.tuple_columns.count_rows(patterns.len());
-                }
                 let mut selection = frame.search.as_mut().map(ArmSearch::begin_arm);
                 for mut pattern in patterns {
                     let restriction = self.selected_variant_restriction(&pattern)?;
-                    if arm.guard.is_none()
-                        && let Some(test) =
-                            pattern.take_field_test(&mut frame.strings, context.source.file())?
-                    {
-                        frame.tuple_columns.record(frame.next_arm, test);
+                    if arm.guard.is_none() {
+                        let row =
+                            pattern.take_projection(&mut frame.strings, context.source.file())?;
+                        frame.tuple_columns.record(frame.next_arm, row);
                     }
                     let (pattern, row, required_tuples) = pattern.for_search(
                         &mut frame.strings,

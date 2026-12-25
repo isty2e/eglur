@@ -121,6 +121,13 @@ Rules:
       The complete scalar literal enumerations in Rule 4 also close the
       corresponding domain.
 
+   In a match on a tuple, covering every value of a field can establish
+   exhaustiveness under Rule 4. That proof alone MUST NOT make a later
+   arm unreachable. For example, on `(Bool, Bool)`, `(true | false, _)`
+   covers every pair but still tests the first field. A following `_`
+   remains subject to result typing and ownership checks. Repeating
+   `(true | false, _)` is still an error under Rule 9.1.
+
    Other cases of containment are advisory. For example, after
    `Tag::Pair(true, _)`, a later `Tag::Pair(true, false)` neither repeats
    that pattern nor follows a complete `Pair` case. A compiler MAY warn

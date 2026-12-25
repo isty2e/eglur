@@ -475,7 +475,7 @@ impl MatchDomain {
         }
     }
 
-    pub(super) fn uses_inhabitance(&self) -> bool {
+    pub(in super::super) fn uses_inhabitance(&self) -> bool {
         matches!(
             self,
             Self::Source(_) | Self::Intrinsic { analyzed: true, .. }

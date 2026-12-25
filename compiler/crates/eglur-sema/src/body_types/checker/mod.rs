@@ -567,6 +567,18 @@ struct PatternCheck<L = LiteralHead> {
     requires_never: bool,
     binding: Option<RootPatternBinding>,
     witness: Option<PatternWitness>,
+    projection: ProjectionProof,
+}
+
+// A field can cover its domain without being structurally unconstrained.
+// A product depends on the strongest proof needed by any of its fields.
+#[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
+enum ProjectionProof {
+    #[default]
+    Structural,
+    Complete,
+    Inhabitance,
+    MissingInhabitance,
 }
 
 // Inhabiting the named type or variant suffices for some value to match the pattern.
@@ -673,6 +685,7 @@ impl<L> PatternCheck<L> {
             requires_never: false,
             binding: None,
             witness: None,
+            projection: ProjectionProof::Structural,
         }
     }
 
@@ -715,6 +728,7 @@ impl<L> PatternCheck<L> {
                 )
         };
         let requires_never = self.requires_never || other.requires_never;
+        let projection = self.projection.max(other.projection);
         *self = if self.is_irrefutable() && other.is_irrefutable() {
             Self::irrefutable()
         } else if has_miss(self) || has_miss(&other) {
@@ -723,6 +737,7 @@ impl<L> PatternCheck<L> {
             Self::partial()
         };
         self.requires_never = requires_never;
+        self.projection = projection;
     }
 
     fn variant(declaration: CanonicalTarget, payload: Self) -> Self {
@@ -753,6 +768,7 @@ impl<L> PatternCheck<L> {
             extent,
             nested,
             requires_never: payload.requires_never,
+            projection: payload.projection,
             witness: payload.witness,
             binding: match payload.binding {
                 Some(RootPatternBinding::Whole(id)) => Some(RootPatternBinding::Payload(id)),

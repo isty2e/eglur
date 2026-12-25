@@ -172,7 +172,7 @@ impl<'hir> ProductRowCapture<'hir> {
         field: &PatternCheck<ValidatedLiteral<'hir>>,
     ) {
         let Some(parts) = &mut self.0 else { return };
-        if field.is_irrefutable() {
+        if field.is_irrefutable() && field.projection == ProjectionProof::Structural {
             parts.truncate(start);
         } else if let PatternExtent::Literal(literal) = field.extent {
             parts.truncate(start);
