@@ -106,7 +106,6 @@ pub(super) struct MatchFrame {
     results: MatchResults,
     strings: MatchStrings,
     search: Option<ArmSearch>,
-    tuple_columns: search::TupleColumns,
     partition: Option<search::MatchPartition>,
     entries: Vec<MatchArmControl>,
     poison: PendingPoison,
@@ -436,7 +435,6 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             strings: MatchStrings::default(),
             entries: Vec::with_capacity(expression.arms.len()),
             search: None,
-            tuple_columns: search::TupleColumns::default(),
             // Only a failed guard carries changes into another arm.
             partition: expression
                 .arms
@@ -517,17 +515,14 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         }
         let refinement = if validate
             && let Some(tuple) = frame.scrutinee_type
-            && frame
-                .search
-                .as_ref()
-                .is_some_and(ArmSearch::permits_tuple_refinement)
+            && let Some(search) = &mut frame.search
         {
-            std::mem::take(&mut frame.tuple_columns).resolve(self, tuple, &frame.expression.arms)?
+            search.refine_tuple(self, tuple)?
         } else {
             search::TupleRefinement::default()
         };
         if validate
-            && (refinement.used_inhabitance
+            && (refinement.used_inhabitance()
                 || frame
                     .search
                     .as_ref()
@@ -636,18 +631,11 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             Outcome::Known(patterns) => {
                 self.install_match_bindings(module, arm.pattern)?;
                 let multiple = patterns.len() > 1;
-                if arm.guard.is_none() {
-                    frame.tuple_columns.count_rows(patterns.len());
-                }
                 let mut selection = frame.search.as_mut().map(ArmSearch::begin_arm);
                 for mut pattern in patterns {
                     let restriction = self.selected_variant_restriction(&pattern)?;
-                    if arm.guard.is_none()
-                        && let Some(test) =
-                            pattern.take_field_test(&mut frame.strings, context.source.file())?
-                    {
-                        frame.tuple_columns.record(frame.next_arm, test);
-                    }
+                    let projection =
+                        pattern.take_projection(&mut frame.strings, context.source.file())?;
                     let (pattern, row, required_tuples) = pattern.for_search(
                         &mut frame.strings,
                         context.source.file(),
@@ -677,7 +665,12 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                             (Possibility::Unclassified, false)
                         };
                         let path = search.enter(arm, pattern, row, witness, restriction);
-                        search.include_alternative(selection, path, arm.guard.is_some());
+                        search.include_alternative(
+                            selection,
+                            path,
+                            arm.guard.is_some(),
+                            projection,
+                        );
                     }
                 }
                 if let (Some(search), Some(selection)) = (&mut frame.search, selection) {
@@ -769,7 +762,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     && !value.normal_continuation.is_present()
                     && let Some(search) = &mut frame.search
                 {
-                    search.stop_matched();
+                    search.stop_matched(self)?;
                 }
                 frame.entries[frame.next_arm]
                     .entry

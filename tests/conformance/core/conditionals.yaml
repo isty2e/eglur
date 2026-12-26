@@ -1093,6 +1093,26 @@ tests:
         right_type: Bool
       primary_span:
         marker: wrong-result
+- id: CFL-complete-tuple-field-preserves-fallback-type-checking
+  category: control_flow
+  title: Complete tuple field preserves fallback type checking
+  code: |
+    fn pick(pair: (Bool, Bool)) -> Str = match pair {
+      (true | false, _) => "first",
+      _ => false, // @primary fallback-result
+    }
+
+    fn main!() -> Res[Str, Str] = Ok(pick((false, true)))
+  expect:
+    compile_error:
+      code: MATCH_ARM_TYPE_MISMATCH
+      message_contains: [match, arm, mismatch]
+      data_keys: [left_type, right_type]
+      data_equals:
+        left_type: Str
+        right_type: Bool
+      primary_span:
+        marker: fallback-result
 - id: CFL-both-boolean-values-cover-bool
   category: control_flow
   title: both Boolean values cover Bool

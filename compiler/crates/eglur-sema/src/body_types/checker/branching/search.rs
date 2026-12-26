@@ -6,7 +6,8 @@ mod tuple_fields;
 use nested_residual::NestedResidualCoverage;
 pub(in super::super) use nested_residual::ResidualBranch;
 pub(super) use partition::MatchPartition;
-pub(super) use tuple_fields::{TupleColumns, TupleRefinement};
+use tuple_fields::TupleColumns;
+pub(super) use tuple_fields::TupleRefinement;
 
 // Two outer constructors, each with at most two inner constructors.
 const MAX_RESIDUAL_PATHS: usize = 4;
@@ -273,36 +274,42 @@ impl CoveragePrefix {
             }
         }
 
-        self.observe_test(domain, arm, pattern.constructor, pattern.extent, duplicate)
+        let shadowed = duplicate
+            || self.observe_test(
+                domain,
+                pattern.constructor.as_ref(),
+                pattern.extent,
+                arm.guard.is_some(),
+            );
+        if shadowed {
+            self.first_unreachable.get_or_insert(arm.pattern);
+        }
+        shadowed
     }
 
     fn observe_test(
         &mut self,
         domain: &MatchDomain,
-        arm: &eglur_hir::MatchArm,
-        constructor: Option<CanonicalTarget>,
+        constructor: Option<&CanonicalTarget>,
         extent: PatternExtent<LiteralHead>,
-        duplicate: bool,
+        guarded: bool,
     ) -> bool {
         if let MatchDomain::Source(en) = domain
-            && constructor.as_ref().is_some_and(|v| en.is_impossible(v))
+            && constructor.is_some_and(|v| en.is_impossible(v))
         {
-            self.first_unreachable.get_or_insert(arm.pattern);
             return true;
         }
         let roles = domain.roles();
         let bare = constructor.is_none();
         let values = match constructor {
-            Some(variant) => self.variants.entry(variant).or_default(),
+            Some(variant) => match self.variants.get_mut(variant) {
+                Some(values) => values,
+                None => self.variants.entry(variant.clone()).or_default(),
+            },
             None => &mut self.bare,
         };
         let was_uncertain = values.may_cover_remainder();
-        let guarded = arm.guard.is_some();
-        let head = if duplicate {
-            HeadCoverage::AlreadyCovered
-        } else {
-            values.observe(extent, guarded)
-        };
+        let head = values.observe(extent, guarded);
         let now_uncertain = values.may_cover_remainder();
         if !bare && matches!(domain, MatchDomain::Source(_)) && was_uncertain != now_uncertain {
             if now_uncertain {
@@ -312,9 +319,6 @@ impl CoveragePrefix {
             }
         }
         let shadowed = self.total || head == HeadCoverage::AlreadyCovered;
-        if shadowed {
-            self.first_unreachable.get_or_insert(arm.pattern);
-        }
         match head {
             HeadCoverage::Whole => {
                 self.total |= if bare {
@@ -406,41 +410,6 @@ pub(in super::super) enum MatchDomain {
 }
 
 impl MatchDomain {
-    pub(in super::super) fn covers_choices<'a>(
-        &self,
-        choices: impl Iterator<Item = (Option<&'a CanonicalTarget>, PatternExtent<LiteralHead>)>,
-    ) -> bool {
-        let mut rows = BTreeMap::<_, CoveredValues>::new();
-        let mut complete = 0;
-        for (head, extent) in choices {
-            if let (Self::Source(en), Some(head)) = (self, head)
-                && en.is_impossible(head)
-            {
-                continue;
-            }
-            if rows.entry(head).or_default().observe(extent, false) == HeadCoverage::Whole {
-                if head.is_none() {
-                    return true;
-                }
-                complete += 1;
-            }
-        }
-        match self {
-            Self::Source(en) => complete == en.possible(),
-            Self::Intrinsic {
-                roles: Some(roles),
-                heads,
-                ..
-            } if !heads.contains(&Possibility::Unclassified) => {
-                roles.iter().zip(heads).all(|(role, possible)| {
-                    *possible == Possibility::Impossible
-                        || matches!(rows.get(&Some(role)), Some(CoveredValues::Whole))
-                })
-            }
-            _ => false,
-        }
-    }
-
     fn roles(&self) -> Option<&[CanonicalTarget; 2]> {
         match self {
             Self::Intrinsic { roles, .. } => roles.as_ref(),
@@ -475,7 +444,7 @@ impl MatchDomain {
         }
     }
 
-    pub(super) fn uses_inhabitance(&self) -> bool {
+    pub(in super::super) fn uses_inhabitance(&self) -> bool {
         matches!(
             self,
             Self::Source(_) | Self::Intrinsic { analyzed: true, .. }
@@ -651,9 +620,15 @@ impl SearchCoverage {
     }
 }
 
-struct GuardMatch {
-    heads: [HeadMatch; MAX_RESIDUAL_PATHS],
-    source: Option<(CanonicalTarget, PatternExtent<LiteralHead>)>,
+enum GuardMatch {
+    Heads {
+        heads: [HeadMatch; MAX_RESIDUAL_PATHS],
+        source: Option<(CanonicalTarget, PatternExtent<LiteralHead>)>,
+    },
+    Open {
+        head: HeadMatch,
+        row: patterns::ProjectedRow,
+    },
 }
 
 /// Search visits tests in order, but a guard, a result and an ownership
@@ -670,6 +645,7 @@ pub(super) struct ArmSelection {
 
 pub(in super::super) struct ArmSearch {
     coverage: SearchCoverage,
+    tuple_columns: TupleColumns,
     products: patterns::ProductPatterns,
     pub(super) shadow_warnings: Vec<(PatternId, PatternId)>,
     all_patterns_checked: bool,
@@ -677,8 +653,9 @@ pub(in super::super) struct ArmSearch {
     source_inputs: Option<Box<SourceEnumInputs>>,
     matched: [HeadMatch; MAX_RESIDUAL_PATHS],
     guarded: Vec<GuardMatch>,
+    stopped_projection: Option<ProjectionProof>,
     conditional_result: bool,
-    unproved_fallthrough: bool,
+    unproved_fallthrough: Option<TypecheckCapability>,
     used_variant_inhabitance: bool,
     undecided_variant: Option<TypecheckCapability>,
 }
@@ -702,12 +679,22 @@ impl ArmSearch {
         matches!(self.coverage, SearchCoverage::Flat(MatchDomain::Open, _))
     }
 
-    pub(super) fn permits_tuple_refinement(&self) -> bool {
-        self.all_patterns_checked
+    pub(super) fn refine_tuple(
+        &mut self,
+        checker: &mut BodyChecker<'_, '_, '_>,
+        tuple: TypeId,
+    ) -> Result<TupleRefinement, BodyFlow> {
+        if self.all_patterns_checked
             && self.undecided_variant.is_none()
             && matches!(&self.coverage, SearchCoverage::Flat(MatchDomain::Open, prefix)
                 if !prefix.total && prefix.first_unreachable.is_none())
+        {
+            std::mem::take(&mut self.tuple_columns).resolve(checker, tuple)
+        } else {
+            Ok(TupleRefinement::default())
+        }
     }
+
     pub(in super::super) fn new(domain: MatchDomain) -> Self {
         let [first, second] = domain.impossible_roles();
         let empty = [first, second || domain.roles().is_none(), true, true];
@@ -728,6 +715,7 @@ impl ArmSearch {
     fn with_rows(coverage: SearchCoverage, empty: [bool; MAX_RESIDUAL_PATHS]) -> Self {
         Self {
             coverage,
+            tuple_columns: TupleColumns::default(),
             source_inputs: None,
             products: patterns::ProductPatterns::default(),
             shadow_warnings: Vec::new(),
@@ -735,8 +723,9 @@ impl ArmSearch {
             remaining: empty.map(RemainingInputs::new),
             matched: [HeadMatch::Miss; MAX_RESIDUAL_PATHS],
             guarded: Vec::new(),
+            stopped_projection: None,
             conditional_result: false,
-            unproved_fallthrough: false,
+            unproved_fallthrough: None,
             used_variant_inhabitance: false,
             undecided_variant: None,
         }
@@ -821,6 +810,7 @@ impl ArmSearch {
         selection: &mut ArmSelection,
         entry: NormalContinuation,
         guarded: bool,
+        projection: patterns::ProjectedRow,
     ) {
         selection.all_shadowed &= self.coverage.unreachable().take().is_some();
         selection.constructors = selection
@@ -832,9 +822,17 @@ impl ArmSearch {
             selection.unconditional |= !self.conditional_result;
         }
         if !guarded {
+            self.tuple_columns.record(projection);
             self.remove_matches(false);
+        } else if self.has_open_domain() {
+            // Even a shadowed alternative contributes to the written pattern's
+            // union. Only the intersection with remaining inputs can enter it.
+            self.guarded.push(GuardMatch::Open {
+                head: self.matched[0],
+                row: projection,
+            });
         } else if entry.is_present() {
-            self.guarded.push(GuardMatch {
+            self.guarded.push(GuardMatch::Heads {
                 heads: self.matched,
                 source: self
                     .source_inputs
@@ -854,6 +852,9 @@ impl ArmSearch {
             .previous_unreachable
             .or(selection.all_shadowed.then_some(pattern));
         self.conditional_result = selection.entry.is_present() && !selection.unconditional;
+        if !selection.entry.is_present() {
+            self.guarded.clear();
+        }
         if multiple {
             // Containment of one alternative is not containment of the arm.
             self.shadow_warnings.truncate(selection.warnings);
@@ -971,6 +972,8 @@ impl ArmSearch {
             self.clear_matches();
             return NormalContinuation::Absent;
         }
+        self.used_variant_inhabitance |=
+            self.stopped_projection == Some(ProjectionProof::Inhabitance);
         if let Some(earlier) = overlap.covered_by {
             self.shadow_warnings.push((arm.pattern, earlier));
         }
@@ -997,7 +1000,17 @@ impl ArmSearch {
         self.conditional_result = conditional
             || uncertain_fallthrough
             || matches!(restriction, VariantRestriction::Undecided(_));
-        self.unproved_fallthrough |= uncertain_fallthrough;
+        // Later guards can close the rest of the search, but cannot resolve
+        // an earlier arm's entry. Retain the missing evidence at that entry.
+        if uncertain_fallthrough && self.unproved_fallthrough.is_none() {
+            self.unproved_fallthrough = Some(
+                if self.stopped_projection == Some(ProjectionProof::MissingInhabitance) {
+                    TypecheckCapability::AnalyzeInhabitance
+                } else {
+                    self.missing_entry_proof()
+                },
+            );
+        }
         if can_enter {
             NormalContinuation::Present
         } else {
@@ -1019,17 +1032,40 @@ impl ArmSearch {
             .then(|| ConstructorSet(heads.map(|head| head == HeadMatch::All)))
     }
 
-    pub(super) fn stop_matched(&mut self) {
-        if !self.guarded.is_empty() {
-            self.products.stop_guard();
+    pub(super) fn stop_matched(
+        &mut self,
+        checker: &mut BodyChecker<'_, '_, '_>,
+    ) -> Result<(), BodyFlow> {
+        if self.guarded.is_empty() {
+            return Ok(());
         }
+        self.products.stop_guard();
+        let mut columns = TupleColumns::default();
         for matched in std::mem::take(&mut self.guarded) {
-            self.matched = matched.heads;
-            if let Some(inputs) = &mut self.source_inputs {
-                inputs.current = matched.source;
+            match matched {
+                GuardMatch::Heads { heads, source } => {
+                    self.matched = heads;
+                    if let Some(inputs) = &mut self.source_inputs {
+                        inputs.current = source;
+                    }
+                }
+                GuardMatch::Open { head, row } => {
+                    columns.record(row);
+                    self.matched = [HeadMatch::Miss; MAX_RESIDUAL_PATHS];
+                    self.matched[0] = head;
+                }
             }
             self.remove_matches(true);
         }
+        // Only an exiting guard can close ordered flow. Its alternatives
+        // never contribute to unconditional coverage or another guard.
+        if let Some(proof) = columns.guard_totality(checker)? {
+            self.stopped_projection = Some(proof);
+            if proof != ProjectionProof::MissingInhabitance {
+                self.remaining[0].remove(HeadMatch::All);
+            }
+        }
+        Ok(())
     }
 
     fn remove_matches(&mut self, stopped_guard: bool) {
@@ -1057,6 +1093,9 @@ impl ArmSearch {
         if let Some(capability) = self.undecided_variant {
             return capability;
         }
+        if let Some(missing) = self.unproved_fallthrough {
+            return missing;
+        }
         if let SearchCoverage::Flat(domain, _) = &self.coverage
             && let Some(rows) = domain.residual_refinement()
         {
@@ -1067,7 +1106,6 @@ impl ArmSearch {
 
     pub(super) fn finish(self, refinement: TupleRefinement) -> Option<CheckedMatchPatterns> {
         self.all_patterns_checked.then(|| {
-            let missing = self.missing_entry_proof();
             let mut checked = match self.coverage {
                 SearchCoverage::Flat(domain, prefix) => prefix.finish(&domain),
                 SearchCoverage::Nested(nested) => nested.finish(),
@@ -1080,7 +1118,9 @@ impl ArmSearch {
             {
                 checked.coverage = Coverage::Unknown(capability);
             }
-            if self.unproved_fallthrough && matches!(checked.coverage, Coverage::Exhaustive) {
+            if let Some(missing) = self.unproved_fallthrough
+                && matches!(checked.coverage, Coverage::Exhaustive)
+            {
                 checked.coverage = Coverage::Unknown(missing);
             }
             checked

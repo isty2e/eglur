@@ -7864,6 +7864,24 @@
       "origin": {
         "kind": "inline_conformance",
         "suite_id": "core-conditionals",
+        "test_id": "CFL-complete-tuple-field-preserves-fallback-type-checking"
+      },
+      "public_examples": [],
+      "source": {
+        "kind": "utf8",
+        "text": "fn pick(pair: (Bool, Bool)) -> Str = match pair {\n  (true | false, _) => \"first\",\n  _ => false, // @primary fallback-result\n}\n\nfn main!() -> Res[Str, Str] = Ok(pick((false, true)))\n"
+      }
+    },
+    {
+      "entrypoint": "compilation_unit",
+      "expectation": {
+        "diagnostic_code": null,
+        "kind": "success",
+        "primary_span": null
+      },
+      "origin": {
+        "kind": "inline_conformance",
+        "suite_id": "core-conditionals",
         "test_id": "CFL-contained-product-pattern-keeps-first-match"
       },
       "public_examples": [],
@@ -40451,6 +40469,6 @@
       }
     }
   ],
-  "input_digest": "sha256:d961d410f4967b191c4753f15fdf276e226e81216057e4fe9321cd223d2a370b",
+  "input_digest": "sha256:f2600c6678083324c1fd92b5c6efd14fa454ff7fbc7c050ff17dfc754441af57",
   "schema_version": "0.1"
 }

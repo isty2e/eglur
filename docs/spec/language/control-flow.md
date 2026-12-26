@@ -90,6 +90,15 @@ Rules:
    only that variant. For example, in a match on `Opt[u8]`, unguarded
    `Some(0)` through `Some(255)` make a later `Some(_)` unreachable; they
    leave `None` uncovered.
+
+   If unguarded patterns cover every value of one tuple field and leave the
+   other fields unconstrained, they cover the whole tuple. The other fields
+   need not be inhabited. For example, `(true, _)` and `(false, _)` together
+   cover both `(Bool, Bool)` and `(Bool, Never)`.
+
+   A missing field value proves a gap only if it can occur in an uncovered
+   tuple. On `(Bool, Bool)`, the pattern `(true, _)` alone misses
+   `(false, true)`. On `(Bool, Never)`, no such counterexample exists.
 5. All arm result expressions with a normal continuation MUST type-check to a
    single common result type (`MATCH_ARM_TYPE_MISMATCH` otherwise). An arm with
    no normal result edge does not select or widen that type; if every arm lacks
@@ -97,6 +106,14 @@ Rules:
    not remove a result edge. For example, a later arm with a different result
    type is still a type error even if the compiler can warn that an earlier
    pattern covers it.
+
+   If one arm's pattern covers every tuple and its `Bool` guard has no
+   normal continuation, neither that arm nor any later arm contributes a
+   result type. For example, on `(Bool, Bool)`, the guard in
+   `(true | false, _) if test({ return 7 }) => 1` returns from the enclosing
+   function before calling `test`. A following `_ => false` makes the match
+   exhaustive without contributing `Bool` to its result. Rules 8 and 17
+   still apply.
 6. Guards MUST be pure expressions in v0.1; effectful guard expressions MUST fail with `MATCH_GUARD_EFFECT`.
 7. Guard expressions MUST type-check to `Bool` (`MATCH_GUARD_TYPE_MISMATCH` otherwise).
    1. `Tri` guards are not implicitly accepted in v0.1.
@@ -120,6 +137,12 @@ Rules:
       `Some(_)`). Covering every possible constructor case closes the input.
       The complete scalar literal enumerations in Rule 4 also close the
       corresponding domain.
+
+   The tuple coverage proof in Rule 4 alone MUST NOT make a later arm
+   unreachable. On `(Bool, Bool)`, the unguarded pattern `(true | false, _)`
+   covers every pair but still tests the first field. A following `_`
+   remains subject to result typing and ownership checks. Repeating
+   `(true | false, _)` is still an error under Rule 9.1.
 
    Other cases of containment are advisory. For example, after
    `Tag::Pair(true, _)`, a later `Tag::Pair(true, false)` neither repeats
@@ -149,8 +172,9 @@ Rules:
 15. A variant whose complete payload product is `Uninhabited` contributes no
     required coverage. An arm that can match only impossible variants fails with
     `MATCH_UNREACHABLE_ARM`.
-16. Exhaustiveness and reachability use structural inhabitance only for the
-    closed decisions in Rules 14-15. They MUST NOT rewrite the scrutinee type to
+16. Exhaustiveness and reachability use structural inhabitance only to check
+    whether a missing field value can occur in a tuple (Rule 4) and for the
+    decisions in Rules 14-15. They MUST NOT rewrite the scrutinee type to
     `Never`, infer a trait, or add a general uninhabited-pattern calculus.
 17. Pattern, guard, arm-expression, effect, and ownership validation still runs
     for every written arm before coverage and reachability diagnostics under the

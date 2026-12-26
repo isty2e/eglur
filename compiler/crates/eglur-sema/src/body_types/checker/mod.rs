@@ -567,6 +567,29 @@ struct PatternCheck<L = LiteralHead> {
     requires_never: bool,
     binding: Option<RootPatternBinding>,
     witness: Option<PatternWitness>,
+    projection: ProjectionProof,
+}
+
+// Evidence that a tested field (or constructor payload) covers its domain.
+// Structural tests retain their written extent even when the proof succeeds.
+#[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
+enum ProjectionProof {
+    #[default]
+    Structural,
+    Complete,
+    Inhabitance,
+    MissingInhabitance,
+}
+
+impl ProjectionProof {
+    // Only for column analysis, paired with this dependency. A missing
+    // premise can show which analysis is needed, never establish coverage.
+    fn conditional_extent<L>(self, written: PatternExtent<L>) -> PatternExtent<L> {
+        match self {
+            Self::Structural => written,
+            _ => PatternExtent::All,
+        }
+    }
 }
 
 // Inhabiting the named type or variant suffices for some value to match the pattern.
@@ -673,6 +696,7 @@ impl<L> PatternCheck<L> {
             requires_never: false,
             binding: None,
             witness: None,
+            projection: ProjectionProof::Structural,
         }
     }
 
@@ -686,6 +710,12 @@ impl<L> PatternCheck<L> {
 
     fn is_irrefutable(&self) -> bool {
         self.constructor.is_none() && matches!(self.extent, PatternExtent::All)
+    }
+
+    fn field_totality(&self) -> Option<ProjectionProof> {
+        (self.is_irrefutable()
+            || self.constructor.is_none() && self.projection != ProjectionProof::Structural)
+            .then_some(self.projection)
     }
 
     fn bind_whole(mut self, binding: LocalBindingId) -> Self {
@@ -715,6 +745,10 @@ impl<L> PatternCheck<L> {
                 )
         };
         let requires_never = self.requires_never || other.requires_never;
+        let projection = self
+            .field_totality()
+            .zip(other.field_totality())
+            .map_or(ProjectionProof::Structural, |(left, right)| left.max(right));
         *self = if self.is_irrefutable() && other.is_irrefutable() {
             Self::irrefutable()
         } else if has_miss(self) || has_miss(&other) {
@@ -723,9 +757,11 @@ impl<L> PatternCheck<L> {
             Self::partial()
         };
         self.requires_never = requires_never;
+        self.projection = projection;
     }
 
     fn variant(declaration: CanonicalTarget, payload: Self) -> Self {
+        let projection = payload.field_totality().unwrap_or_default();
         let (extent, nested) = match payload.constructor {
             Some(head) => (
                 PatternExtent::Partial,
@@ -753,6 +789,7 @@ impl<L> PatternCheck<L> {
             extent,
             nested,
             requires_never: payload.requires_never,
+            projection,
             witness: payload.witness,
             binding: match payload.binding {
                 Some(RootPatternBinding::Whole(id)) => Some(RootPatternBinding::Payload(id)),

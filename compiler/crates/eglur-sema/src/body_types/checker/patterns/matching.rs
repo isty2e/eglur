@@ -56,35 +56,73 @@ pub(in super::super) struct ValidatedMatchPattern<'hir> {
     projection: TupleProjection<'hir>,
 }
 
+type FieldHead<L> = (Option<CanonicalTarget>, PatternExtent<L>);
+
 #[derive(Default)]
-enum TupleProjection<'hir> {
+struct TupleProjection<'hir> {
+    fields: ProjectedFields<'hir>,
+    proof: ProjectionProof,
+}
+
+#[derive(Default)]
+enum ProjectedFields<'hir> {
     #[default]
     Unconstrained,
-    One(FieldTest<ValidatedLiteral<'hir>>),
+    One {
+        slot: usize,
+        ty: TypeId,
+        first: FieldHead<ValidatedLiteral<'hir>>,
+        rest: Vec<FieldHead<ValidatedLiteral<'hir>>>,
+    },
     Multiple,
 }
 
-pub(in super::super) struct FieldTest<L = LiteralHead> {
-    pub(in super::super) slot: usize,
-    pub(in super::super) ty: TypeId,
-    pub(in super::super) constructor: Option<CanonicalTarget>,
-    pub(in super::super) extent: PatternExtent<L>,
+impl<'hir> TupleProjection<'hir> {
+    fn record(
+        &mut self,
+        slot: usize,
+        ty: TypeId,
+        field: &PatternCheck<ValidatedLiteral<'hir>>,
+        alternatives: Vec<PatternCheck<ValidatedLiteral<'hir>>>,
+    ) {
+        // A column proof also relies on the fields it projects away.
+        self.proof = self.proof.max(field.projection);
+        if field.field_totality().is_some() {
+            return;
+        }
+        if !matches!(self.fields, ProjectedFields::Unconstrained) {
+            self.fields = ProjectedFields::Multiple;
+            return;
+        }
+        let mut tests = alternatives.into_iter().map(|test| {
+            self.proof = self.proof.max(test.projection);
+            let extent = test.projection.conditional_extent(test.extent);
+            (test.constructor, extent)
+        });
+        self.fields = ProjectedFields::One {
+            slot,
+            ty,
+            first: tests.next().unwrap_or_else(|| {
+                (
+                    field.constructor.clone(),
+                    field.projection.conditional_extent(field.extent),
+                )
+            }),
+            rest: tests.collect(),
+        };
+    }
 }
 
-impl<'hir> TupleProjection<'hir> {
-    fn observe(&mut self, slot: usize, ty: TypeId, field: &PatternCheck<ValidatedLiteral<'hir>>) {
-        if !field.is_irrefutable() {
-            *self = match self {
-                Self::Unconstrained => Self::One(FieldTest {
-                    slot,
-                    ty,
-                    constructor: field.constructor.clone(),
-                    extent: field.extent,
-                }),
-                Self::One(_) | Self::Multiple => Self::Multiple,
-            };
-        }
-    }
+pub(in super::super) enum ProjectedRow {
+    Proof(ProjectionProof),
+    Column {
+        slot: usize,
+        ty: TypeId,
+        proof: ProjectionProof,
+        first: FieldHead<LiteralHead>,
+        rest: Vec<FieldHead<LiteralHead>>,
+    },
+    Other,
 }
 
 struct PatternRequirements {
@@ -115,20 +153,33 @@ impl PatternRequirements {
 }
 
 impl ValidatedMatchPattern<'_> {
-    pub(in super::super) fn take_field_test(
+    pub(in super::super) fn take_projection(
         &mut self,
         strings: &mut MatchStrings,
         file: FileId,
-    ) -> Result<Option<FieldTest>, BodyTypingError> {
-        let TupleProjection::One(test) = std::mem::take(&mut self.projection) else {
-            return Ok(None);
+    ) -> Result<ProjectedRow, BodyTypingError> {
+        if let Some(proof) = self.head.field_totality() {
+            return Ok(ProjectedRow::Proof(proof));
+        }
+        let ProjectedFields::One {
+            slot,
+            ty,
+            first,
+            rest,
+        } = std::mem::take(&mut self.projection.fields)
+        else {
+            return Ok(ProjectedRow::Other);
         };
-        Ok(Some(FieldTest {
-            slot: test.slot,
-            ty: test.ty,
-            constructor: test.constructor,
-            extent: test.extent.for_search(strings, file)?,
-        }))
+        let mut lower = |(head, extent): FieldHead<ValidatedLiteral<'_>>| {
+            Ok::<_, BodyTypingError>((head, extent.for_search(strings, file)?))
+        };
+        Ok(ProjectedRow::Column {
+            slot,
+            ty,
+            proof: self.projection.proof,
+            first: lower(first)?,
+            rest: rest.into_iter().map(lower).collect::<Result<_, _>>()?,
+        })
     }
 
     pub(in super::super) fn for_search(
@@ -142,6 +193,7 @@ impl ValidatedMatchPattern<'_> {
             constructor: self.head.constructor,
             extent: self.head.extent.for_search(strings, file)?,
             requires_never: self.head.requires_never,
+            projection: self.head.projection,
             nested: match self.head.nested {
                 Some(pattern) if use_nested => Some(NestedConstructor {
                     head: pattern.head,
@@ -314,6 +366,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         let mut field_depth = 0usize;
         let mut field_choices = Vec::<FieldChoice>::new();
         let mut projection = TupleProjection::default();
+        let mut field_alternatives = Vec::new();
         let tuple_scrutinee = matches!(self.signatures.types().kind(expected)?, TypeKind::Tuple(_));
         let capture_witness = search.is_some_and(branching::ArmSearch::checks_nested);
         let new_requirements = || PatternRequirements {
@@ -462,7 +515,18 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                                 let check = if let Some(start) = choice.row_start {
                                     let mut field = field_choices.pop().expect("open field choice");
                                     field.push(child);
-                                    let check = self.field_choice(parent_type, field.tests)?;
+                                    let check = self.field_choice(
+                                        parent_type,
+                                        &mut field.tests,
+                                        tuple_scrutinee,
+                                    )?;
+                                    if tuple_scrutinee
+                                        && field_depth == 1
+                                        && check.field_totality().is_none()
+                                        && matches!(check.extent, PatternExtent::Partial)
+                                    {
+                                        field_alternatives = field.tests;
+                                    }
                                     row.end_choice(start, &check);
                                     requirements.choice(Requirement::End);
                                     check
@@ -508,7 +572,12 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                                 && matches!(continuation, PatternContinuation::Tuple { .. })
                                 && let Outcome::Known(child) = &outcome
                             {
-                                projection.observe(slot, expected_type, child);
+                                projection.record(
+                                    slot,
+                                    expected_type,
+                                    child,
+                                    std::mem::take(&mut field_alternatives),
+                                );
                             }
                         }
                         expected_type = parent_type;
@@ -522,10 +591,19 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
     fn field_choice<'body>(
         &mut self,
         ty: TypeId,
-        fields: Vec<PatternCheck<ValidatedLiteral<'body>>>,
+        fields: &mut Vec<PatternCheck<ValidatedLiteral<'body>>>,
+        tuple_scrutinee: bool,
     ) -> Result<PatternCheck<ValidatedLiteral<'body>>, BodyFlow> {
-        if let Some(index) = fields.iter().position(PatternCheck::is_irrefutable) {
-            return Ok(fields.into_iter().nth(index).expect("irrefutable choice"));
+        // One complete alternative suffices. Prefer the least demanding proof;
+        // binding and guard evaluation still follow the written order.
+        if let Some((index, _)) = fields
+            .iter()
+            .enumerate()
+            .filter_map(|(i, field)| field.field_totality().map(|proof| (i, proof)))
+            .filter(|(_, proof)| *proof != ProjectionProof::MissingInhabitance)
+            .min_by_key(|(_, proof)| *proof)
+        {
+            return Ok(fields.swap_remove(index));
         }
         if let Some(first) = fields.first()
             && first.constructor.is_none()
@@ -533,30 +611,42 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             && fields.iter().skip(1).all(|field| field.constructor.is_none()
                 && matches!(field.extent, PatternExtent::Literal(other) if literal.same_test(other)))
         {
-            return Ok(fields.into_iter().next().expect("first literal"));
+            return Ok(fields.swap_remove(0));
         }
-        let complete = self.tuple_field_domain(ty)?.is_some_and(|domain| {
-            domain.covers_choices(fields.iter().map(|field| {
-                let extent = match field.extent {
-                    PatternExtent::All => PatternExtent::All,
-                    PatternExtent::Literal(ValidatedLiteral {
-                        value: ValidatedValue::Known(value),
-                        exact_domain,
-                    }) => PatternExtent::Literal(LiteralHead {
-                        value,
-                        exact_domain,
-                    }),
-                    _ => PatternExtent::Partial,
-                };
-                (field.constructor.as_ref(), extent)
-            }))
-        });
-        let mut field = if complete {
-            PatternCheck::irrefutable()
-        } else {
-            PatternCheck::partial()
-        };
+        let mut field = PatternCheck::partial();
         field.requires_never = fields.iter().all(|f| f.requires_never);
+        let Some(domain) = self.tuple_field_domain(ty)? else {
+            if tuple_scrutinee {
+                field.projection = ProjectionProof::MissingInhabitance;
+            }
+            return Ok(field);
+        };
+        let tests = fields.iter().map(|test| {
+            let proof = if tuple_scrutinee {
+                test.projection
+            } else {
+                ProjectionProof::Structural
+            };
+            let extent = match proof.conditional_extent(test.extent) {
+                PatternExtent::All => PatternExtent::All,
+                PatternExtent::Literal(ValidatedLiteral {
+                    value: ValidatedValue::Known(value),
+                    exact_domain,
+                }) => PatternExtent::Literal(LiteralHead {
+                    value,
+                    exact_domain,
+                }),
+                _ => PatternExtent::Partial,
+            };
+            (proof, test.constructor.as_ref(), extent)
+        });
+        if let Some(proof) = domain.field_totality(tests) {
+            if tuple_scrutinee {
+                field.projection = proof;
+            } else if proof != ProjectionProof::MissingInhabitance {
+                field.extent = PatternExtent::All;
+            }
+        }
         Ok(field)
     }
 
