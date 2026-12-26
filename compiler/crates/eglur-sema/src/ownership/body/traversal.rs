@@ -1,10 +1,20 @@
 use super::*;
+use crate::{ArgumentPassing, InvocationTarget, ReferenceMutability, body_types::ConstructorSet};
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Demand {
+    Value,
+    BorrowPlace,
+    WriteTarget,
+    Discard,
+    Unresolved,
+}
 
 struct BlockFrame<'hir> {
     remaining: std::slice::Iter<'hir, StmtId>,
     region: ControlRegionKey,
     origin: OriginId,
-    provenance: ValueProvenance,
+    yielded: Option<(Route, ExpressionFlow)>,
 }
 
 enum ValueSequenceKind {
@@ -15,21 +25,26 @@ enum ValueSequenceKind {
         index: usize,
         provenance: ValueProvenance,
     },
-    Array,
-    Discard,
-    Constructor,
+    Inputs,
+    Unresolved,
 }
 
 struct ValueSequence {
-    remaining: std::vec::IntoIter<ExprId>,
+    remaining: std::vec::IntoIter<(ExprId, ArgumentPassing)>,
     kind: ValueSequenceKind,
+    handoff: Handoff,
 }
 
 impl ValueSequence {
     fn new(values: impl IntoIterator<Item = ExprId>, kind: ValueSequenceKind) -> Self {
         Self {
-            remaining: values.into_iter().collect::<Vec<_>>().into_iter(),
+            remaining: values
+                .into_iter()
+                .map(|value| (value, ArgumentPassing::Value))
+                .collect::<Vec<_>>()
+                .into_iter(),
             kind,
+            handoff: Handoff::Supplied,
         }
     }
 }
@@ -37,35 +52,96 @@ impl ValueSequence {
 struct IfFrame {
     owner: ExpressionKey,
     remaining: std::array::IntoIter<(IfBranch, Option<ExprId>), 3>,
+    input: Route,
     branches: Alternatives,
-    provenance: NormalValues,
+    result: NormalValues,
 }
 
 struct MatchFrame<'hir> {
     owner: ExpressionKey,
     remaining: std::iter::Enumerate<std::slice::Iter<'hir, eglur_hir::MatchArm>>,
+    input: Route,
     branches: MatchPaths,
     subject: ValueProvenance,
     result: NormalValues,
     carrier: Option<OriginId>,
-    search_input_known: bool,
+    search: SearchRoutes,
     local_regions: ArmScopes,
 }
 
-#[derive(Default)]
-struct NormalValues(Option<ValueProvenance>);
+struct NormalValues {
+    route: Route,
+    live: Option<ExpressionFlow>,
+    written: Handoff,
+}
+
+impl Default for NormalValues {
+    fn default() -> Self {
+        Self {
+            route: Route::Absent,
+            live: None,
+            written: Handoff::Supplied,
+        }
+    }
+}
 
 impl NormalValues {
-    fn include(&mut self, value: ValueProvenance, state: &FlowState) {
-        if let Some(joined) = &mut self.0 {
-            joined.join_choice(value, state.split_guard_stamp());
+    fn include(&mut self, flow: &mut ExpressionFlow, state: &FlowState) {
+        self.route = self.route.join(state.route);
+        if !state.has_input() {
+            self.written.require(flow.handoff);
+            return;
+        }
+        let flow = std::mem::take(flow);
+        if let Some(joined) = &mut self.live {
+            joined.handoff.require(flow.handoff);
+            joined
+                .provenance
+                .join_choice(flow.provenance, state.split_guard_stamp());
         } else {
-            self.0 = Some(value);
+            self.live = Some(flow);
         }
     }
 
-    fn finish(self) -> ValueProvenance {
-        self.0.unwrap_or_default()
+    fn finish(self, state: &mut FlowState) -> ExpressionFlow {
+        state.route = self.route;
+        // A written-only match still checks its subject, but never supplies a live arm.
+        self.live.unwrap_or(ExpressionFlow {
+            handoff: self.written,
+            provenance: ValueProvenance::default(),
+        })
+    }
+}
+
+struct SearchRoutes {
+    whole: bool,
+    lanes: [Route; 2],
+}
+
+impl SearchRoutes {
+    fn matched(&self, constructors: Option<ConstructorSet>) -> [bool; 2] {
+        if self.whole {
+            constructors.expect("whole constructor entries").0
+        } else {
+            [true, false]
+        }
+    }
+
+    fn enter(&self, constructors: Option<ConstructorSet>) -> Route {
+        self.matched(constructors)
+            .into_iter()
+            .zip(self.lanes)
+            .fold(Route::Absent, |joined, (selected, lane)| {
+                joined.join(lane.restrict(selected))
+            })
+    }
+
+    fn block_false(&mut self, constructors: Option<ConstructorSet>, cause: Witness) {
+        for (selected, lane) in self.matched(constructors).into_iter().zip(&mut self.lanes) {
+            if selected {
+                *lane = lane.requiring(Handoff::Withheld(cause));
+            }
+        }
     }
 }
 
@@ -108,21 +184,6 @@ impl ArmScopes {
     }
 }
 
-enum ArmBody {
-    Selected(Option<CarrierArm>),
-    WrittenOnly,
-}
-
-impl ArmBody {
-    fn on_entry(enters: bool, carrier: Option<CarrierArm>) -> Self {
-        if enters {
-            Self::Selected(carrier)
-        } else {
-            Self::WrittenOnly
-        }
-    }
-}
-
 impl<'hir> MatchFrame<'hir> {
     fn schedule_value(
         self,
@@ -130,21 +191,17 @@ impl<'hir> MatchFrame<'hir> {
         state: &mut FlowState,
         region: ControlRegionKey,
         arm: &eglur_hir::MatchArm,
-        selection: ArmBody,
+        carrier: Option<CarrierArm>,
         pending: &mut Vec<Step<'hir>>,
     ) -> Result<(), OwnershipAnalysisError> {
-        let value = match selection {
-            ArmBody::Selected(carrier) => {
-                self.branches.select_body(state);
-                if let Some(binding) = carrier.and_then(CarrierArm::binding) {
-                    analyzer.introduce_root(binding, state)?;
-                }
-                Step::Expression(arm.value, None)
+        if state.has_input() {
+            self.branches.select_body(state);
+            if let Some(binding) = carrier.and_then(CarrierArm::binding) {
+                analyzer.introduce_root(binding, Handoff::Supplied, state)?;
             }
-            ArmBody::WrittenOnly => Step::Written(Written::Expression(arm.value)),
-        };
+        }
         pending.push(Step::MatchValue(self, region, arm.origin));
-        pending.push(value);
+        pending.push(Step::Expression(arm.value, Demand::Value, None));
         Ok(())
     }
 }
@@ -160,29 +217,21 @@ enum ProjectionReceiver {
     Value,
 }
 
-enum Written {
-    Expression(ExprId),
-    Transfer(ExprId),
-    Statement(StmtId),
-}
-
 enum Step<'hir> {
     FinishCoverage(&'hir Poison, usize),
-    Written(Written),
-    ResumeAfterWritten(FlowState),
-    Expression(ExprId, Option<ControlRegionKey>),
+    Expression(ExprId, Demand, Option<ControlRegionKey>),
+    Dereference(ExpressionKey, OriginId),
     Statement(StmtId),
     FinishExpression(ExpressionKey, OriginId),
+    Borrow(ExprId, ReferenceMutability),
     Reference(ExprId),
-    BorrowTentative(LocalBindingId, OriginId),
     Projection {
         expression: ExpressionKey,
         origin: OriginId,
         index: &'hir str,
         receiver: ProjectionReceiver,
     },
-    RecoverMove(ExprId),
-    Recoverable(ControlRegionKey),
+    Recoverable,
     IfCondition(ExpressionKey, &'hir eglur_hir::IfExpr),
     IfNext(IfFrame),
     IfValue(IfFrame),
@@ -194,17 +243,19 @@ enum Step<'hir> {
         &'hir eglur_hir::MatchArm,
         Option<CarrierArm>,
         Option<GuardScope>,
+        bool,
     ),
     MatchValue(MatchFrame<'hir>, ControlRegionKey, OriginId),
     BlockNext(BlockFrame<'hir>),
-    BlockValue(BlockFrame<'hir>),
+    BlockValue(BlockFrame<'hir>, bool),
     ValuesNext(ValueSequence),
-    Value(ValueSequence, ExprId),
+    Value(ValueSequence, ExprId, ArgumentPassing),
     CallCallee(ValueSequence, ExprId),
     Let(PatternId, ExprId),
     AssignmentTarget(ExprId, ExprId),
-    AssignmentValue(ExprId, bool),
-    DiscardProvenance,
+    AssignmentValue(ExprId),
+    DiscardResult,
+    TryPayload,
     Transfer(StatementKey, OriginId, TransferKind),
 }
 
@@ -215,47 +266,24 @@ impl<'hir> BodyAnalyzer<'hir> {
         state: &mut FlowState,
         region_override: Option<ControlRegionKey>,
     ) -> Result<ExpressionFlow, OwnershipAnalysisError> {
-        let region_depth = self.recoverable_exits.len();
-        let result = self.run_steps(expression, state, region_override);
-        // An analysis error must unwind region collectors as well as pending work.
-        self.recoverable_exits.truncate(region_depth);
-        result
-    }
-
-    fn run_steps(
-        &mut self,
-        expression: ExprId,
-        state: &mut FlowState,
-        region_override: Option<ControlRegionKey>,
-    ) -> Result<ExpressionFlow, OwnershipAnalysisError> {
-        let mut pending = vec![Step::Expression(expression, region_override)];
-        let mut flow = ExpressionFlow::continuing();
+        let mut collectors = Collectors::default();
+        let mut pending = vec![Step::Expression(expression, Demand::Value, region_override)];
+        let mut flow = ExpressionFlow::default();
         while let Some(step) = pending.pop() {
             match step {
-                Step::Written(node) => {
-                    if state.has_input() {
-                        let live = std::mem::replace(state, FlowState::written_only());
-                        pending.push(Step::ResumeAfterWritten(live));
-                    }
-                    match node {
-                        Written::Transfer(id) => {
-                            pending.push(Step::RecoverMove(id));
-                            pending.push(Step::Expression(id, None));
-                        }
-                        Written::Expression(id) => pending.push(Step::Expression(id, None)),
-                        Written::Statement(id) => pending.push(Step::Statement(id)),
-                    }
-                }
-                Step::ResumeAfterWritten(live) => {
-                    *state = live;
-                    flow = ExpressionFlow::default();
-                }
-                Step::Expression(id, region) => {
+                Step::Expression(id, demand, region) => {
                     if let Some(cause) = self.recovery.and_then(|recovery| recovery.sites.get(&id))
                     {
                         pending.push(Step::FinishCoverage(cause, self.failures.len()));
                     }
-                    self.schedule_expression(id, region, state, &mut flow, &mut pending)?;
+                    if let Some(
+                        region @ (ControlRegionKey::Result(_) | ControlRegionKey::Checked(_)),
+                    ) = &region
+                    {
+                        collectors.enter(region.clone(), state);
+                        pending.push(Step::Recoverable);
+                    }
+                    self.schedule_expression(id, region, demand, state, &mut flow, &mut pending)?;
                 }
                 Step::FinishCoverage(cause, before) => {
                     if self.failures.len() != before {
@@ -263,28 +291,63 @@ impl<'hir> BodyAnalyzer<'hir> {
                     }
                 }
                 Step::Statement(id) => {
-                    self.schedule_statement(id, &mut flow, &mut pending)?;
+                    self.schedule_statement(id, state, &mut flow, &mut pending)?;
                 }
                 Step::FinishExpression(key, origin) => {
                     if self.poisoned_value(key) {
+                        state.route = Route::Absent;
                         flow = ExpressionFlow::default();
                         continue;
                     }
-                    self.check_side_exits(key, origin, state);
-                    flow.continuing =
-                        !state.has_input() || self.expression_continues(key, flow.continuing);
+                    self.check_side_exits(key, origin, state, flow.handoff, &mut collectors)?;
+                    if let FactState::Known(typed) = self.body_types.expression(key) {
+                        state.route = state
+                            .route
+                            .restrict(typed.normal_continuation() == NormalContinuation::Present);
+                        if flow.handoff != Handoff::Supplied
+                            && self
+                                .signatures
+                                .types()
+                                .ownership_root(typed.ty())?
+                                .is_none()
+                        {
+                            flow.handoff = Handoff::Supplied;
+                        }
+                    }
+                }
+                Step::Dereference(key, origin) => {
+                    if let FactState::Known(typed) = self.body_types.expression(key) {
+                        let types = self.signatures.types();
+                        if types.ownership_root(typed.ty())?.is_some() {
+                            flow.handoff = self.reject_borrow(origin);
+                        }
+                        // Reading a plain value ends the reference use at the read.
+                        if !flow.provenance.is_empty()
+                            && !self.value_carries_reference(typed.ty())?
+                        {
+                            flow.provenance = ValueProvenance::default();
+                        }
+                    }
+                }
+                Step::Borrow(value, mode) => {
+                    if mode == ReferenceMutability::Shared
+                        && let Some(binding) = self.tentative_place(value)?
+                    {
+                        self.use_binding(binding, self.expression_origin(value)?, state);
+                        flow = ExpressionFlow {
+                            provenance: ValueProvenance::direct(BTreeSet::from([binding])),
+                            handoff: Handoff::Supplied,
+                        };
+                    } else {
+                        pending.push(Step::Reference(value));
+                        pending.push(Step::Expression(value, Demand::BorrowPlace, None));
+                    }
                 }
                 Step::Reference(value) => {
                     let mut borrowed = flow.provenance.borrowed();
                     borrowed.extend(self.place_provenance(value, state)?);
                     flow.provenance = borrowed;
-                }
-                Step::BorrowTentative(binding, origin) => {
-                    self.use_binding(binding, origin, state);
-                    flow = ExpressionFlow {
-                        continuing: true,
-                        provenance: ValueProvenance::direct(BTreeSet::from([binding])),
-                    };
+                    flow.handoff = Handoff::Supplied;
                 }
                 Step::Projection {
                     expression: key,
@@ -307,52 +370,28 @@ impl<'hir> BodyAnalyzer<'hir> {
                     };
                     self.use_roots(&flow.provenance.roots(), origin, state);
                 }
-                Step::RecoverMove(id) => self.recover_missing_move(id, state)?,
-                Step::Recoverable(region) => {
-                    let (recorded_region, exits) = self
-                        .recoverable_exits
-                        .pop()
-                        .expect("recoverable region collector is balanced");
-                    debug_assert_eq!(recorded_region, region);
-                    flow.continuing = exits.finish(state, flow.continuing);
-                }
+                Step::Recoverable => collectors.finish(state, &mut flow),
                 Step::IfCondition(owner, expression) => {
-                    if flow.continuing {
-                        pending.push(Step::IfNext(IfFrame {
-                            owner,
-                            remaining: [
-                                (IfBranch::Then, Some(expression.then_branch)),
-                                (IfBranch::Else, expression.else_branch),
-                                (IfBranch::Unknown, expression.unknown_branch),
-                            ]
-                            .into_iter(),
-                            branches: Alternatives::begin(state),
-                            provenance: NormalValues::default(),
-                        }));
-                    } else {
-                        for id in [
-                            expression.unknown_branch,
-                            expression.else_branch,
-                            Some(expression.then_branch),
+                    pending.push(Step::IfNext(IfFrame {
+                        owner,
+                        remaining: [
+                            (IfBranch::Then, Some(expression.then_branch)),
+                            (IfBranch::Else, expression.else_branch),
+                            (IfBranch::Unknown, expression.unknown_branch),
                         ]
-                        .into_iter()
-                        .flatten()
-                        {
-                            pending.push(Step::Written(Written::Expression(id)));
-                        }
-                        flow = ExpressionFlow::default();
-                    }
+                        .into_iter(),
+                        input: state.route,
+                        branches: Alternatives::begin(state),
+                        result: NormalValues::default(),
+                    }));
                 }
                 Step::IfNext(frame) => {
                     self.schedule_if_branch(frame, state, &mut flow, &mut pending);
                 }
                 Step::IfValue(mut frame) => {
-                    if flow.continuing {
-                        frame
-                            .provenance
-                            .include(std::mem::take(&mut flow.provenance), state);
-                    }
-                    frame.branches.finish_arm(state, flow.continuing);
+                    frame.result.include(&mut flow, state);
+                    frame.branches.finish_arm(state, state.has_input());
+                    state.route = frame.input;
                     pending.push(Step::IfNext(frame));
                 }
                 Step::MatchSubject(owner, value) => {
@@ -360,36 +399,50 @@ impl<'hir> BodyAnalyzer<'hir> {
                     let FactState::Known(typed) = self.body_types.expression(key) else {
                         return Err(OwnershipAnalysisError::MissingExpressionType(key));
                     };
-                    let subject = if self.signatures.types().contains_reference(typed.ty())? {
+                    let subject = if self.value_carries_reference(typed.ty())? {
                         std::mem::take(&mut flow.provenance)
                     } else {
                         ValueProvenance::default()
                     };
-                    let carrier = self
-                        .signatures
-                        .types()
-                        .ownership_root(typed.ty())?
-                        .map(|_| self.expression_origin(value.scrutinee))
-                        .transpose()?;
-                    if carrier.is_some() {
-                        if typed.place().is_some() && self.named_root(value.scrutinee)?.is_none() {
-                            self.unperformed = true;
+                    let root = self.signatures.types().ownership_root(typed.ty())?;
+                    let carrier = match root {
+                        Some(crate::OwnershipRoot::Direct { .. }) => {
+                            if flow.handoff == Handoff::Supplied {
+                                self.unperformed = true;
+                            }
+                            None
                         }
-                        self.recover_missing_move(value.scrutinee, state)?;
+                        Some(_) => {
+                            if flow.handoff == Handoff::Supplied
+                                && typed.place().is_some()
+                                && self.named_root(value.scrutinee)?.is_none()
+                            {
+                                self.unperformed = true;
+                            }
+                            Some(self.expression_origin(value.scrutinee)?)
+                        }
+                        None => None,
+                    };
+                    if root.is_some() {
+                        state.route = state.route.requiring(flow.handoff);
                     }
+                    let whole = self.body_types.has_whole_constructor_entries(owner);
                     pending.push(Step::MatchNext(MatchFrame {
                         owner,
                         remaining: value.arms.iter().enumerate(),
+                        input: state.route,
+                        search: SearchRoutes {
+                            whole,
+                            lanes: [state.route; 2],
+                        },
                         branches: MatchPaths::begin(
                             state,
                             owner,
-                            value.arms.iter().any(|arm| arm.guard.is_some())
-                                && self.body_types.has_whole_constructor_entries(owner),
+                            whole && value.arms.iter().any(|arm| arm.guard.is_some()),
                         ),
                         subject,
                         result: NormalValues::default(),
                         carrier,
-                        search_input_known: true,
                         local_regions: ArmScopes::default(),
                     }));
                 }
@@ -403,12 +456,14 @@ impl<'hir> BodyAnalyzer<'hir> {
                         frame
                             .branches
                             .enter(state, control.and_then(|control| control.constructors));
-                        let enters = frame.search_input_known
-                            && control.is_some_and(|control| control.can_enter());
+                        state.route = frame
+                            .search
+                            .enter(control.and_then(|c| c.constructors))
+                            .restrict(control.is_some_and(|c| c.can_enter()));
                         if control.is_none() {
                             self.unperformed = true;
                         }
-                        if enters {
+                        if state.has_input() {
                             self.bind_pattern_provenance(value.pattern, &frame.subject, state)?;
                         }
                         let carrier_arm = if let Some(scrutinee) = frame.carrier {
@@ -438,13 +493,15 @@ impl<'hir> BodyAnalyzer<'hir> {
                             None
                         };
                         if let Some(guard) = &value.guard {
-                            if let Some((scrutinee, arm)) = frame.carrier.zip(carrier_arm) {
-                                if arm.may_select_present() {
-                                    self.pending_payloads.push((region.clone(), scrutinee));
-                                }
-                                if let Some(binding) = arm.binding() {
-                                    self.tentative.insert(binding);
-                                }
+                            let held_payload = frame.carrier.filter(|_| {
+                                state.has_input()
+                                    && carrier_arm.is_some_and(CarrierArm::may_select_present)
+                            });
+                            if let Some(scrutinee) = held_payload {
+                                self.pending_payloads.push((region.clone(), scrutinee));
+                            }
+                            if let Some(binding) = carrier_arm.and_then(CarrierArm::binding) {
+                                self.tentative.insert(binding);
                             }
                             self.guard_serial += 1;
                             let parent = state.begin_guard(self.guard_serial);
@@ -454,43 +511,39 @@ impl<'hir> BodyAnalyzer<'hir> {
                                 value,
                                 carrier_arm,
                                 parent,
+                                held_payload.is_some(),
                             ));
-                            pending.push(if enters {
-                                Step::Expression(guard.condition, None)
-                            } else {
-                                Step::Written(Written::Expression(guard.condition))
-                            });
+                            pending.push(Step::Expression(guard.condition, Demand::Value, None));
                         } else {
                             frame.schedule_value(
                                 self,
                                 state,
                                 region,
                                 value,
-                                ArmBody::on_entry(enters, carrier_arm),
+                                carrier_arm,
                                 &mut pending,
                             )?;
                         }
                     } else {
-                        let mut result = frame.result.finish();
-                        if matches!(frame.branches, MatchPaths::Ordered) {
-                            result.forget_constructors(state.split_guard_stamp());
+                        let ordered = matches!(frame.branches, MatchPaths::Ordered);
+                        state.route = frame.input;
+                        frame.branches.finish(state);
+                        flow = frame.result.finish(state);
+                        if ordered {
+                            flow.provenance
+                                .forget_constructors(state.split_guard_stamp());
                         }
-                        flow = ExpressionFlow {
-                            continuing: frame.branches.finish(state),
-                            provenance: result,
-                        };
                     }
                 }
-                Step::MatchGuard(mut frame, region, arm, carrier_arm, parent) => {
+                Step::MatchGuard(mut frame, region, arm, carrier_arm, parent, held_payload) => {
                     let guard = state.end_guard(parent);
                     if let Some(guard) = &arm.guard
                         && self.poisoned_value(ExpressionKey::new(self.module, guard.condition))
                     {
-                        // Without a Boolean there is no established false edge to later arms.
-                        frame.search_input_known = false;
+                        frame.search.lanes = [Route::Absent; 2];
                     }
                     if let Some(arm) = carrier_arm {
-                        if arm.may_select_present() {
+                        if held_payload {
                             let held = self.pending_payloads.pop().expect("active carrier guard");
                             debug_assert_eq!(held.0, region);
                         }
@@ -498,7 +551,14 @@ impl<'hir> BodyAnalyzer<'hir> {
                             self.tentative.remove(&binding);
                         }
                     }
-                    if flow.continuing
+                    if let Route::Blocked(cause) = state.route {
+                        let constructors = self
+                            .body_types
+                            .match_arm(&region)
+                            .and_then(|c| c.constructors);
+                        frame.search.block_false(constructors, cause);
+                    }
+                    if state.has_input()
                         && !frame.branches.guard_false(state, guard, |id| {
                             frame
                                 .local_regions
@@ -507,113 +567,91 @@ impl<'hir> BodyAnalyzer<'hir> {
                     {
                         self.unperformed = true;
                     }
-                    frame.schedule_value(
-                        self,
-                        state,
-                        region,
-                        arm,
-                        ArmBody::on_entry(flow.continuing, carrier_arm),
-                        &mut pending,
-                    )?;
+                    frame.schedule_value(self, state, region, arm, carrier_arm, &mut pending)?;
                 }
                 Step::MatchValue(mut frame, region, origin) => {
-                    if flow.continuing {
-                        self.check_transfer_source(
-                            &ControlTransferSource::RegionCompletion(region),
-                            origin,
-                            false,
-                            state,
-                        );
-                        frame
-                            .result
-                            .include(std::mem::take(&mut flow.provenance), state);
-                    }
-                    frame.branches.finish_arm(state, flow.continuing);
+                    self.check_transfer_source(
+                        &ControlTransferSource::RegionCompletion(region),
+                        origin,
+                        false,
+                        state,
+                    );
+                    frame.result.include(&mut flow, state);
+                    frame.branches.finish_arm(state, state.has_input());
+                    state.route = frame.input;
                     pending.push(Step::MatchNext(frame));
                 }
                 Step::BlockNext(mut frame) => {
-                    if !flow.continuing
-                        && let Some(&statement) = frame.remaining.next()
-                    {
-                        pending.push(Step::BlockNext(frame));
-                        pending.push(Step::Written(Written::Statement(statement)));
-                        continue;
-                    }
-                    if flow.continuing {
-                        if let Some(&statement) = frame.remaining.next() {
-                            pending.push(Step::BlockValue(frame));
-                            pending.push(Step::Statement(statement));
-                            continue;
-                        }
+                    if let Some(&statement) = frame.remaining.next() {
+                        let yields = matches!(
+                            self.body.statement(statement).map(eglur_hir::Stmt::kind),
+                            Some(StmtKind::Yield(_))
+                        );
+                        pending.push(Step::BlockValue(frame, yields));
+                        pending.push(Step::Statement(statement));
+                    } else if let Some((route, value)) = frame.yielded {
+                        state.route = route;
+                        flow = value;
+                    } else {
                         self.check_transfer_source(
                             &ControlTransferSource::RegionCompletion(frame.region),
                             frame.origin,
                             true,
                             state,
                         );
+                        flow = ExpressionFlow::default();
                     }
-                    flow.provenance = frame.provenance;
                 }
-                Step::BlockValue(mut frame) => {
-                    frame
-                        .provenance
-                        .extend(std::mem::take(&mut flow.provenance));
+                Step::BlockValue(mut frame, yields) => {
+                    if yields && frame.yielded.is_none() {
+                        frame.yielded = Some((state.route, std::mem::take(&mut flow)));
+                        state.route = Route::Absent;
+                    }
                     pending.push(Step::BlockNext(frame));
                 }
                 Step::ValuesNext(mut sequence) => {
-                    if let Some(value) = sequence.remaining.next() {
-                        if flow.continuing {
-                            pending.push(Step::Value(sequence, value));
-                            pending.push(Step::Expression(value, None));
-                        } else {
-                            let transfer = !matches!(sequence.kind, ValueSequenceKind::Discard);
-                            pending.push(Step::ValuesNext(sequence));
-                            pending.push(Step::Written(if transfer {
-                                Written::Transfer(value)
-                            } else {
-                                Written::Expression(value)
-                            }));
-                        }
+                    if let Some((value, passing)) = sequence.remaining.next() {
+                        let child = match (&sequence.kind, passing) {
+                            (ValueSequenceKind::Unresolved, _) => {
+                                Step::Expression(value, Demand::Unresolved, None)
+                            }
+                            (_, ArgumentPassing::BorrowPlace(mode)) => Step::Borrow(value, mode),
+                            (_, ArgumentPassing::Value | ArgumentPassing::BorrowTemporary(_)) => {
+                                Step::Expression(value, Demand::Value, None)
+                            }
+                        };
+                        pending.push(Step::Value(sequence, value, passing));
+                        pending.push(child);
                         continue;
                     }
-                    flow.provenance = match sequence.kind {
-                        ValueSequenceKind::Call { in_flight } => {
-                            self.check_in_flight(&in_flight, state);
-                            ValueProvenance::default()
-                        }
-                        ValueSequenceKind::Tuple { provenance, .. } => provenance,
-                        ValueSequenceKind::Array => ValueProvenance::default(),
-                        ValueSequenceKind::Discard | ValueSequenceKind::Constructor => {
-                            flow.continuing = true;
-                            ValueProvenance::default()
-                        }
+                    flow = ExpressionFlow {
+                        handoff: sequence.handoff,
+                        provenance: match sequence.kind {
+                            ValueSequenceKind::Call { in_flight } => {
+                                self.check_in_flight(&in_flight, state);
+                                ValueProvenance::default()
+                            }
+                            ValueSequenceKind::Tuple { provenance, .. } => provenance,
+                            ValueSequenceKind::Inputs | ValueSequenceKind::Unresolved => {
+                                ValueProvenance::default()
+                            }
+                        },
                     };
                 }
-                Step::Value(mut sequence, value) => {
+                Step::Value(mut sequence, value, passing) => {
+                    if !matches!(passing, ArgumentPassing::BorrowPlace(_)) {
+                        sequence.handoff.require(flow.handoff);
+                    }
                     match &mut sequence.kind {
-                        ValueSequenceKind::Call { in_flight } => {
-                            if flow.continuing {
-                                self.recover_missing_move(value, state)?;
-                            }
+                        ValueSequenceKind::Call { in_flight } if state.has_input() => {
                             self.retain_in_flight(value, &flow.provenance, in_flight)?;
                         }
                         ValueSequenceKind::Tuple { index, provenance } => {
-                            if flow.continuing {
-                                self.recover_missing_move(value, state)?;
-                            }
                             provenance
                                 .extend(std::mem::take(&mut flow.provenance).prefixed(*index));
                             *index += 1;
                         }
-                        ValueSequenceKind::Array => {
-                            if flow.continuing {
-                                self.recover_missing_move(value, state)?;
-                            }
-                        }
-                        ValueSequenceKind::Constructor => {
-                            self.recover_missing_move(value, state)?;
-                        }
-                        ValueSequenceKind::Discard => {}
+                        _ => {}
                     }
                     pending.push(Step::ValuesNext(sequence));
                 }
@@ -621,41 +659,33 @@ impl<'hir> BodyAnalyzer<'hir> {
                     let ValueSequenceKind::Call { in_flight } = &mut sequence.kind else {
                         unreachable!("only calls schedule a callee");
                     };
-                    self.retain_in_flight(callee, &flow.provenance, in_flight)?;
+                    if state.has_input() {
+                        self.retain_in_flight(callee, &flow.provenance, in_flight)?;
+                    }
                     pending.push(Step::ValuesNext(sequence));
                 }
                 Step::Let(pattern, initializer) => {
-                    if flow.continuing
-                        && !self.poisoned_value(ExpressionKey::new(self.module, initializer))
-                    {
-                        self.bind_let_pattern(pattern, initializer, &flow, state)?;
+                    if !self.poisoned_value(ExpressionKey::new(self.module, initializer)) {
+                        self.bind_let_pattern(pattern, &flow, state)?;
                     }
-                    flow.provenance = ValueProvenance::default();
+                    flow = ExpressionFlow::default();
                 }
                 Step::AssignmentTarget(target, value) => {
-                    pending.push(Step::AssignmentValue(target, flow.continuing));
-                    pending.push(if flow.continuing {
-                        Step::Expression(value, None)
-                    } else {
-                        Step::Written(Written::Expression(value))
-                    });
+                    pending.push(Step::AssignmentValue(target));
+                    pending.push(Step::Expression(value, Demand::Value, None));
                 }
-                Step::AssignmentValue(target, target_continues) => {
+                Step::AssignmentValue(target) => {
                     if state.has_input()
-                        && target_continues
-                        && flow.continuing
                         && let Some(binding) = self.expression_local(target)?
                         && self.binding_contains_reference(binding)?
                     {
                         self.record_local_region(binding);
                         state.set_alias(binding, std::mem::take(&mut flow.provenance));
                     }
-                    flow = ExpressionFlow {
-                        continuing: target_continues && flow.continuing,
-                        provenance: ValueProvenance::default(),
-                    };
+                    flow = ExpressionFlow::default();
                 }
-                Step::DiscardProvenance => flow.provenance = ValueProvenance::default(),
+                Step::DiscardResult => flow = ExpressionFlow::default(),
+                Step::TryPayload => flow.provenance = ValueProvenance::default(),
                 Step::Transfer(key, origin, kind) => {
                     self.check_transfer_source(
                         &ControlTransferSource::Statement(key),
@@ -663,10 +693,10 @@ impl<'hir> BodyAnalyzer<'hir> {
                         false,
                         state,
                     );
-                    if !matches!(kind, TransferKind::Yield) || !flow.continuing {
-                        flow.provenance = ValueProvenance::default();
+                    if matches!(kind, TransferKind::Return) {
+                        flow = ExpressionFlow::default();
+                        state.route = Route::Absent;
                     }
-                    flow.continuing = !state.has_input();
                 }
             }
         }
@@ -677,6 +707,7 @@ impl<'hir> BodyAnalyzer<'hir> {
         &mut self,
         id: ExprId,
         region_override: Option<ControlRegionKey>,
+        demand: Demand,
         state: &mut FlowState,
         flow: &mut ExpressionFlow,
         pending: &mut Vec<Step<'hir>>,
@@ -688,7 +719,7 @@ impl<'hir> BodyAnalyzer<'hir> {
         let origin = expression.origin();
         let key = ExpressionKey::new(self.module, id);
         pending.push(Step::FinishExpression(key, origin));
-        *flow = ExpressionFlow::continuing();
+        *flow = ExpressionFlow::default();
         if state.has_input()
             && matches!(
                 expression.kind(),
@@ -710,30 +741,32 @@ impl<'hir> BodyAnalyzer<'hir> {
                 remaining: statements.iter(),
                 region: region_override.unwrap_or(ControlRegionKey::Block(key)),
                 origin,
-                provenance: ValueProvenance::default(),
+                yielded: None,
             })),
             ExprKind::Own(_) | ExprKind::Move(_) | ExprKind::DropOwn { .. } => {
                 *flow = self.visit_ownership_operation(key, origin, state)?;
             }
-            ExprKind::Name(_) => *flow = self.visit_name(id, origin, state)?,
+            ExprKind::Name(_) => {
+                *flow = self.visit_name(id, origin, demand == Demand::Value, state)?
+            }
             ExprKind::Reference { value, mutability } => {
-                if *mutability == eglur_hir::Mutability::Immutable
-                    && let Some(binding) = self.tentative_place(*value)?
-                {
-                    pending.push(Step::BorrowTentative(binding, origin));
-                } else {
-                    pending.push(Step::Reference(*value));
-                    pending.push(Step::Expression(*value, None));
-                }
+                let mode = match mutability {
+                    eglur_hir::Mutability::Immutable => ReferenceMutability::Shared,
+                    eglur_hir::Mutability::Mutable => ReferenceMutability::Mutable,
+                };
+                pending.push(Step::Borrow(*value, mode));
             }
             ExprKind::Group(inner) | ExprKind::Unsafe(inner) => {
-                pending.push(Step::Expression(*inner, None));
+                pending.push(Step::Expression(*inner, demand, None));
             }
-            ExprKind::Unary { operand, .. } => {
-                pending.push(Step::Expression(*operand, None));
+            ExprKind::Unary { operand, operator } => {
+                if *operator == eglur_hir::UnaryOperator::Dereference && demand == Demand::Value {
+                    pending.push(Step::Dereference(key, origin));
+                }
+                pending.push(Step::Expression(*operand, Demand::Value, None));
             }
             ExprKind::Binary { left, right, .. } => pending.push(Step::ValuesNext(
-                ValueSequence::new([*left, *right], ValueSequenceKind::Discard),
+                ValueSequence::new([*left, *right], ValueSequenceKind::Inputs),
             )),
             ExprKind::Call(call) => self.schedule_call(
                 key,
@@ -761,22 +794,20 @@ impl<'hir> BodyAnalyzer<'hir> {
                     }),
                     FactState::Known(ResolvedName::TypeMemberOwner(_))
                 ) {
-                    pending.push(Step::Expression(*receiver, None));
+                    pending.push(Step::Expression(*receiver, Demand::Unresolved, None));
                 }
             }
             ExprKind::TupleProjection { receiver, index } => {
                 if self.poisoned_value(key) {
-                    pending.push(Step::Expression(*receiver, None));
+                    pending.push(Step::Expression(*receiver, Demand::Value, None));
                     return Ok(());
                 }
                 let projection_receiver = if let Some(binding) = self.expression_local(*receiver)?
                     && self.binding_contains_reference(binding)?
                 {
-                    *flow = ExpressionFlow {
-                        continuing: self
-                            .expression_continues(ExpressionKey::new(self.module, *receiver), true),
-                        provenance: ValueProvenance::default(),
-                    };
+                    state.route = state.route.restrict(
+                        self.expression_continues(ExpressionKey::new(self.module, *receiver), true),
+                    );
                     ProjectionReceiver::LocalAlias(binding)
                 } else {
                     ProjectionReceiver::Value
@@ -789,15 +820,12 @@ impl<'hir> BodyAnalyzer<'hir> {
                     receiver: projection_receiver,
                 });
                 if matches!(projection_receiver, ProjectionReceiver::Value) {
-                    pending.push(Step::Expression(*receiver, None));
+                    pending.push(Step::Expression(*receiver, Demand::Value, None));
                 }
             }
             ExprKind::Try(operand) => {
-                pending.push(Step::DiscardProvenance);
-                if !self.poisoned_value(key) {
-                    pending.push(Step::RecoverMove(*operand));
-                }
-                pending.push(Step::Expression(*operand, None));
+                pending.push(Step::TryPayload);
+                pending.push(Step::Expression(*operand, Demand::Value, None));
             }
             ExprKind::Result(inner) | ExprKind::Checked(inner) => {
                 let region = if matches!(expression.kind(), ExprKind::Result(_)) {
@@ -805,26 +833,18 @@ impl<'hir> BodyAnalyzer<'hir> {
                 } else {
                     ControlRegionKey::Checked(key)
                 };
-                self.recoverable_exits
-                    .push((region.clone(), RecoverableExits::begin(state)));
-                pending.push(Step::Recoverable(region.clone()));
-                pending.push(Step::Expression(*inner, Some(region)));
+                pending.push(Step::Expression(*inner, Demand::Value, Some(region)));
             }
             ExprKind::If(value) => {
                 pending.push(Step::IfCondition(key, value));
-                pending.push(Step::Expression(value.condition, None));
+                pending.push(Step::Expression(value.condition, Demand::Value, None));
             }
             ExprKind::Match(value) => {
                 let scrutinee = ExpressionKey::new(self.module, value.scrutinee);
                 let subject = self.body_types.expression(scrutinee);
-                if let FactState::Known(typed) = subject
-                    && !matches!(
-                        self.signatures.types().ownership_root(typed.ty())?,
-                        Some(crate::OwnershipRoot::Direct { .. })
-                    )
-                {
+                if matches!(subject, FactState::Known(_)) {
                     pending.push(Step::MatchSubject(key, value));
-                    pending.push(Step::Expression(value.scrutinee, None));
+                    pending.push(Step::Expression(value.scrutinee, Demand::Value, None));
                 } else {
                     if !self.poisoned_value(scrutinee) {
                         self.unperformed = true;
@@ -839,7 +859,7 @@ impl<'hir> BodyAnalyzer<'hir> {
                         }));
                     pending.push(Step::ValuesNext(ValueSequence::new(
                         children,
-                        ValueSequenceKind::Discard,
+                        ValueSequenceKind::Unresolved,
                     )));
                 }
             }
@@ -852,16 +872,16 @@ impl<'hir> BodyAnalyzer<'hir> {
             ))),
             ExprKind::Array(values) => pending.push(Step::ValuesNext(ValueSequence::new(
                 values.iter().copied(),
-                ValueSequenceKind::Array,
+                ValueSequenceKind::Inputs,
             ))),
             ExprKind::Map(entries) => pending.push(Step::ValuesNext(ValueSequence::new(
                 entries.iter().flat_map(|entry| [entry.key, entry.value]),
-                ValueSequenceKind::Discard,
+                ValueSequenceKind::Inputs,
             ))),
             ExprKind::StructLiteral { fields, .. } => {
                 pending.push(Step::ValuesNext(ValueSequence::new(
                     fields.iter().map(|field| field.value),
-                    ValueSequenceKind::Discard,
+                    ValueSequenceKind::Inputs,
                 )));
             }
             ExprKind::VariantConstructor { payload, .. } => {
@@ -874,7 +894,7 @@ impl<'hir> BodyAnalyzer<'hir> {
                 };
                 pending.push(Step::ValuesNext(ValueSequence::new(
                     values,
-                    ValueSequenceKind::Constructor,
+                    ValueSequenceKind::Inputs,
                 )));
             }
             ExprKind::ReduceByCandidate(candidate) => {
@@ -906,7 +926,7 @@ impl<'hir> BodyAnalyzer<'hir> {
                         };
                         pending.push(Step::ValuesNext(ValueSequence::new(
                             [candidate.receiver, value],
-                            ValueSequenceKind::Discard,
+                            ValueSequenceKind::Inputs,
                         )));
                     }
                     FactState::Known(ReduceByCommitment::TensorPhases) => {
@@ -918,7 +938,7 @@ impl<'hir> BodyAnalyzer<'hir> {
                             [candidate.receiver]
                                 .into_iter()
                                 .chain(phases.phases.iter().map(|phase| phase.reducer)),
-                            ValueSequenceKind::Discard,
+                            ValueSequenceKind::Inputs,
                         )));
                     }
                     FactState::Poisoned(_) | FactState::Unperformed | FactState::NotApplicable => {
@@ -939,6 +959,7 @@ impl<'hir> BodyAnalyzer<'hir> {
     fn schedule_statement(
         &mut self,
         id: StmtId,
+        state: &mut FlowState,
         flow: &mut ExpressionFlow,
         pending: &mut Vec<Step<'hir>>,
     ) -> Result<(), OwnershipAnalysisError> {
@@ -946,7 +967,7 @@ impl<'hir> BodyAnalyzer<'hir> {
             .body
             .statement(id)
             .ok_or(OwnershipAnalysisError::WrongBodyStatement(id))?;
-        *flow = ExpressionFlow::continuing();
+        *flow = ExpressionFlow::default();
         match statement.kind() {
             StmtKind::Let {
                 pattern,
@@ -955,21 +976,22 @@ impl<'hir> BodyAnalyzer<'hir> {
             } => {
                 if let Some(initializer) = initializer {
                     pending.push(Step::Let(*pattern, *initializer));
-                    pending.push(Step::Expression(*initializer, None));
+                    pending.push(Step::Expression(*initializer, Demand::Value, None));
                 }
             }
             StmtKind::Assign { target, value } => {
                 pending.push(Step::AssignmentTarget(*target, *value));
                 if self.expression_local(*target)?.is_some() {
-                    flow.continuing =
-                        self.expression_continues(ExpressionKey::new(self.module, *target), true);
+                    state.route = state.route.restrict(
+                        self.expression_continues(ExpressionKey::new(self.module, *target), true),
+                    );
                 } else {
-                    pending.push(Step::Expression(*target, None));
+                    pending.push(Step::Expression(*target, Demand::WriteTarget, None));
                 }
             }
             StmtKind::Expression(value) => {
-                pending.push(Step::DiscardProvenance);
-                pending.push(Step::Expression(*value, None));
+                pending.push(Step::DiscardResult);
+                pending.push(Step::Expression(*value, Demand::Discard, None));
             }
             StmtKind::Return(value) => {
                 pending.push(Step::Transfer(
@@ -978,8 +1000,7 @@ impl<'hir> BodyAnalyzer<'hir> {
                     TransferKind::Return,
                 ));
                 if let Some(value) = value {
-                    pending.push(Step::RecoverMove(*value));
-                    pending.push(Step::Expression(*value, None));
+                    pending.push(Step::Expression(*value, Demand::Value, None));
                 }
             }
             StmtKind::Yield(value) => {
@@ -988,26 +1009,25 @@ impl<'hir> BodyAnalyzer<'hir> {
                     statement.origin(),
                     TransferKind::Yield,
                 ));
-                pending.push(Step::RecoverMove(*value));
-                pending.push(Step::Expression(*value, None));
+                pending.push(Step::Expression(*value, Demand::Value, None));
             }
             StmtKind::While { condition, body } => {
                 self.unperformed = true;
                 pending.push(Step::ValuesNext(ValueSequence::new(
                     [*condition, *body],
-                    ValueSequenceKind::Discard,
+                    ValueSequenceKind::Inputs,
                 )));
             }
             StmtKind::For { iterable, body, .. } => {
                 self.unperformed = true;
                 pending.push(Step::ValuesNext(ValueSequence::new(
                     [*iterable, *body],
-                    ValueSequenceKind::Discard,
+                    ValueSequenceKind::Inputs,
                 )));
             }
             StmtKind::Break | StmtKind::Continue => {
                 self.unperformed = true;
-                *flow = ExpressionFlow::default();
+                state.route = Route::Absent;
             }
             StmtKind::Invalid => {}
         }
@@ -1021,41 +1041,27 @@ impl<'hir> BodyAnalyzer<'hir> {
         arguments: impl IntoIterator<Item = ExprId>,
         pending: &mut Vec<Step<'hir>>,
     ) -> Result<(), OwnershipAnalysisError> {
-        if self.poisoned_value(key)
-            && !matches!(self.body_types.invocation(key), FactState::Known(_))
-        {
+        let FactState::Known(call) = self.body_types.invocation(key) else {
             pending.push(Step::ValuesNext(ValueSequence::new(
                 callee.into_iter().chain(arguments),
-                ValueSequenceKind::Discard,
+                ValueSequenceKind::Unresolved,
             )));
             return Ok(());
-        }
-        let sequence = ValueSequence::new(
-            arguments,
-            ValueSequenceKind::Call {
+        };
+        let sequence = ValueSequence {
+            remaining: call
+                .evaluation_slots()
+                .map(|(_, slot)| (slot.expression(), slot.passing()))
+                .collect::<Vec<_>>()
+                .into_iter(),
+            kind: ValueSequenceKind::Call {
                 in_flight: Vec::new(),
             },
-        );
-        if let Some(callee) = callee {
-            pending.push(Step::CallCallee(sequence, callee));
-            let step = if !self.tentative.is_empty()
-                && let Some(ExprKind::Member { receiver, .. }) =
-                    self.body.expression(callee).map(eglur_hir::Expr::kind)
-                && let FactState::Known(call) = self.body_types.invocation(key)
-                && call.arguments().first().is_some_and(|arg| {
-                    arg.expression() == *receiver
-                        && arg.passing()
-                            == crate::ArgumentPassing::BorrowPlace(
-                                crate::ReferenceMutability::Shared,
-                            )
-                })
-                && let Some(binding) = self.tentative_place(*receiver)?
-            {
-                Step::BorrowTentative(binding, self.expression_origin(*receiver)?)
-            } else {
-                Step::Expression(callee, None)
-            };
-            pending.push(step);
+            handoff: Handoff::Supplied,
+        };
+        if let InvocationTarget::CallableValue { callee, .. } = call.target() {
+            pending.push(Step::CallCallee(sequence, *callee));
+            pending.push(Step::Expression(*callee, Demand::Value, None));
         } else {
             pending.push(Step::ValuesNext(sequence));
         }
@@ -1072,7 +1078,10 @@ impl<'hir> BodyAnalyzer<'hir> {
         for (branch, value) in frame.remaining.by_ref() {
             let Some(value) = value else {
                 if matches!(branch, IfBranch::Else) {
-                    frame.branches.unchanged_path();
+                    frame.result.route = frame.result.route.join(frame.input);
+                    if state.has_input() {
+                        frame.branches.unchanged_path();
+                    }
                 }
                 continue;
             };
@@ -1081,12 +1090,10 @@ impl<'hir> BodyAnalyzer<'hir> {
                 branch,
             };
             pending.push(Step::IfValue(frame));
-            pending.push(Step::Expression(value, Some(region)));
+            pending.push(Step::Expression(value, Demand::Value, Some(region)));
             return;
         }
-        *flow = ExpressionFlow {
-            continuing: frame.branches.finish(state),
-            provenance: frame.provenance.finish(),
-        };
+        frame.branches.finish(state);
+        *flow = frame.result.finish(state);
     }
 }

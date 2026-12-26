@@ -24,13 +24,13 @@ policy:
     - code: EXTERN_LINKAGE_FAILED
       precondition: ffi_linkage_probe
 summary:
-  required_code_count: 277
-  baseline_scope_code_count: 272
-  asserted_code_count: 268
+  required_code_count: 278
+  baseline_scope_code_count: 273
+  asserted_code_count: 269
   mentioned_only_code_count: 0
   uncovered_code_count: 9
-  hard_required_code_count: 266
-  hard_required_asserted_count: 266
+  hard_required_code_count: 267
+  hard_required_asserted_count: 267
   hard_required_gap_count: 0
   conditional_required_code_count: 2
   conditional_required_asserted_count: 2
@@ -1674,6 +1674,15 @@ coverage:
     policy: excluded_nonbaseline
     status: uncovered
     asserted_in: []
+    mentioned_only_in: []
+  - code: OWNERSHIP_TRANSFER_FROM_BORROW
+    severity: error
+    policy: hard_required_asserted
+    status: asserted
+    asserted_in:
+      - id: core-ownership
+        file: core/ownership.yaml
+        test_ids: [OWN-borrowed-root-cannot-be-returned-by-value, OWN-question-cannot-consume-borrowed-carrier, OWN-writable-borrow-cannot-transfer-call-argument]
     mentioned_only_in: []
   - code: OWNERSHIP_TRANSFER_REQUIRES_MOVE
     severity: error

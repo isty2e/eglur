@@ -167,6 +167,7 @@ fn build_ownership_facts(
         let analysis = analyze_body(
             declaration.id(),
             module.id(),
+            hir,
             body,
             root,
             parameters,
@@ -225,6 +226,7 @@ pub enum OwnershipAnalysisError {
     },
     MissingLocalType(LocalBindingId),
     MissingExpressionType(crate::ExpressionKey),
+    MissingExitCollector(crate::ControlRegionKey),
     InvalidTupleProjectionIndex {
         expression: crate::ExpressionKey,
         index: Box<str>,

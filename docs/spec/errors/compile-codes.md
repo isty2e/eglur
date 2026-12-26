@@ -3712,6 +3712,21 @@ Data contract summary (if `data` is present):
 2. `type`.
 
 
+### `OWNERSHIP_TRANSFER_FROM_BORROW`
+
+Severity: `error`
+
+Trigger: a dereference of a shared or writable borrow is used to supply
+an ownership root by value. The primary span is the dereference itself,
+excluding any enclosing parentheses. A reborrow does not trigger this error.
+
+Message contract summary:
+
+1. `ownership`.
+2. `transfer`.
+3. `borrow`.
+
+
 ### `OWNERSHIP_TRANSFER_REQUIRES_MOVE`
 
 Severity: `error`

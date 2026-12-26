@@ -727,6 +727,61 @@ tests:
       - use
       - discharged
       data_keys: []
+- id: OWN-borrowed-root-cannot-be-returned-by-value
+  category: ownership
+  title: returning a borrowed root cannot create another owner
+  code: |
+    fn copy_root(r: &Own[i64]) -> Own[i64] = ((*r))
+
+    fn main!() -> Res[Str, Str] {
+      yield Ok("x")
+    }
+  expect:
+    compile_error:
+      code: OWNERSHIP_TRANSFER_FROM_BORROW
+      message_contains: [ownership, transfer, borrow]
+      data_keys: []
+- id: OWN-writable-borrow-cannot-transfer-call-argument
+  category: ownership
+  title: a writable reference cannot supply a by-value root argument
+  code: |
+    fn consume(x: Own[i64]) -> Unit {
+      drop_own move x
+    }
+
+    fn bad!(r: &mut Own[i64]) -> Unit = consume(*r)
+
+    fn main!() -> Res[Str, Str] {
+      yield Ok("x")
+    }
+  expect:
+    compile_error:
+      code: OWNERSHIP_TRANSFER_FROM_BORROW
+      message_contains: [ownership, transfer, borrow]
+      data_keys: []
+- id: OWN-question-cannot-consume-borrowed-carrier
+  category: ownership
+  title: question mark requires ownership of a conditional root
+  code: |
+    fn extract(x: Opt[Own[i64]]) -> Opt[i64] {
+      let r = &x
+      let answer: Opt[i64] = result {
+        let payload = (*r)?
+        drop_own move payload
+        yield Some(1)
+      }
+      drop_own move x
+      return answer
+    }
+
+    fn main!() -> Res[Str, Str] {
+      yield Ok("x")
+    }
+  expect:
+    compile_error:
+      code: OWNERSHIP_TRANSFER_FROM_BORROW
+      message_contains: [ownership, transfer, borrow]
+      data_keys: []
 - id: OWN-named-root-call-transfer-requires-explicit-move
   category: ownership
   title: named root call transfer requires explicit move

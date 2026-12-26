@@ -39,6 +39,8 @@ Ownership-carrier constructor rules:
 1. `Some(owning)` and `Ok(owning)` may form only the conditional root types `Opt[Own[T]]` and `Res[Own[T], E]` allowed by `ownership-boundary.md`.
 2. An existing named direct root MUST be passed as `Some(move x)` or `Ok(move x)` (`OWNERSHIP_TRANSFER_REQUIRES_MOVE` otherwise).
 3. A fresh direct-root expression may be passed without an additional `move` marker.
+   A borrowed place is not a fresh root. `Some(*r)` and `Ok(*r)` MUST fail
+   with `OWNERSHIP_TRANSFER_FROM_BORROW` when the payload is an ownership root.
 4. `Err` payloads MUST be ownership-free and reference-free in v0.1 (`OWNERSHIP_TYPE_POSITION_FORBIDDEN` or `REFERENCE_TYPE_POSITION_FORBIDDEN` otherwise, under ordinary type-validation precedence).
 
 
@@ -121,9 +123,11 @@ Within `result {}`:
 
 For conditional ownership roots:
 
-1. a named carrier MUST be consumed as `(move r)?`; bare `r?` fails with `OWNERSHIP_TRANSFER_REQUIRES_MOVE`,
-2. a fresh carrier expression such as `open!()?` may be consumed directly,
-3. `Some`/`Ok` success establishes the payload binding as a new direct root,
+1. A named carrier MUST be consumed as `(move r)?`. Bare `r?` fails with
+   `OWNERSHIP_TRANSFER_REQUIRES_MOVE`. Consuming a borrowed carrier as
+   `(*p)?` fails with `OWNERSHIP_TRANSFER_FROM_BORROW`.
+2. A fresh carrier expression such as `open!()?` may be consumed directly.
+3. `Some`/`Ok` success establishes the payload binding as a new direct root.
 4. `None`/`Err` consumes the carrier before the typed early exit and creates no direct root.
 
 For `Res[U, Ein]?` inside a `Res[T, Eout]` result block:

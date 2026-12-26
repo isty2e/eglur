@@ -17,6 +17,9 @@ mod unsupported;
 #[path = "ownership/projection.rs"]
 mod projection;
 
+#[path = "ownership/borrowed.rs"]
+mod borrowed;
+
 #[path = "ownership/exit_regions.rs"]
 mod exit_regions;
 

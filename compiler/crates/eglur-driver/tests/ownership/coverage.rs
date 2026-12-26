@@ -333,3 +333,42 @@ fn unavailable_body_and_tool_limit_keep_their_dispositions() {
     };
     assert_eq!(super::diagnostic_codes(result.diagnostics()), [GAP]);
 }
+
+#[test]
+fn borrowed_transfers_in_written_arms_do_not_need_live_collectors() {
+    let valid = "fn f(v: i64) -> Unit = match own v { p => { drop_own move p } }";
+    let CompileAttempt::Unsupported(incomplete) = attempt(valid, None).1 else {
+        panic!("direct ownership match needs complete flow");
+    };
+    assert!(
+        incomplete
+            .trace()
+            .trace()
+            .missing()
+            .any(|d| d.capability().stable_key() == "typecheck.complete_ownership_flow")
+    );
+    let code = "OWNERSHIP_TRANSFER_FROM_BORROW";
+    let dead =
+        "fn f(r: &Own[i64], b: Bool, v: i64) -> Own[i64] = match b { _ => own v, false => *r }";
+    assert_eq!(diagnostics(dead), [(code.into(), "*r".into())]);
+
+    let source = "fn f(r: &Own[i64], b: Bool, stop: Opt[i64]) -> Opt[i64] {\n\
+        let wrong: Bool = 1\nreturn result {\n\
+        yield match b { true => match *r { p => { drop_own move p\nlet n = stop?\nyield Some(n) } } }\n}\n}";
+    let found = diagnostics(source);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(found[1], (code.into(), "*r".into()));
+
+    let (_, limited) = attempt(dead, Some(ToolLimit::new("driver.test_budget").unwrap()));
+    let CompileAttempt::ToolLimitExceeded(limited) = limited else {
+        panic!("tool limit lost")
+    };
+    assert_eq!(super::diagnostic_codes(limited.diagnostics()), [code]);
+
+    let unsupported = "fn f(r: &Own[i64]) -> Own[i64] {\nlet t = [1]\nreturn *r\n}";
+    let (_, attempt) = attempt(unsupported, None);
+    let CompileAttempt::Unsupported(partial) = attempt else {
+        panic!("missing input lost")
+    };
+    assert!(super::diagnostic_codes(partial.diagnostics()).is_empty());
+}

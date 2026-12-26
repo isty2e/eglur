@@ -2810,6 +2810,21 @@ codes:
       - profile
       conditional_required: []
       exact_value_keys: []
+  OWNERSHIP_TRANSFER_FROM_BORROW:
+    severity: error
+    message:
+      all_of:
+      - ownership
+      - transfer
+      - borrow
+      any_of: []
+      templates: []
+      contextual: []
+    data:
+      required: []
+      required_if_emitted: []
+      conditional_required: []
+      exact_value_keys: []
   OWNERSHIP_TRANSFER_REQUIRES_MOVE:
     severity: error
     message:

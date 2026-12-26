@@ -1,7 +1,9 @@
 mod branches;
+mod delivery;
 mod provenance;
 mod traversal;
 
+use delivery::{Acquisition, Collectors, Handoff, Route, Witness};
 use provenance::ValueProvenance;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -110,23 +112,15 @@ impl Default for AvailabilityFact {
 
 #[derive(Clone, Debug, Default)]
 struct ExpressionFlow {
-    continuing: bool,
+    handoff: Handoff,
     provenance: ValueProvenance,
-}
-
-impl ExpressionFlow {
-    fn continuing() -> Self {
-        Self {
-            continuing: true,
-            provenance: ValueProvenance::default(),
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn analyze_body(
     owner: DefId,
     module: ModuleId,
+    hir: &eglur_hir::HirFile,
     body: &Body,
     root: ExprId,
     parameters: BTreeSet<LocalBindingId>,
@@ -138,6 +132,7 @@ pub(super) fn analyze_body(
     let mut analyzer = BodyAnalyzer {
         owner,
         module,
+        hir,
         body,
         names,
         signatures,
@@ -145,12 +140,12 @@ pub(super) fn analyze_body(
         recovery,
         superseded_coverage: Vec::new(),
         roots: BTreeMap::new(),
+        tuple_references: BTreeMap::new(),
         locals_by_region: BTreeMap::new(),
         failures: Vec::new(),
         operation_count: 0,
         guard_serial: 0,
         unperformed: false,
-        recoverable_exits: Vec::new(),
         tentative: BTreeSet::new(),
         pending_payloads: Vec::new(),
     };
@@ -229,7 +224,10 @@ pub(super) fn analyze_body(
     let roots = analyzer
         .roots
         .into_iter()
-        .map(|(binding, region)| OwnershipRootFact::new(binding, region));
+        .filter_map(|(binding, acquisition)| match acquisition {
+            Acquisition::Established(region) => Some(OwnershipRootFact::new(binding, region)),
+            Acquisition::Withheld(_) => None,
+        });
     Ok(OwnershipBodyAnalysis {
         fact: SemanticFact::Known(OwnershipBodySummary::new(
             if unperformed {
@@ -250,19 +248,20 @@ pub(super) fn analyze_body(
 struct BodyAnalyzer<'analysis> {
     owner: DefId,
     module: ModuleId,
+    hir: &'analysis eglur_hir::HirFile,
     body: &'analysis Body,
     names: &'analysis NameResolution,
     signatures: &'analysis DeclarationSignatures,
     body_types: &'analysis BodyTypes,
     recovery: Option<CoverageRecovery<'analysis>>,
     superseded_coverage: Vec<Poison>,
-    roots: BTreeMap<LocalBindingId, ControlRegionKey>,
+    roots: BTreeMap<LocalBindingId, Acquisition>,
+    tuple_references: BTreeMap<crate::TypeId, bool>,
     locals_by_region: BTreeMap<ControlRegionKey, BTreeSet<LocalBindingId>>,
     failures: Vec<OwnershipFailure>,
     operation_count: usize,
     guard_serial: usize,
     unperformed: bool,
-    recoverable_exits: Vec<(ControlRegionKey, RecoverableExits)>,
     tentative: BTreeSet<LocalBindingId>,
     pending_payloads: Vec<(ControlRegionKey, OriginId)>,
 }
@@ -275,24 +274,21 @@ impl BodyAnalyzer<'_> {
     ) -> Result<(), OwnershipAnalysisError> {
         let mut state = FlowState::default();
         for parameter in parameters {
-            self.introduce_root(parameter, &mut state)?;
+            self.introduce_root(parameter, Handoff::Supplied, &mut state)?;
         }
         let region = ControlRegionKey::Callable(self.owner);
-        let flow = self.visit_expression(root, &mut state, Some(region.clone()))?;
+        self.visit_expression(root, &mut state, Some(region.clone()))?;
         let expression = self
             .body
             .expression(root)
             .ok_or(OwnershipAnalysisError::WrongBodyExpression(root))?;
-        if !matches!(expression.kind(), ExprKind::Block { .. }) {
-            self.recover_missing_move(root, &mut state)?;
-            if flow.continuing {
-                self.check_transfer_source(
-                    &ControlTransferSource::RegionCompletion(region),
-                    expression.origin(),
-                    false,
-                    &mut state,
-                );
-            }
+        if !matches!(expression.kind(), ExprKind::Block { .. }) && state.has_input() {
+            self.check_transfer_source(
+                &ControlTransferSource::RegionCompletion(region),
+                expression.origin(),
+                false,
+                &mut state,
+            );
         }
         Ok(())
     }
@@ -314,46 +310,53 @@ impl BodyAnalyzer<'_> {
             return Err(OwnershipAnalysisError::MissingExpressionType(key));
         };
         self.operation_count += 1;
+        let mut flow = ExpressionFlow::default();
         match operation.kind() {
             TypedOwnershipOperationKind::Own => {
                 self.consume_source(operation.source(), origin, state);
             }
             TypedOwnershipOperationKind::Move | TypedOwnershipOperationKind::DropOwn => {
-                if !self.reject_tentative_use(operation.source(), origin) {
+                if let Handoff::Withheld(cause) = self.binding_handoff(operation.source()) {
+                    if operation.kind() == TypedOwnershipOperationKind::Move {
+                        flow.handoff = Handoff::Withheld(cause);
+                    }
+                } else if !self.reject_tentative_use(operation.source(), origin) {
                     self.consume_root(operation.source(), origin, state);
                 }
             }
         }
-        let continuing = !matches!(
-            operation.kind(),
-            TypedOwnershipOperationKind::Own
-                | TypedOwnershipOperationKind::Move
-                | TypedOwnershipOperationKind::DropOwn
-        ) || self.expression_continues(key, true);
-        Ok(ExpressionFlow {
-            continuing,
-            provenance: ValueProvenance::default(),
-        })
+        Ok(flow)
     }
 
     fn visit_name(
         &mut self,
         expression: ExprId,
         origin: OriginId,
-        state: &FlowState,
+        consuming: bool,
+        state: &mut FlowState,
     ) -> Result<ExpressionFlow, OwnershipAnalysisError> {
         let Some(binding) = self.expression_local(expression)? else {
-            return Ok(ExpressionFlow::continuing());
+            return Ok(ExpressionFlow::default());
         };
-        self.reject_tentative_use(binding, origin);
+        let tentative = self.reject_tentative_use(binding, origin);
         self.use_binding(binding, origin, state);
+        if consuming && !tentative && self.binding_is_root(binding)? {
+            self.failures.push(OwnershipFailure::new(
+                self.owner,
+                OwnershipFailureKind::TransferRequiresMove,
+                origin,
+                binding,
+                None,
+            ));
+            self.recover_consumed(binding, origin, state);
+        }
         let provenance = if self.binding_contains_reference(binding)? {
             state.alias(binding).cloned().unwrap_or_default()
         } else {
             ValueProvenance::default()
         };
         Ok(ExpressionFlow {
-            continuing: true,
+            handoff: self.binding_handoff(binding),
             provenance,
         })
     }
@@ -394,18 +397,7 @@ impl BodyAnalyzer<'_> {
             return;
         }
         for (origin, roots) in in_flight {
-            for &root in roots {
-                let fact = state.availability(root);
-                if fact.state != OwnershipAvailability::Owned {
-                    self.failures.push(OwnershipFailure::new(
-                        self.owner,
-                        OwnershipFailureKind::UseAfterDischarge,
-                        *origin,
-                        root,
-                        fact.first_consume,
-                    ));
-                }
-            }
+            self.use_roots(roots, *origin, state);
         }
     }
 
@@ -421,22 +413,14 @@ impl BodyAnalyzer<'_> {
     fn bind_let_pattern(
         &mut self,
         pattern: PatternId,
-        initializer: ExprId,
         flow: &ExpressionFlow,
         state: &mut FlowState,
     ) -> Result<(), OwnershipAnalysisError> {
         let bindings = self
             .names
             .pattern_bindings(self.module, self.body, pattern)?;
-        let mut recovered_transfer = false;
         for binding in bindings {
-            if self.binding_is_root(binding)? {
-                if !recovered_transfer {
-                    self.recover_missing_move(initializer, state)?;
-                    recovered_transfer = true;
-                }
-                self.introduce_root(binding, state)?;
-            }
+            self.introduce_root(binding, flow.handoff, state)?;
         }
         self.bind_pattern_provenance(pattern, &flow.provenance, state)
     }
@@ -541,6 +525,7 @@ impl BodyAnalyzer<'_> {
     fn introduce_root(
         &mut self,
         binding: LocalBindingId,
+        handoff: Handoff,
         state: &mut FlowState,
     ) -> Result<(), OwnershipAnalysisError> {
         if !state.has_input() || !self.binding_is_root(binding)? {
@@ -549,12 +534,25 @@ impl BodyAnalyzer<'_> {
         let FactState::Known(local) = self.body_types.local(binding) else {
             return Err(OwnershipAnalysisError::MissingLocalType(binding));
         };
-        self.record_local_region(binding);
-        self.roots
-            .entry(binding)
-            .or_insert_with(|| local.region().clone());
-        state.set_availability(binding, AvailabilityFact::owned());
+        let acquisition = match handoff {
+            Handoff::Supplied => {
+                self.record_local_region(binding);
+                state.set_availability(binding, AvailabilityFact::owned());
+                Acquisition::Established(local.region().clone())
+            }
+            Handoff::Withheld(cause) => Acquisition::Withheld(cause),
+        };
+        if self.roots.insert(binding, acquisition).is_some() {
+            return Err(OwnershipAnalysisError::DuplicateFact);
+        }
         Ok(())
+    }
+
+    fn binding_handoff(&self, binding: LocalBindingId) -> Handoff {
+        match self.roots.get(&binding) {
+            Some(Acquisition::Withheld(cause)) => Handoff::Withheld(*cause),
+            Some(Acquisition::Established(_)) | None => Handoff::Supplied,
+        }
     }
 
     fn consume_root(&mut self, binding: LocalBindingId, origin: OriginId, state: &mut FlowState) {
@@ -607,7 +605,7 @@ impl BodyAnalyzer<'_> {
     }
 
     fn use_binding(&mut self, binding: LocalBindingId, origin: OriginId, state: &FlowState) {
-        if !state.has_input() {
+        if !state.has_input() || self.binding_handoff(binding) != Handoff::Supplied {
             return;
         }
         let fact = state.availability(binding);
@@ -630,6 +628,9 @@ impl BodyAnalyzer<'_> {
             return;
         }
         for &root in roots {
+            if self.binding_handoff(root) != Handoff::Supplied {
+                continue;
+            }
             let fact = state.availability(root);
             if fact.state != OwnershipAvailability::Owned {
                 self.failures.push(OwnershipFailure::new(
@@ -643,73 +644,13 @@ impl BodyAnalyzer<'_> {
         }
     }
 
-    fn recover_missing_move(
-        &mut self,
-        expression: ExprId,
-        state: &mut FlowState,
-    ) -> Result<(), OwnershipAnalysisError> {
-        if self
-            .recovery
-            .is_some_and(|recovery| recovery.extent == RecoveryExtent::WrittenMatches)
-        {
-            return Ok(());
-        }
-        let mut pending = vec![expression];
-        while let Some(id) = pending.pop() {
-            if self.poisoned_value(ExpressionKey::new(self.module, id)) {
-                continue;
-            }
-            let expression = self
-                .body
-                .expression(id)
-                .ok_or(OwnershipAnalysisError::WrongBodyExpression(id))?;
-            match expression.kind() {
-                ExprKind::Group(inner) => pending.push(*inner),
-                ExprKind::If(value) => {
-                    pending.extend(
-                        [
-                            Some(value.then_branch),
-                            value.else_branch,
-                            value.unknown_branch,
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .rev(),
-                    );
-                }
-                ExprKind::Match(value) => {
-                    pending.extend(value.arms.iter().rev().map(|arm| arm.value));
-                }
-                ExprKind::Name(_) => {
-                    if let Some(binding) = self.named_root(id)? {
-                        let origin = expression.origin();
-                        if self.tentative.contains(&binding) {
-                            // The value occurrence already reported the guard-specific diagnostic.
-                            continue;
-                        }
-                        self.failures.push(OwnershipFailure::new(
-                            self.owner,
-                            OwnershipFailureKind::TransferRequiresMove,
-                            origin,
-                            binding,
-                            None,
-                        ));
-                        self.recover_consumed(binding, origin, state);
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
     fn recover_consumed(
         &mut self,
         binding: LocalBindingId,
         origin: OriginId,
         state: &mut FlowState,
     ) {
-        if !state.has_input() {
+        if !state.has_input() || self.binding_handoff(binding) != Handoff::Supplied {
             return;
         }
         self.record_local_region(binding);
@@ -756,25 +697,6 @@ impl BodyAnalyzer<'_> {
         Ok(self
             .named_root(expression)?
             .filter(|id| self.tentative.contains(id)))
-    }
-
-    fn check_side_exits(&mut self, key: ExpressionKey, origin: OriginId, state: &FlowState) {
-        if !state.has_input() {
-            return;
-        }
-        let source = ControlTransferSource::Expression(key);
-        let body_types = self.body_types;
-        for transfer in body_types.transfers_from(&source) {
-            let leaving = self.check_exit_obligations(transfer, origin, false, state);
-            if let Some((_, exits)) = self
-                .recoverable_exits
-                .iter_mut()
-                .rev()
-                .find(|(region, _)| region == transfer.target())
-            {
-                exits.include(state, leaving);
-            }
-        }
     }
 
     fn check_transfer_source(
@@ -827,7 +749,9 @@ impl BodyAnalyzer<'_> {
         }
         for &binding in &bindings {
             let fact = state.availability(binding);
-            if self.roots.contains_key(&binding) && fact.state != OwnershipAvailability::Consumed {
+            if matches!(self.roots.get(&binding), Some(Acquisition::Established(_)))
+                && fact.state != OwnershipAvailability::Consumed
+            {
                 let failure = OwnershipFailure::new(
                     self.owner,
                     OwnershipFailureKind::PathUnbalanced,
@@ -931,12 +855,50 @@ impl BodyAnalyzer<'_> {
     }
 
     fn binding_contains_reference(
-        &self,
+        &mut self,
         binding: LocalBindingId,
     ) -> Result<bool, OwnershipAnalysisError> {
         let FactState::Known(local) = self.body_types.local(binding) else {
             return Err(OwnershipAnalysisError::MissingLocalType(binding));
         };
-        Ok(self.signatures.types().contains_reference(local.ty())?)
+        self.value_carries_reference(local.ty())
+    }
+
+    // Only a reference or a local tuple of such values can carry a borrow.
+    // A reference in a function signature, for example, is not a captured value.
+    fn value_carries_reference(
+        &mut self,
+        mut ty: crate::TypeId,
+    ) -> Result<bool, OwnershipAnalysisError> {
+        let types = self.signatures.types();
+        let mut parents = Vec::new();
+        loop {
+            let present = match types.kind(ty)? {
+                TypeKind::Reference { .. } => true,
+                TypeKind::Tuple(fields) => match self.tuple_references.get(&ty) {
+                    Some(&present) => present,
+                    None => {
+                        if let Some((&first, rest)) = fields.split_first() {
+                            parents.push((ty, rest));
+                            ty = first;
+                            continue;
+                        }
+                        false
+                    }
+                },
+                _ => false,
+            };
+            loop {
+                let Some((parent, rest)) = parents.pop() else {
+                    return Ok(present);
+                };
+                if !present && let Some((&next, rest)) = rest.split_first() {
+                    parents.push((parent, rest));
+                    ty = next;
+                    break;
+                }
+                self.tuple_references.insert(parent, present);
+            }
+        }
     }
 }
