@@ -15505,6 +15505,24 @@
       "origin": {
         "kind": "inline_conformance",
         "suite_id": "core-ownership",
+        "test_id": "OWN-borrowed-root-cannot-be-returned-by-value"
+      },
+      "public_examples": [],
+      "source": {
+        "kind": "utf8",
+        "text": "fn copy_root(r: &Own[i64]) -> Own[i64] = ((*r))\n\nfn main!() -> Res[Str, Str] {\n  yield Ok(\"x\")\n}\n"
+      }
+    },
+    {
+      "entrypoint": "compilation_unit",
+      "expectation": {
+        "diagnostic_code": null,
+        "kind": "success",
+        "primary_span": null
+      },
+      "origin": {
+        "kind": "inline_conformance",
+        "suite_id": "core-ownership",
         "test_id": "OWN-box-payload-cannot-be-ownership-root"
       },
       "public_examples": [],
@@ -16693,6 +16711,24 @@
       "origin": {
         "kind": "inline_conformance",
         "suite_id": "core-ownership",
+        "test_id": "OWN-question-cannot-consume-borrowed-carrier"
+      },
+      "public_examples": [],
+      "source": {
+        "kind": "utf8",
+        "text": "fn extract(x: Opt[Own[i64]]) -> Opt[i64] {\n  let r = &x\n  let answer: Opt[i64] = result {\n    let payload = (*r)?\n    drop_own move payload\n    yield Some(1)\n  }\n  drop_own move x\n  return answer\n}\n\nfn main!() -> Res[Str, Str] {\n  yield Ok(\"x\")\n}\n"
+      }
+    },
+    {
+      "entrypoint": "compilation_unit",
+      "expectation": {
+        "diagnostic_code": null,
+        "kind": "success",
+        "primary_span": null
+      },
+      "origin": {
+        "kind": "inline_conformance",
+        "suite_id": "core-ownership",
         "test_id": "OWN-reference-bearing-root-payload-fails-ownership-validation-first"
       },
       "public_examples": [],
@@ -17059,6 +17095,24 @@
       "source": {
         "kind": "utf8",
         "text": "import std::test::emit!\n\nfn release(r: Res[Own[i64], Str]) -> Str = match move r {\n  Ok(root) => { drop_own move root\n                yield \"released\" },\n  _ => \"empty\"\n}\n\nfn main!() -> Res[Str, Str] {\n  let n: i64 = 3\n  emit!(release(Ok(own n)))\n  yield Ok(release(Err(\"failed\")))\n}\n"
+      }
+    },
+    {
+      "entrypoint": "compilation_unit",
+      "expectation": {
+        "diagnostic_code": null,
+        "kind": "success",
+        "primary_span": null
+      },
+      "origin": {
+        "kind": "inline_conformance",
+        "suite_id": "core-ownership",
+        "test_id": "OWN-writable-borrow-cannot-transfer-call-argument"
+      },
+      "public_examples": [],
+      "source": {
+        "kind": "utf8",
+        "text": "fn consume(x: Own[i64]) -> Unit {\n  drop_own move x\n}\n\nfn bad!(r: &mut Own[i64]) -> Unit = consume(*r)\n\nfn main!() -> Res[Str, Str] {\n  yield Ok(\"x\")\n}\n"
       }
     },
     {
@@ -40469,6 +40523,6 @@
       }
     }
   ],
-  "input_digest": "sha256:f2600c6678083324c1fd92b5c6efd14fa454ff7fbc7c050ff17dfc754441af57",
+  "input_digest": "sha256:c72a5d763da79a126aafde627b9a5d1d99fbb71cb7e7442696b44498e3a69a12",
   "schema_version": "0.1"
 }

@@ -99,6 +99,7 @@ pub(crate) enum OwnershipFailureKind {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum OwnershipCause {
+    TransferFromBorrow,
     Binding {
         kind: OwnershipFailureKind,
         binding: LocalBindingId,

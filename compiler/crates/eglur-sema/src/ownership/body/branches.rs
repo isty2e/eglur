@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 
-use super::{AvailabilityFact, LocalBindingId, ValueProvenance};
+use super::{AvailabilityFact, LocalBindingId, Route, ValueProvenance};
 use crate::ExpressionKey;
 
 mod constructors;
@@ -69,7 +69,7 @@ pub(super) struct FlowState {
     before: Option<BeforeImages>,
     search: Option<Box<ConstructorPaths>>,
     guard: Option<GuardScope>,
-    written_only: bool,
+    pub(super) route: Route,
 }
 
 impl FlowState {
@@ -99,13 +99,13 @@ impl FlowState {
 
     pub(super) fn written_only() -> Self {
         Self {
-            written_only: true,
+            route: Route::Absent,
             ..Self::default()
         }
     }
 
     pub(super) fn has_input(&self) -> bool {
-        !self.written_only
+        self.route == Route::Present
     }
 
     fn binding(&self, id: LocalBindingId) -> Option<&BindingState> {
@@ -132,7 +132,7 @@ impl FlowState {
     }
 
     fn update(&mut self, id: LocalBindingId, change: impl FnOnce(&mut BindingState)) {
-        if self.written_only {
+        if !self.has_input() {
             return;
         }
         self.remember(id);

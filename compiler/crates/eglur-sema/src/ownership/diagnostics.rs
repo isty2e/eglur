@@ -113,6 +113,11 @@ fn resolve_failure(
         span
     };
     let (code, message, related_site) = match failure.cause() {
+        OwnershipCause::TransferFromBorrow => (
+            "OWNERSHIP_TRANSFER_FROM_BORROW",
+            "cannot transfer ownership from a borrowed place".to_owned(),
+            None,
+        ),
         OwnershipCause::Binding { kind, binding, first_consume } => {
             let name = local_names.get(&binding).map_or("<ownership root>", String::as_str);
             let (code, message) = binding_diagnostic(kind, name);

@@ -393,9 +393,15 @@ Reference signature and ownership rules:
    or type-checker inserted. Insertion grants no uniqueness or disjointness.
 6. A non-bang function or method MUST NOT declare non-receiver parameters of type `&mut T` (`NON_BANG_MUT_PARAM_FORBIDDEN` otherwise).
 7. Explicit dereference uses `*r`:
-   1. reading through `*r` is valid when `r` has type `&T` or `&mut T`,
-   2. assignment through `*r = expr` is valid only when `r` has type `&mut T` and `expr` is assignable to `T`,
-   3. assignment through a shared `&T` reference is forbidden under ordinary assignment/type checking.
+   1. `*r` designates the referent of `&T` or `&mut T`. Reading an
+      ownership-free value is valid. If `T` is an ownership root, using
+      `*r` by value MUST fail with `OWNERSHIP_TRANSFER_FROM_BORROW`.
+      An explicit or implicit borrow of the place remains valid subject
+      to the usual mutability and availability rules.
+   2. Assignment through `*r = expr` is valid only when `r` has type `&mut T`
+      and `expr` is assignable to `T`. An assignment MUST NOT overwrite
+      an ownership root (`OWNERSHIP_DISCARD_FORBIDDEN`).
+   3. Assignment through a shared `&T` reference is forbidden under ordinary assignment/type checking.
 8. A local reference derived from an ownership root retains root provenance under `ownership-boundary.md`; a later use after that root is consumed MUST fail with `OWNERSHIP_USE_AFTER_DISCHARGE`.
 9. The ownership rule in Rule 8 is use-sensitive: moving the root after the derived reference's last use is valid. This ownership-root availability check does not create general reference exclusivity.
 10. `&mut Own[T]` is an aliasable writable reference and does not prove unique

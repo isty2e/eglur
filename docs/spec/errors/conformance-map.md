@@ -600,6 +600,8 @@ Tensor determinism coverage additionally requires:
    1. per-path discharge mismatches require `OWNERSHIP_PATH_UNBALANCED`, including bang bodies, direct/conditional local roots, lexical normal exits, nested `yield`, inner `result`/`checked` early exits, and loop-control edges; enclosing-region roots remain live when an inner edge does not exit their obligation region;
    2. forbidden nested or ordinary-generic ownership positions require `OWNERSHIP_TYPE_POSITION_FORBIDDEN`;
    3. named-root transfer without `move` requires `OWNERSHIP_TRANSFER_REQUIRES_MOVE`;
+      transferring an ownership root through a shared or writable borrow
+      requires `OWNERSHIP_TRANSFER_FROM_BORROW` at the dereference;
    4. discard, overwrite, or `_ = move x` requires `OWNERSHIP_DISCARD_FORBIDDEN`;
    5. expression-level `move` misuse on non-root operands requires `MOVE_REQUIRES_OWN`;
    6. expression-level `own` misuse on ownership-root operands requires `OWN_REQUIRES_NON_OWN`;

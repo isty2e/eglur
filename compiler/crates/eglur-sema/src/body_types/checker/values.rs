@@ -86,12 +86,11 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         }))
     }
 
-    fn advance_tuple(&mut self, mut frame: Box<TupleFrame>) -> Result<ValuePlan, BodyFlow> {
+    fn advance_tuple(&mut self, frame: Box<TupleFrame>) -> Result<ValuePlan, BodyFlow> {
         if let Some(&expression) = frame.values.get(frame.next) {
             let request = frame
                 .request
                 .retarget(frame.expected.as_ref().map(|elements| elements[frame.next]));
-            frame.next += 1;
             return Ok(ValuePlan::Expression {
                 expression,
                 request,
@@ -160,9 +159,22 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             ValueContinuation::Tuple(mut frame) => {
                 match outcome {
                     Outcome::Known(value) => {
-                        frame.types.push(value.ty);
                         frame.normal_continuation =
                             frame.normal_continuation.strict(value.normal_continuation);
+                        if self.signatures.types().contains_ownership(value.ty)? {
+                            let origin =
+                                self.expression_origin(context.source, frame.values[frame.next])?;
+                            let poison = self.type_error(
+                                context.source,
+                                origin,
+                                "OWNERSHIP_TYPE_POSITION_FORBIDDEN",
+                                "Own type position is forbidden in a tuple element",
+                                BTreeMap::new(),
+                            )?;
+                            frame.poison.include(&poison)?;
+                        } else {
+                            frame.types.push(value.ty);
+                        }
                     }
                     Outcome::Poisoned(found) => {
                         #[cfg(test)]
@@ -172,6 +184,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     Outcome::Deferred => frame.deferred = true,
                     Outcome::Unperformed | Outcome::NotApplicable => frame.unperformed = true,
                 }
+                frame.next += 1;
                 return self.advance_tuple(frame);
             }
             ValueContinuation::Reference { value, mutability } => {

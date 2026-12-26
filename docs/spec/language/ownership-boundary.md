@@ -91,6 +91,11 @@ Rules:
    4. an allowed `Some(...)` or `Ok(...)` carrier payload,
    5. a consuming `match` scrutinee.
 10. A consuming use of a named root without `move` MUST fail with `OWNERSHIP_TRANSFER_REQUIRES_MOVE`.
+    A dereference of a shared or writable borrow designates a place. It
+    cannot supply an ownership root by value. Such a transfer MUST fail
+    with `OWNERSHIP_TRANSFER_FROM_BORROW` at the dereference, including
+    when the value passes through parentheses, a block or a branch.
+    Borrowing the place again does not transfer ownership.
 11. A fresh ownership-bearing temporary has no prior named root and MAY initialize or return an ownership-root value directly.
 12. `move` is valid only for an identifier whose static type is an ownership-root type; other operands MUST fail with `MOVE_REQUIRES_OWN`.
 13. `move(<expr>)` is not ownership syntax in v0.1.
@@ -134,6 +139,9 @@ Rules:
 2. A fresh direct-root expression MAY be passed to `Some(...)` or `Ok(...)` without an additional `move` marker.
 3. `None` and `Err(e)` carry no ownership payload, but a binding of conditional root type remains one root value that MUST be consumed or transferred exactly once.
 4. Applying `?` to a named conditional root requires `(move r)?`.
+   Applying `?` to a borrowed carrier as `(*p)?` requires ownership of
+   the carrier and MUST fail with `OWNERSHIP_TRANSFER_FROM_BORROW`, even
+   when the carrier has no payload at runtime.
 5. Applying `?` directly to a fresh conditional-root expression, for example `open!()?`, is valid without an intermediate `move`.
 6. On `Some`/`Ok`, `?` establishes the payload as a fresh direct root in the receiving binding.
 7. On `None`/`Err`, `?` consumes the carrier and performs the ordinary typed early exit; no direct root is created.

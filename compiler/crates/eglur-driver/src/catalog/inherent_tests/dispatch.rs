@@ -207,12 +207,29 @@ fn fixture_catalog_for_heads(
         member(
             "fixture::pick_bool",
             "pick",
-            root,
+            root.clone(),
             InherentMemberForm::Associated,
             MemberBinders::default(),
             vec![TrustedTypeExpr::Primitive(PrimitiveType::Bool)],
             scalar.clone(),
         ),
+    ];
+    members[6].1.visibility = Visibility::Private;
+    members[7].1.overload = true;
+    members[8].1.overload = true;
+    if head == TrustedInherentOwnerHead::Intrinsic(IntrinsicNominal::Own) {
+        members.push(member(
+            "fixture::fresh",
+            "fresh",
+            root.clone(),
+            InherentMemberForm::SharedReceiver,
+            MemberBinders::default(),
+            vec![],
+            root,
+        ));
+    }
+    let generic_start = members.len();
+    members.extend([
         member(
             "fixture::create",
             "create",
@@ -273,7 +290,7 @@ fn fixture_catalog_for_heads(
             vec![],
             scalar,
         ),
-    ];
+    ]);
     let union_owner = fixture_application(
         &generic_head,
         TrustedTypeExpr::Intrinsic {
@@ -320,20 +337,15 @@ fn fixture_catalog_for_heads(
             unit.clone(),
         ));
     }
-    members[6].1.visibility = Visibility::Private;
-    members[7].1.overload = true;
-    members[8].1.overload = true;
+    let (fixed, generic_members) = members.split_at(generic_start);
     let owners = [
         TrustedInherentOwner {
             head: head.clone(),
-            members: members[..9]
-                .iter()
-                .map(|(_, member)| member.clone())
-                .collect(),
+            members: fixed.iter().map(|(_, member)| member.clone()).collect(),
         },
         TrustedInherentOwner {
             head: generic_head.clone(),
-            members: members[9..]
+            members: generic_members
                 .iter()
                 .map(|(_, member)| member.clone())
                 .collect(),
@@ -1262,15 +1274,117 @@ fn inventory_coverage_and_profile_selection_refuse_independently() {
     assert!(compilation.checked_program().is_none());
 }
 
-#[test]
-fn intrinsic_member_values_cannot_publish_owned_callable_components() {
-    let catalog = fixture_catalog_for_root(
+fn owned_receiver_catalog() -> TrustedCatalog {
+    fixture_catalog_for_root(
         TrustedInherentOwnerHead::Intrinsic(IntrinsicNominal::Own),
         intrinsic(
             IntrinsicNominal::Own,
             [nominal(external_id(NUMERIC_ERROR), [])],
         ),
-    );
+    )
+}
+
+#[test]
+fn ownership_follows_the_resolved_receiver_mode() {
+    use eglur_sema::{ArgumentPassing, FactState, OwnershipBodyStatus, PhaseProduct};
+
+    let catalog = owned_receiver_catalog();
+    let from_borrow = Some("OWNERSHIP_TRANSFER_FROM_BORROW");
+    let place = ArgumentPassing::BorrowPlace(ReferenceMutability::Shared);
+    let temporary = ArgumentPassing::BorrowTemporary(ReferenceMutability::Shared);
+    for (source, passing, error, root) in [
+        (
+            "fn f(r: &Own[NumericError]) -> Own[NumericError] {\nlet out = (*r).fresh()\nreturn move out\n}",
+            place,
+            None,
+            Some("out"),
+        ),
+        (
+            "fn f!(r: &mut Own[NumericError]) -> Unit = (*r).touch!()",
+            ArgumentPassing::BorrowPlace(ReferenceMutability::Mutable),
+            None,
+            None,
+        ),
+        (
+            "fn f(x: Own[NumericError]) -> i64 = (move x).take()",
+            ArgumentPassing::Value,
+            None,
+            Some("x"),
+        ),
+        (
+            "fn f(r: &Own[NumericError]) -> i64 = (*r).take()",
+            ArgumentPassing::Value,
+            from_borrow,
+            None,
+        ),
+        (
+            "fn f(x: Own[NumericError]) -> i64 = x.take()",
+            ArgumentPassing::Value,
+            Some("OWNERSHIP_TRANSFER_REQUIRES_MOVE"),
+            Some("x"),
+        ),
+        (
+            "fn f(r: &Own[NumericError]) -> Own[NumericError] {\nlet out = ({ yield *r }).fresh()\nreturn move out\n}",
+            temporary,
+            from_borrow,
+            None,
+        ),
+        (
+            "fn f(n: NumericError) -> Own[NumericError] {\nlet out = ({ yield own n }).fresh()\nreturn move out\n}",
+            temporary,
+            None,
+            Some("out"),
+        ),
+    ] {
+        let request = FileSetRequest::single("main.eglur", source.as_bytes().to_vec()).unwrap();
+        let mut session = CompilerSession::build(request, SessionOptions::default()).unwrap();
+        let analysis = session
+            .resolve_for(
+                ProgramMode::Library,
+                &SupportProfile::semantic_core_v1(),
+                Some(&catalog),
+            )
+            .unwrap();
+        assert!(!analysis.trace().has_unsupported(), "{source}");
+        let resolution = analysis.resolution().unwrap();
+        let (_, call) = resolution.body_types().invocations().next().expect(source);
+        assert_eq!(call.arguments()[0].passing(), passing, "{source}");
+        let PhaseProduct::Performed(facts) = resolution.ownership_facts() else {
+            panic!("{source}")
+        };
+        let (_, FactState::Known(body)) = facts.bodies().next().expect(source) else {
+            panic!("{source}")
+        };
+        assert_eq!(body.status(), OwnershipBodyStatus::Checked, "{source}");
+        let roots = body.roots().iter().map(|r| {
+            resolution
+                .names()
+                .locals()
+                .iter()
+                .find(|local| local.id() == r.binding())
+                .unwrap()
+                .name()
+                .spelling()
+        });
+        assert_eq!(roots.collect::<Vec<_>>(), root.as_slice(), "{source}");
+        let compilation = session.seal(None).unwrap();
+        let codes = compilation
+            .diagnostics()
+            .diagnostics()
+            .iter()
+            .map(|d| d.code().as_str());
+        assert!(codes.eq(error), "{source}: {:?}", compilation.diagnostics());
+        assert_eq!(
+            compilation.checked_program().is_some(),
+            error.is_none(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn intrinsic_member_values_cannot_publish_owned_callable_components() {
+    let catalog = owned_receiver_catalog();
     let request = FileSetRequest::single(
         "main.eglur",
         b"fn use() -> Unit { let f = Own.read\n_ = f\nyield () }\n".to_vec(),
