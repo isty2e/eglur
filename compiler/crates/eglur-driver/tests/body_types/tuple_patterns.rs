@@ -406,17 +406,23 @@ fn tuple_inhabitance_demands_follow_the_proof() {
         ("Res[Bool, Never]", "(Ok(true) | Ok(false), _)"),
         ("Res[Bool, Never]", "(Ok(true), _) | (Ok(false), _)"),
     ] {
-        let source = |guard: &str| {
-            let arms = format!("{pattern} if {guard} => 1, _ => 2");
+        let source = |guard: &str, fallback: &str| {
+            let arms = format!("{pattern} if {guard} => 1, _ => {fallback}");
             format!(
                 "enum Single {{ Only }}\nfn test(n: i64) -> Bool = false\n{}",
                 pick(&format!("({field}, Bool)"), &arms),
             )
         };
-        needs_inhabitance(&source("test({ return 7 })"));
+        for fallback in ["2", "false"] {
+            needs_inhabitance(&source("test({ return 7 })", fallback));
+        }
+        check(
+            &source("flag", "false"),
+            Some(("MATCH_ARM_TYPE_MISMATCH", "false")),
+        );
         for profile in [&full, &reduced] {
             verify(
-                &source("flag"),
+                &source("flag", "2"),
                 profile,
                 None,
                 CompileDisposition::Succeeded,
