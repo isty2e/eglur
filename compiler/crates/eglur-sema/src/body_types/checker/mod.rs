@@ -582,8 +582,13 @@ enum ProjectionProof {
 }
 
 impl ProjectionProof {
-    fn proven(self) -> bool {
-        matches!(self, Self::Complete | Self::Inhabitance)
+    // Only for column analysis, paired with this dependency. A missing
+    // premise can show which analysis is needed, never establish coverage.
+    fn conditional_extent<L>(self, written: PatternExtent<L>) -> PatternExtent<L> {
+        match self {
+            Self::Structural => written,
+            _ => PatternExtent::All,
+        }
     }
 }
 
@@ -711,17 +716,6 @@ impl<L> PatternCheck<L> {
         (self.is_irrefutable()
             || self.constructor.is_none() && self.projection != ProjectionProof::Structural)
             .then_some(self.projection)
-    }
-
-    fn projected_extent(&self) -> PatternExtent<L>
-    where
-        L: Copy,
-    {
-        if self.projection.proven() {
-            PatternExtent::All
-        } else {
-            self.extent
-        }
     }
 
     fn bind_whole(mut self, binding: LocalBindingId) -> Self {

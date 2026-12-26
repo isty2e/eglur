@@ -634,11 +634,8 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 let mut selection = frame.search.as_mut().map(ArmSearch::begin_arm);
                 for mut pattern in patterns {
                     let restriction = self.selected_variant_restriction(&pattern)?;
-                    let projection = if arm.guard.is_none() || multiple {
-                        pattern.take_projection(&mut frame.strings, context.source.file())?
-                    } else {
-                        patterns::ProjectedRow::Other
-                    };
+                    let projection =
+                        pattern.take_projection(&mut frame.strings, context.source.file())?;
                     let (pattern, row, required_tuples) = pattern.for_search(
                         &mut frame.strings,
                         context.source.file(),

@@ -277,7 +277,7 @@ impl CoveragePrefix {
         let shadowed = duplicate
             || self.observe_test(
                 domain,
-                pattern.constructor,
+                pattern.constructor.as_ref(),
                 pattern.extent,
                 arm.guard.is_some(),
             );
@@ -290,19 +290,22 @@ impl CoveragePrefix {
     fn observe_test(
         &mut self,
         domain: &MatchDomain,
-        constructor: Option<CanonicalTarget>,
+        constructor: Option<&CanonicalTarget>,
         extent: PatternExtent<LiteralHead>,
         guarded: bool,
     ) -> bool {
         if let MatchDomain::Source(en) = domain
-            && constructor.as_ref().is_some_and(|v| en.is_impossible(v))
+            && constructor.is_some_and(|v| en.is_impossible(v))
         {
             return true;
         }
         let roles = domain.roles();
         let bare = constructor.is_none();
         let values = match constructor {
-            Some(variant) => self.variants.entry(variant).or_default(),
+            Some(variant) => match self.variants.get_mut(variant) {
+                Some(values) => values,
+                None => self.variants.entry(variant.clone()).or_default(),
+            },
             None => &mut self.bare,
         };
         let was_uncertain = values.may_cover_remainder();
@@ -407,41 +410,6 @@ pub(in super::super) enum MatchDomain {
 }
 
 impl MatchDomain {
-    pub(in super::super) fn covers_choices<'a>(
-        &self,
-        choices: impl Iterator<Item = (Option<&'a CanonicalTarget>, PatternExtent<LiteralHead>)>,
-    ) -> bool {
-        let mut rows = BTreeMap::<_, CoveredValues>::new();
-        let mut complete = 0;
-        for (head, extent) in choices {
-            if let (Self::Source(en), Some(head)) = (self, head)
-                && en.is_impossible(head)
-            {
-                continue;
-            }
-            if rows.entry(head).or_default().observe(extent, false) == HeadCoverage::Whole {
-                if head.is_none() {
-                    return true;
-                }
-                complete += 1;
-            }
-        }
-        match self {
-            Self::Source(en) => complete == en.possible(),
-            Self::Intrinsic {
-                roles: Some(roles),
-                heads,
-                ..
-            } if !heads.contains(&Possibility::Unclassified) => {
-                roles.iter().zip(heads).all(|(role, possible)| {
-                    *possible == Possibility::Impossible
-                        || matches!(rows.get(&Some(role)), Some(CoveredValues::Whole))
-                })
-            }
-            _ => false,
-        }
-    }
-
     fn roles(&self) -> Option<&[CanonicalTarget; 2]> {
         match self {
             Self::Intrinsic { roles, .. } => roles.as_ref(),
@@ -657,7 +625,7 @@ enum GuardMatch {
         heads: [HeadMatch; MAX_RESIDUAL_PATHS],
         source: Option<(CanonicalTarget, PatternExtent<LiteralHead>)>,
     },
-    Tuple {
+    Open {
         head: HeadMatch,
         row: patterns::ProjectedRow,
     },
@@ -685,7 +653,6 @@ pub(in super::super) struct ArmSearch {
     source_inputs: Option<Box<SourceEnumInputs>>,
     matched: [HeadMatch; MAX_RESIDUAL_PATHS],
     guarded: Vec<GuardMatch>,
-    guard_totality: Option<ProjectionProof>,
     stopped_projection: Option<ProjectionProof>,
     conditional_result: bool,
     unproved_fallthrough: Option<TypecheckCapability>,
@@ -756,7 +723,6 @@ impl ArmSearch {
             remaining: empty.map(RemainingInputs::new),
             matched: [HeadMatch::Miss; MAX_RESIDUAL_PATHS],
             guarded: Vec::new(),
-            guard_totality: None,
             stopped_projection: None,
             conditional_result: false,
             unproved_fallthrough: None,
@@ -821,7 +787,6 @@ impl ArmSearch {
     fn reset_guard(&mut self) {
         self.products.begin_arm();
         self.guarded.clear();
-        self.guard_totality = None;
     }
 
     pub(super) fn begin_arm(&mut self) -> ArmSelection {
@@ -859,14 +824,10 @@ impl ArmSearch {
         if !guarded {
             self.tuple_columns.record(projection);
             self.remove_matches(false);
-        } else if matches!(
-            projection,
-            patterns::ProjectedRow::Column { .. }
-                | patterns::ProjectedRow::Proof(ProjectionProof::MissingInhabitance)
-        ) {
+        } else if self.has_open_domain() {
             // Even a shadowed alternative contributes to the written pattern's
             // union. Only the intersection with remaining inputs can enter it.
-            self.guarded.push(GuardMatch::Tuple {
+            self.guarded.push(GuardMatch::Open {
                 head: self.matched[0],
                 row: projection,
             });
@@ -949,7 +910,6 @@ impl ArmSearch {
             self.source_inputs
                 .get_or_insert_with(|| Box::new(SourceEnumInputs::new(en, prefix)));
         }
-        let totality = pattern.field_totality();
         let source_entry = self
             .source_inputs
             .as_mut()
@@ -1028,13 +988,6 @@ impl ArmSearch {
             prefix.unclassified_entry |= conditional;
         }
         let can_enter = self.matched != [HeadMatch::Miss; MAX_RESIDUAL_PATHS];
-        if can_enter
-            && arm.guard.is_some()
-            && self.has_open_domain()
-            && let Some(proof) = totality
-        {
-            self.guard_totality = Some(self.guard_totality.map_or(proof, |p| p.min(proof)));
-        }
         let uncertain_fallthrough = can_enter
             && (source_entry == Some(Possibility::Unclassified)
                 || self
@@ -1088,9 +1041,6 @@ impl ArmSearch {
         }
         self.products.stop_guard();
         let mut columns = TupleColumns::default();
-        if let Some(proof) = self.guard_totality.take() {
-            columns.record(patterns::ProjectedRow::Proof(proof));
-        }
         for matched in std::mem::take(&mut self.guarded) {
             match matched {
                 GuardMatch::Heads { heads, source } => {
@@ -1099,7 +1049,7 @@ impl ArmSearch {
                         inputs.current = source;
                     }
                 }
-                GuardMatch::Tuple { head, row } => {
+                GuardMatch::Open { head, row } => {
                     columns.record(row);
                     self.matched = [HeadMatch::Miss; MAX_RESIDUAL_PATHS];
                     self.matched[0] = head;

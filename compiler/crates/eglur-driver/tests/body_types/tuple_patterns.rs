@@ -204,6 +204,9 @@ fn only_a_stopping_guard_can_close_flow_through_a_complete_tuple_test() {
         "(true | false, _) | (_, true) if test({ return 7 }) => 1, _ => false",
         "(true, _) | (false, _) if test({ return 7 }) => 1, _ => false",
         "(true, _) => 0, (true, _) | (false, _) if test({ return 7 }) => 1, _ => false",
+        "(true | false, _) => 0, (true | false, _) | (_, true) if test({ return 7 }) => 1, _ => false",
+        "(true | false, _) => 0, (_, true) | (true | false, _) if test({ return 7 }) => 1, _ => false",
+        "_ | (true, _) if test({ return 7 }) => 1, _ => false",
     ] {
         check(&guarded_pair(arms), None);
     }
@@ -228,6 +231,12 @@ fn only_a_stopping_guard_can_close_flow_through_a_complete_tuple_test() {
     check(
         &guarded_pair("(true | false, _) if test({ return 7 }) => 1, _ if 17 => 2, _ => 3"),
         Some(("MATCH_GUARD_TYPE_MISMATCH", "17")),
+    );
+    check(
+        &guarded_pair(
+            "(true | false, _) => 0, (true | false, _) if test({ return 7 }) => 1, _ => 2",
+        ),
+        Some(("MATCH_UNREACHABLE_ARM", "(true | false, _)")),
     );
 }
 
@@ -342,24 +351,77 @@ fn tuple_inhabitance_demands_follow_the_proof() {
             tag("Dead(Never)", pair, arms)
         )
     };
-    for arms in [
-        "(Tag::A | Tag::B, _) if test({ return 7 }) => 1, _ => false",
-        "(Tag::A, _) | (Tag::B, _) if test({ return 7 }) => 1, _ => false",
-        "(Tag::A | Tag::B, _) if test({ return 7 }) => 1, _ if test({ return 8 }) => 2, _ => false",
-    ] {
-        let exited = stopped(arms);
+    let needs_inhabitance = |source: &str| {
         verify(
-            &exited,
+            source,
             &full,
             Some(DemandDisposition::Satisfied),
             CompileDisposition::Succeeded,
         );
         verify(
-            &exited,
+            source,
             &reduced,
             Some(DemandDisposition::Missing),
             CompileDisposition::Unsupported,
         );
+    };
+    for arms in [
+        "(Tag::A | Tag::B, _) if test({ return 7 }) => 1, _ => false",
+        "(Tag::A, _) | (Tag::B, _) if test({ return 7 }) => 1, _ => false",
+        "(Tag::A | Tag::B, _) if test({ return 7 }) => 1, _ if test({ return 8 }) => 2, _ => false",
+        "(Tag::A | Tag::B, _) => 0, (Tag::A | Tag::B, _) | (_, true) if test({ return 7 }) => 1, _ => false",
+        "(Tag::A | Tag::B, true) | (Tag::A | Tag::B, false) if test({ return 7 }) => 1, _ => false",
+    ] {
+        needs_inhabitance(&stopped(arms));
+    }
+    // Even if the first field is complete, the guard still misses false.
+    for pattern in [
+        "(Tag::A | Tag::B, true)",
+        "(Tag::A | Tag::B, true) | (Tag::A | Tag::B, true)",
+        "(Tag::A, true) | (Tag::B, true)",
+    ] {
+        let source = stopped(&format!(
+            "{pattern} if test({{ return 7 }}) => 1, _ => false"
+        ));
+        for profile in [&full, &reduced] {
+            verify(&source, profile, None, CompileDisposition::Unsupported);
+        }
+    }
+    let payload = |more: &str| {
+        let arms = format!(
+            "(Ok(Tag::A | Tag::B) | Err(true), _){more} if test({{ return 7 }}) => 1, _ => false"
+        );
+        format!(
+            "fn test(x: i64) -> Bool = false\n{}",
+            tag("Dead(Never)", "(Res[Tag, Bool], Bool)", &arms)
+        )
+    };
+    for profile in [&full, &reduced] {
+        verify(&payload(""), profile, None, CompileDisposition::Unsupported);
+    }
+    needs_inhabitance(&payload(" | (Err(false), _)"));
+    for (field, pattern) in [
+        ("Single", "(Single::Only, _)"),
+        ("Opt[Never]", "(None, _)"),
+        ("Res[Bool, Never]", "(Ok(true) | Ok(false), _)"),
+        ("Res[Bool, Never]", "(Ok(true), _) | (Ok(false), _)"),
+    ] {
+        let source = |guard: &str| {
+            let arms = format!("{pattern} if {guard} => 1, _ => 2");
+            format!(
+                "enum Single {{ Only }}\nfn test(n: i64) -> Bool = false\n{}",
+                pick(&format!("({field}, Bool)"), &arms),
+            )
+        };
+        needs_inhabitance(&source("test({ return 7 })"));
+        for profile in [&full, &reduced] {
+            verify(
+                &source("flag"),
+                profile,
+                None,
+                CompileDisposition::Succeeded,
+            );
+        }
     }
     for profile in [&full, &reduced] {
         for arms in [
@@ -398,23 +460,16 @@ fn tuple_inhabitance_demands_follow_the_proof() {
         ("((Tag, Bool), Bool)", "((Tag::A | Tag::B, _), _)"),
         (pair, "(Tag::A | Tag::B, true | false)"),
         (
+            "((Res[Bool, Never], Bool), Bool)",
+            "((Ok(true) | Ok(false), _), _)",
+        ),
+        (
             "(Res[Tag, Bool], Bool)",
             "(Ok(Tag::A | Tag::B) | Err(true), _) | (Err(false), _)",
         ),
     ] {
         let source = tag("Dead(Never)", ty, &format!("{pattern} => 1"));
-        verify(
-            &source,
-            &full,
-            Some(DemandDisposition::Satisfied),
-            CompileDisposition::Succeeded,
-        );
-        verify(
-            &source,
-            &reduced,
-            Some(DemandDisposition::Missing),
-            CompileDisposition::Unsupported,
-        );
+        needs_inhabitance(&source);
         for profile in [&full, &reduced] {
             let fallback = tag("Dead(Never)", ty, &format!("{pattern} => 1, _ => 2"));
             verify(&fallback, profile, None, CompileDisposition::Succeeded);
