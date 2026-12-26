@@ -230,6 +230,7 @@ fn unused_extern_does_not_mask_source_errors() {
 fn extern_operations_cannot_be_checked_as_ordinary_calls_or_values() {
     for expression in [
         "foreign()",
+        "foreign(z=1)",
         "(foreign)()",
         "accept(foreign)",
         "unsafe { foreign() }",

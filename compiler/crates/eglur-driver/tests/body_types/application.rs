@@ -16,6 +16,18 @@ fn named_call_shapes_report_the_first_failure_at_its_source() {
             "a=2",
             Some(("name", "a")),
         ),
+        (
+            "pick(1, 2, a=3)",
+            "CALL_DUPLICATE_NAMED_ARG",
+            "a=3",
+            Some(("name", "a")),
+        ),
+        (
+            "pick(1, 2, z=3)",
+            "CALL_UNKNOWN_NAMED_ARG",
+            "z=3",
+            Some(("name", "z")),
+        ),
         ("pick(b=1, 2)", "CALL_POSITIONAL_AFTER_NAMED", "2", None),
         (
             "pick(z=1, 2)",
@@ -70,6 +82,26 @@ fn named_call_shapes_report_the_first_failure_at_its_source() {
             );
         }
     }
+}
+
+#[test]
+fn qualified_call_keeps_ambiguous_impls_after_skipping_a_shorter_overload() {
+    let mut session = session(concat!(
+        "trait Link[T] {\n",
+        "  overload fn take(self: &Self) -> i64 = 0\n",
+        "  overload fn take(self: &Self, a: i64) -> i64 = a\n",
+        "}\n",
+        "struct Boxed {}\n",
+        "impl Link[Bool] for Boxed {}\n",
+        "impl Link[Str] for Boxed {}\n",
+        "fn use(v: &Boxed) -> i64 = Link.take(a=1, self=v)\n",
+    ));
+    let catalog = TrustedCatalog::first_slice().unwrap();
+    session
+        .resolve(&SupportProfile::semantic_core_v1(), Some(&catalog))
+        .unwrap();
+    let snapshot = session.into_diagnostics(None);
+    assert_eq!(diagnostic_codes(&snapshot), ["TRAIT_METHOD_AMBIGUOUS"]);
 }
 
 #[test]

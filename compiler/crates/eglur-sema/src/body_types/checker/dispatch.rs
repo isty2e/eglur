@@ -102,7 +102,7 @@ impl FirstBinding {
             .expect("the first bound candidate is present");
         std::iter::once((first, self.binding)).chain(candidates.filter_map(move |candidate| {
             let binding =
-                ArgumentBinding::bind(signature(&candidate).parameters(), arguments).ok()?;
+                ArgumentBinding::for_candidate(signature(&candidate).parameters(), arguments)?;
             Some((candidate, binding))
         }))
     }
@@ -156,24 +156,25 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
     ) -> Result<Outcome<DispatchCandidates<T>>, BodyFlow> {
         // Shape errors precede argument typing. One successful binding is enough
         // to start it; the rest can be checked as selection consumes them.
-        let mut first_error = None;
-        for (index, candidate) in all.iter().enumerate() {
-            let callable = signature(candidate);
-            match ArgumentBinding::bind(callable.parameters(), &call.arguments) {
-                Ok(binding) => {
-                    return Ok(Outcome::Known(DispatchCandidates {
-                        all,
-                        first: FirstBinding { index, binding },
-                    }));
-                }
-                Err(error) => {
-                    first_error.get_or_insert((callable, error));
-                }
+        let mut candidates = all.iter().map(signature).enumerate();
+        let (_, callable) = candidates
+            .next()
+            .ok_or(BodyTypingError::EmptyDeclarationSet)?;
+        let first = match ArgumentBinding::bind(callable.parameters(), &call.arguments) {
+            Ok(binding) => FirstBinding { index: 0, binding },
+            Err(error) => {
+                let Some(first) = candidates.find_map(|(index, other)| {
+                    ArgumentBinding::for_candidate(other.parameters(), &call.arguments)
+                        .map(|binding| FirstBinding { index, binding })
+                }) else {
+                    return self
+                        .call_binding_error(source, origin, callable, call, error)
+                        .map(Outcome::Poisoned);
+                };
+                first
             }
-        }
-        let (callable, error) = first_error.ok_or(BodyTypingError::EmptyDeclarationSet)?;
-        self.call_binding_error(source, origin, callable, call, error)
-            .map(Outcome::Poisoned)
+        };
+        Ok(Outcome::Known(DispatchCandidates { all, first }))
     }
 
     pub(super) fn prepare_qualified_member_call(
@@ -694,7 +695,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             let Some(parameters) = candidate.callable.parameters().get(1..) else {
                 continue;
             };
-            let Ok(bindings) = ArgumentBinding::bind(parameters, &call.arguments) else {
+            let Some(bindings) = ArgumentBinding::for_candidate(parameters, &call.arguments) else {
                 continue;
             };
             if !explicit.is_empty() && explicit.len() != candidate.explicit_parameters.len() {
@@ -1118,7 +1119,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 request.origin,
                 call,
                 request.ty,
-                (callable, Ok(binding)),
+                (callable, Some(binding)),
             ),
             Applicable::Ambiguous(candidates) => self
                 .overload_ambiguous(source, request.origin, &candidates)

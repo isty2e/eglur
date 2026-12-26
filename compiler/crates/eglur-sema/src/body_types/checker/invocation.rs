@@ -312,15 +312,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             .callable(callable_id)
             .cloned()
             .ok_or(BodyTypingError::UnknownCallable(callable_id))?;
-        let binding = ArgumentBinding::bind(callable.parameters(), &call.arguments);
-        self.prepare_callable_call(
-            context,
-            expression,
-            origin,
-            call,
-            request,
-            (callable, binding),
-        )
+        self.prepare_callable_call(context, expression, origin, call, request, (callable, None))
     }
 
     pub(super) fn prepare_callable_call(
@@ -330,10 +322,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         origin: OriginId,
         call: &CallExpr,
         request: CallTypingRequest,
-        (callable, binding): (
-            CallableSignature,
-            Result<ArgumentBinding, CallBindingFailure>,
-        ),
+        (callable, prebound): (CallableSignature, Option<ArgumentBinding>),
     ) -> Result<InvocationPlan, BodyFlow> {
         let source = context.source;
         if callable.is_extern() {
@@ -344,6 +333,10 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             )));
         }
 
+        let binding = prebound.map_or_else(
+            || ArgumentBinding::bind(callable.parameters(), &call.arguments),
+            Ok,
+        );
         let binding = match binding {
             Ok(binding) => binding,
             Err(error) => {

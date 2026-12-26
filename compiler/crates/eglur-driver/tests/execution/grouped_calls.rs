@@ -79,12 +79,17 @@ fn grouped_residual_constructors_keep_contextual_types() {
 
 #[test]
 fn selected_calls_evaluate_in_written_order_and_pass_in_parameter_order() {
-    for (callee, prefix) in [
-        ("(pack)", ""),
-        ("(pick)", ""),
-        ("(value.take)", ""),
-        ("Boxed.take", "&value, "),
-        ("Link.take_more", "&value, "),
+    let named = "c=mark!(3), a=mark!(1), b=mark!(2)";
+    let positional_receiver = "&value, c=mark!(3), a=mark!(1), b=mark!(2)";
+    let named_receiver = "c=mark!(3), self=&value, a=mark!(1), b=mark!(2)";
+    for (callee, args) in [
+        ("(pack)", named),
+        ("(pick)", named),
+        ("(value.take)", named),
+        ("Boxed.take", positional_receiver),
+        ("Link.take_more", positional_receiver),
+        ("Boxed.take", named_receiver),
+        ("Link.take_more", named_receiver),
     ] {
         let source = format!(
             "import std::test::emit!\n\
@@ -98,16 +103,16 @@ fn selected_calls_evaluate_in_written_order_and_pass_in_parameter_order() {
              impl Link for Boxed {{ fn take_more(self: &Self, a: i64, b: i64, c: i64) -> i64 = pack(a, b, c) }}\n\
              fn main!() -> Res[Str, Str] {{\n\
                let value = Boxed {{}}\n\
-               yield Ok(to_str({callee}({prefix}c=mark!(3), a=mark!(1), b=mark!(2))))\n\
+               yield Ok(to_str({callee}({args})))\n\
              }}\n"
         );
         let (program, catalog, profile) = compile_single(&source);
         let result = completed(&program, &catalog, &profile);
-        assert_eq!(ok_str(result.value()), "123", "{callee}");
+        assert_eq!(ok_str(result.value()), "123", "{callee}({args})");
         assert_eq!(
             result.events(),
             ["3", "1", "2"].map(|v| eglur_driver::RuntimeEvent::Emitted(v.into())),
-            "{callee}"
+            "{callee}({args})"
         );
     }
 }

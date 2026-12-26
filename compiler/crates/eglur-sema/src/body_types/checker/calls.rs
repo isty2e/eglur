@@ -12,6 +12,18 @@ pub(super) struct ArgumentBinding {
 }
 
 impl ArgumentBinding {
+    // Only candidate filters can discard the reason: an unknown or duplicate
+    // name may precede the arity error on a diagnostic path.
+    pub(super) fn for_candidate(
+        parameters: &[CallableParameter],
+        arguments: &[CallArgument],
+    ) -> Option<Self> {
+        if parameters.len() != arguments.len() {
+            return None;
+        }
+        Self::bind(parameters, arguments).ok()
+    }
+
     pub(super) fn bind(
         parameters: &[CallableParameter],
         arguments: &[CallArgument],
