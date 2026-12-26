@@ -677,8 +677,10 @@ pub(in super::super) struct ArmSearch {
     source_inputs: Option<Box<SourceEnumInputs>>,
     matched: [HeadMatch; MAX_RESIDUAL_PATHS],
     guarded: Vec<GuardMatch>,
+    guard_totality: Option<ProjectionProof>,
+    stopped_projection: Option<ProjectionProof>,
     conditional_result: bool,
-    unproved_fallthrough: bool,
+    unproved_fallthrough: Option<TypecheckCapability>,
     used_variant_inhabitance: bool,
     undecided_variant: Option<TypecheckCapability>,
 }
@@ -735,8 +737,10 @@ impl ArmSearch {
             remaining: empty.map(RemainingInputs::new),
             matched: [HeadMatch::Miss; MAX_RESIDUAL_PATHS],
             guarded: Vec::new(),
+            guard_totality: None,
+            stopped_projection: None,
             conditional_result: false,
-            unproved_fallthrough: false,
+            unproved_fallthrough: None,
             used_variant_inhabitance: false,
             undecided_variant: None,
         }
@@ -798,6 +802,7 @@ impl ArmSearch {
     fn reset_guard(&mut self) {
         self.products.begin_arm();
         self.guarded.clear();
+        self.guard_totality = None;
     }
 
     pub(super) fn begin_arm(&mut self) -> ArmSelection {
@@ -909,6 +914,7 @@ impl ArmSearch {
             self.source_inputs
                 .get_or_insert_with(|| Box::new(SourceEnumInputs::new(en, prefix)));
         }
+        let totality = pattern.field_totality();
         let source_entry = self
             .source_inputs
             .as_mut()
@@ -971,6 +977,8 @@ impl ArmSearch {
             self.clear_matches();
             return NormalContinuation::Absent;
         }
+        self.used_variant_inhabitance |=
+            self.stopped_projection == Some(ProjectionProof::Inhabitance);
         if let Some(earlier) = overlap.covered_by {
             self.shadow_warnings.push((arm.pattern, earlier));
         }
@@ -985,6 +993,13 @@ impl ArmSearch {
             prefix.unclassified_entry |= conditional;
         }
         let can_enter = self.matched != [HeadMatch::Miss; MAX_RESIDUAL_PATHS];
+        if can_enter
+            && arm.guard.is_some()
+            && self.has_open_domain()
+            && let Some(proof) = totality
+        {
+            self.guard_totality = Some(self.guard_totality.map_or(proof, |p| p.min(proof)));
+        }
         let uncertain_fallthrough = can_enter
             && (source_entry == Some(Possibility::Unclassified)
                 || self
@@ -997,7 +1012,17 @@ impl ArmSearch {
         self.conditional_result = conditional
             || uncertain_fallthrough
             || matches!(restriction, VariantRestriction::Undecided(_));
-        self.unproved_fallthrough |= uncertain_fallthrough;
+        // Later guards can close the rest of the search, but cannot resolve
+        // an earlier arm's entry. Retain the missing evidence at that entry.
+        if uncertain_fallthrough && self.unproved_fallthrough.is_none() {
+            self.unproved_fallthrough = Some(
+                if self.stopped_projection == Some(ProjectionProof::MissingInhabitance) {
+                    TypecheckCapability::AnalyzeInhabitance
+                } else {
+                    self.missing_entry_proof()
+                },
+            );
+        }
         if can_enter {
             NormalContinuation::Present
         } else {
@@ -1022,6 +1047,16 @@ impl ArmSearch {
     pub(super) fn stop_matched(&mut self) {
         if !self.guarded.is_empty() {
             self.products.stop_guard();
+        }
+        // Only an exiting guard can use a tuple proof to close ordered flow.
+        // Keep it out of the unguarded prefix, even for a total alternative.
+        if let Some(proof) = self.guard_totality.take() {
+            self.stopped_projection = Some(proof);
+            if proof != ProjectionProof::MissingInhabitance {
+                self.guarded.clear();
+                self.remaining[0].remove(HeadMatch::All);
+                return;
+            }
         }
         for matched in std::mem::take(&mut self.guarded) {
             self.matched = matched.heads;
@@ -1057,6 +1092,9 @@ impl ArmSearch {
         if let Some(capability) = self.undecided_variant {
             return capability;
         }
+        if let Some(missing) = self.unproved_fallthrough {
+            return missing;
+        }
         if let SearchCoverage::Flat(domain, _) = &self.coverage
             && let Some(rows) = domain.residual_refinement()
         {
@@ -1067,7 +1105,6 @@ impl ArmSearch {
 
     pub(super) fn finish(self, refinement: TupleRefinement) -> Option<CheckedMatchPatterns> {
         self.all_patterns_checked.then(|| {
-            let missing = self.missing_entry_proof();
             let mut checked = match self.coverage {
                 SearchCoverage::Flat(domain, prefix) => prefix.finish(&domain),
                 SearchCoverage::Nested(nested) => nested.finish(),
@@ -1080,7 +1117,9 @@ impl ArmSearch {
             {
                 checked.coverage = Coverage::Unknown(capability);
             }
-            if self.unproved_fallthrough && matches!(checked.coverage, Coverage::Exhaustive) {
+            if let Some(missing) = self.unproved_fallthrough
+                && matches!(checked.coverage, Coverage::Exhaustive)
+            {
                 checked.coverage = Coverage::Unknown(missing);
             }
             checked
