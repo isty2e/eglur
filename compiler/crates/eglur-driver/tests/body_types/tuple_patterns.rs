@@ -138,7 +138,7 @@ fn field_literals_use_the_matched_integer_type() {
 }
 
 #[test]
-fn field_evidence_does_not_decide_an_unclassified_arm_or_empty_product() {
+fn field_evidence_does_not_decide_an_unclassified_arm_or_invent_a_witness() {
     let decl = "enum A[T] { Next(Box[A[i64]]) }\nenum Root { First(A[i64])\nSecond(A[Bool]) }\n";
     let cases = [
         ("(Opt[Root], Bool)", "(Some(_), _) => 1, (None, _) => 2"),
@@ -146,7 +146,7 @@ fn field_evidence_does_not_decide_an_unclassified_arm_or_empty_product() {
             "(Res[Root, i64], Bool)",
             "(Ok(_), _) if flag => 1, (_, true) => 2, (_, false) => 3",
         ),
-        ("(Bool, Never)", "(true, ..) => 1, (false, ..) => 2"),
+        ("(Bool, Never)", "(true, ..) => 1"),
     ];
     for (ty, arms) in cases {
         let source = format!("{decl}{}", pick(ty, arms));
@@ -189,6 +189,10 @@ fn a_nonreturning_guard_does_not_supply_unconditional_field_coverage() {
         &guarded_pair("(true | false, _) if test({ return 7 }) => 1, (true, _) => 2"),
         Some(("MATCH_NON_EXHAUSTIVE", "(true | false, _)")),
     );
+    check(
+        &guarded_pair("(true, _) | (false, _) if test({ return 7 }) => 1, (true, _) => 2"),
+        Some(("MATCH_NON_EXHAUSTIVE", "(true, _) | (false, _)")),
+    );
 }
 
 #[test]
@@ -198,6 +202,8 @@ fn only_a_stopping_guard_can_close_flow_through_a_complete_tuple_test() {
         "p @ (true | false, _) if test({ return 7 }) => 1, _ => false",
         "(true, _) => 0, (true | false, _) if test({ return 7 }) => 1, _ => false",
         "(true | false, _) | (_, true) if test({ return 7 }) => 1, _ => false",
+        "(true, _) | (false, _) if test({ return 7 }) => 1, _ => false",
+        "(true, _) => 0, (true, _) | (false, _) if test({ return 7 }) => 1, _ => false",
     ] {
         check(&guarded_pair(arms), None);
     }
@@ -205,6 +211,20 @@ fn only_a_stopping_guard_can_close_flow_through_a_complete_tuple_test() {
         &guarded_pair("(true | false, _) if flag => 1, _ => false"),
         Some(("MATCH_ARM_TYPE_MISMATCH", "false")),
     );
+    check(
+        &guarded_pair("(true, _) | (false, _) if flag => 1, _ => false"),
+        Some(("MATCH_ARM_TYPE_MISMATCH", "false")),
+    );
+    for arms in [
+        "(true, _) | (_, false) if test({ return 7 }) => 1, _ => false",
+        "(true, _) if test({ return 7 }) => 1, (false, _) if test({ return 8 }) => 2, _ => false",
+    ] {
+        assert_eq!(
+            attempt(&guarded_pair(arms)).disposition(),
+            CompileDisposition::Unsupported,
+            "{arms}"
+        );
+    }
     check(
         &guarded_pair("(true | false, _) if test({ return 7 }) => 1, _ if 17 => 2, _ => 3"),
         Some(("MATCH_GUARD_TYPE_MISMATCH", "17")),
@@ -296,6 +316,22 @@ fn tuple_inhabitance_demands_follow_the_proof() {
             expected,
         );
     }
+    for ty in ["(Bool, Bool)", "(Bool, Never)"] {
+        for arms in [
+            "(true | false, _) => 1",
+            "(true, _) | (false, _) => 1",
+            "(true, ..) => 1, (false, ..) => 2",
+        ] {
+            for profile in [&full, &reduced] {
+                verify(
+                    &pick(ty, arms),
+                    profile,
+                    None,
+                    CompileDisposition::Succeeded,
+                );
+            }
+        }
+    }
     let tag = |third: &str, ty: &str, arms: &str| {
         format!("enum Tag {{ A\nB\n{third} }}\n{}", pick(ty, arms))
     };
@@ -308,6 +344,7 @@ fn tuple_inhabitance_demands_follow_the_proof() {
     };
     for arms in [
         "(Tag::A | Tag::B, _) if test({ return 7 }) => 1, _ => false",
+        "(Tag::A, _) | (Tag::B, _) if test({ return 7 }) => 1, _ => false",
         "(Tag::A | Tag::B, _) if test({ return 7 }) => 1, _ if test({ return 8 }) => 2, _ => false",
     ] {
         let exited = stopped(arms);
@@ -329,6 +366,8 @@ fn tuple_inhabitance_demands_follow_the_proof() {
             "(_, true | false) if test({ return 7 }) => 1, _ => false",
             "(Tag::A | Tag::B, _) | (_, true | false) if test({ return 7 }) => 1, _ => false",
             "(_, true | false) | (Tag::A | Tag::B, _) if test({ return 7 }) => 1, _ => false",
+            "(Tag::A | Tag::B, _) | (_, true) | (_, false) if test({ return 7 }) => 1, _ => false",
+            "(_, false) | (_, true) | (Tag::A | Tag::B, _) if test({ return 7 }) => 1, _ => false",
         ] {
             verify(&stopped(arms), profile, None, CompileDisposition::Succeeded);
         }
@@ -338,6 +377,9 @@ fn tuple_inhabitance_demands_follow_the_proof() {
             "(Tag::A | Tag::B, _) => 1, _ => 2",
             "(Tag::A, _) | (Tag::B, _) => 1, _ => 2",
             "(Tag::A | Tag::B, _) if flag => 1, _ => 2",
+            "(Tag::A, _) | (Tag::B, _) if flag => 1, _ => 2",
+            "(Tag::A | Tag::B, true) => 1, (_, true) => 2, (_, false) => 3",
+            "(Tag::A, _) => 1, (Tag::B, _) => 2, (_, true) => 3, (_, false) => 4",
             "(Tag::A | Tag::B, _) => 1, (_, true | false) => 2",
             "(_, true | false) => 2, (Tag::A | Tag::B, _) => 1",
         ] {
@@ -355,6 +397,10 @@ fn tuple_inhabitance_demands_follow_the_proof() {
         (pair, "(Tag::A | Tag::B, _)"),
         ("((Tag, Bool), Bool)", "((Tag::A | Tag::B, _), _)"),
         (pair, "(Tag::A | Tag::B, true | false)"),
+        (
+            "(Res[Tag, Bool], Bool)",
+            "(Ok(Tag::A | Tag::B) | Err(true), _) | (Err(false), _)",
+        ),
     ] {
         let source = tag("Dead(Never)", ty, &format!("{pattern} => 1"));
         verify(

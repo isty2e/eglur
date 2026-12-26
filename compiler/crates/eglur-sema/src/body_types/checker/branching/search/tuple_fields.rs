@@ -1,68 +1,73 @@
 use super::*;
 
 #[derive(Default)]
-pub(in super::super) struct TupleRefinement {
-    verdict: Option<FieldVerdict>,
-    pub(in super::super) used_inhabitance: bool,
-}
-
-enum FieldVerdict {
-    Complete,
-    Gap,
-    NeedsInhabitance,
+pub(in super::super) enum TupleRefinement {
+    #[default]
+    Unknown,
+    Projection(ProjectionProof),
+    Gap {
+        used_inhabitance: bool,
+    },
 }
 
 impl TupleRefinement {
-    pub(super) fn apply(self, outer: Coverage) -> Coverage {
-        match (outer, self.verdict) {
-            (Coverage::Unknown(TypecheckCapability::AnalyzePatternCoverage), Some(verdict)) => {
-                match verdict {
-                    FieldVerdict::Complete => Coverage::Exhaustive,
-                    FieldVerdict::Gap => Coverage::NonExhaustive,
-                    FieldVerdict::NeedsInhabitance => {
-                        Coverage::Unknown(TypecheckCapability::AnalyzeInhabitance)
-                    }
+    pub(in super::super) fn used_inhabitance(&self) -> bool {
+        matches!(
+            self,
+            Self::Projection(ProjectionProof::Inhabitance)
+                | Self::Gap {
+                    used_inhabitance: true
                 }
+        )
+    }
+
+    pub(super) fn apply(self, outer: Coverage) -> Coverage {
+        if !matches!(
+            outer,
+            Coverage::Unknown(TypecheckCapability::AnalyzePatternCoverage)
+        ) {
+            return outer;
+        }
+        match self {
+            Self::Projection(ProjectionProof::MissingInhabitance) => {
+                Coverage::Unknown(TypecheckCapability::AnalyzeInhabitance)
             }
-            (outer, _) => outer,
+            Self::Projection(_) => Coverage::Exhaustive,
+            Self::Gap { .. } => Coverage::NonExhaustive,
+            Self::Unknown => outer,
         }
     }
 }
 
 #[derive(Default)]
-pub(in super::super) struct TupleColumns {
+pub(super) struct TupleColumns {
     columns: BTreeMap<usize, Column>,
-    refinement: TupleRefinement,
-    unguarded: usize,
+    proof: Option<ProjectionProof>,
+    rows: usize,
 }
+
+type FieldTest = (Option<CanonicalTarget>, PatternExtent<LiteralHead>);
 
 struct Column {
     ty: TypeId,
     rows: usize,
-    used_inhabitance: bool,
-    tests: Vec<(usize, Option<CanonicalTarget>, PatternExtent<LiteralHead>)>,
+    direct: Vec<FieldTest>,
+    analyzed: Vec<FieldTest>,
 }
 
 impl TupleColumns {
-    pub(in super::super) fn record(&mut self, arm: usize, row: patterns::ProjectedRow) {
+    pub(super) fn record(&mut self, row: patterns::ProjectedRow) {
         use patterns::ProjectedRow;
-        self.unguarded += 1;
+        if matches!(
+            self.proof,
+            Some(ProjectionProof::Structural | ProjectionProof::Complete)
+        ) {
+            return;
+        }
+        self.rows += 1;
         match row {
-            ProjectedRow::Complete { used_inhabitance } => {
-                // A complete row needs no other proof. Prefer one with no dependencies.
-                if !matches!(self.refinement.verdict, Some(FieldVerdict::Complete))
-                    || !used_inhabitance
-                {
-                    self.refinement = TupleRefinement {
-                        verdict: Some(FieldVerdict::Complete),
-                        used_inhabitance,
-                    };
-                }
-            }
-            ProjectedRow::NeedsInhabitance => {
-                self.refinement
-                    .verdict
-                    .get_or_insert(FieldVerdict::NeedsInhabitance);
+            ProjectedRow::Proof(proof) => {
+                self.proof = Some(self.proof.map_or(proof, |p| p.min(proof)))
             }
             ProjectedRow::Column {
                 slot,
@@ -74,79 +79,99 @@ impl TupleColumns {
                 let column = self.columns.entry(slot).or_insert_with(|| Column {
                     ty,
                     rows: 0,
-                    used_inhabitance: false,
-                    tests: Vec::new(),
+                    direct: Vec::new(),
+                    analyzed: Vec::new(),
                 });
                 column.rows += 1;
-                column.used_inhabitance |= used_inhabitance;
-                column.tests.push((arm, first.0, first.1));
-                column
-                    .tests
-                    .extend(rest.into_iter().map(|(c, e)| (arm, c, e)));
+                let tests = if used_inhabitance {
+                    &mut column.analyzed
+                } else {
+                    &mut column.direct
+                };
+                tests.push(first);
+                tests.extend(rest);
             }
             ProjectedRow::Other => {}
         }
     }
 
-    pub(in super::super) fn resolve(
+    pub(super) fn guard_totality(
+        self,
+        checker: &mut BodyChecker<'_, '_, '_>,
+    ) -> Result<Option<ProjectionProof>, BodyFlow> {
+        Ok(match self.analyze(checker)? {
+            TupleRefinement::Projection(proof) => Some(proof),
+            _ => None,
+        })
+    }
+
+    pub(super) fn resolve(
         self,
         checker: &mut BodyChecker<'_, '_, '_>,
         tuple: TypeId,
-        arms: &[eglur_hir::MatchArm],
     ) -> Result<TupleRefinement, BodyFlow> {
-        if matches!(self.refinement.verdict, Some(FieldVerdict::Complete)) {
-            return Ok(self.refinement);
-        }
-        let mut missing_inhabitance = matches!(
-            self.refinement.verdict,
-            Some(FieldVerdict::NeedsInhabitance)
-        );
+        let verdict = self.analyze(checker)?;
+        // A complete column covers even an empty product. Only a gap needs
+        // a witness for the other fields.
+        let TupleRefinement::Gap { used_inhabitance } = verdict else {
+            return Ok(verdict);
+        };
+        Ok(match checker.match_type_possibility(tuple)? {
+            (Possibility::Possible, used) => TupleRefinement::Gap {
+                used_inhabitance: used || used_inhabitance,
+            },
+            (Possibility::Unclassified, false) => {
+                TupleRefinement::Projection(ProjectionProof::MissingInhabitance)
+            }
+            _ => TupleRefinement::Unknown,
+        })
+    }
+
+    fn analyze(self, checker: &mut BodyChecker<'_, '_, '_>) -> Result<TupleRefinement, BodyFlow> {
+        use ProjectionProof::*;
+        let mut best = self.proof;
         for column in self.columns.into_values() {
+            if matches!(best, Some(Structural | Complete)) {
+                break;
+            }
             let Some(domain) = checker.tuple_field_domain(column.ty)? else {
-                missing_inhabitance = true;
+                best.get_or_insert(MissingInhabitance);
                 continue;
             };
             if matches!(domain, MatchDomain::Open) {
                 continue;
             }
-            // Full coverage is monotone under extra arms. A missing value is not.
-            let exclusive = column.rows == self.unguarded;
             let mut prefix = CoveragePrefix::new(&domain);
-            // No ordered entry analysis runs for a projected field. An unsettled
-            // constructor must not become a positive proof by enumerating its name.
+            // Projected tests lack ordered entry analysis. An unsettled
+            // constructor must not prove coverage just by naming it.
             if let Some(rows) = domain.residual_refinement() {
                 prefix.unclassified_entry = rows.heads.contains(&Possibility::Unclassified);
             }
-            for (index, constructor, extent) in column.tests {
-                prefix.observe_test(&domain, &arms[index], constructor, extent, false);
+            // A redundant test must not add a dependency to a direct proof.
+            for (constructor, extent) in column.direct {
+                prefix.observe_test(&domain, constructor, extent, false);
             }
-            // A projected alternative cannot make an entire arm unreachable.
-            prefix.first_unreachable = None;
-            let verdict = match prefix.finish(&domain).coverage {
-                Coverage::Exhaustive => FieldVerdict::Complete,
-                Coverage::NonExhaustive if exclusive => FieldVerdict::Gap,
-                Coverage::Unknown(TypecheckCapability::AnalyzeInhabitance) => {
-                    missing_inhabitance = true;
-                    continue;
+            let mut used = domain.uses_inhabitance();
+            if !prefix.total {
+                used |= !column.analyzed.is_empty();
+                for (constructor, extent) in column.analyzed {
+                    prefix.observe_test(&domain, constructor, extent, false);
                 }
-                _ => continue,
-            };
-            let (possible, used) = checker.match_type_possibility(tuple)?;
-            return Ok(match possible {
-                Possibility::Possible => TupleRefinement {
-                    verdict: Some(verdict),
-                    used_inhabitance: used || domain.uses_inhabitance() || column.used_inhabitance,
-                },
-                Possibility::Unclassified if !used => TupleRefinement {
-                    verdict: Some(FieldVerdict::NeedsInhabitance),
-                    ..Default::default()
-                },
-                _ => TupleRefinement::default(),
-            });
+            }
+            match prefix.finish(&domain).coverage {
+                Coverage::Exhaustive => best = Some(if used { Inhabitance } else { Complete }),
+                // Full coverage is monotone under extra rows. A missing value is not.
+                Coverage::NonExhaustive if column.rows == self.rows && best.is_none() => {
+                    return Ok(TupleRefinement::Gap {
+                        used_inhabitance: used,
+                    });
+                }
+                Coverage::Unknown(TypecheckCapability::AnalyzeInhabitance) => {
+                    best.get_or_insert(MissingInhabitance);
+                }
+                _ => {}
+            }
         }
-        Ok(TupleRefinement {
-            verdict: missing_inhabitance.then_some(FieldVerdict::NeedsInhabitance),
-            ..Default::default()
-        })
+        Ok(best.map_or(TupleRefinement::Unknown, TupleRefinement::Projection))
     }
 }

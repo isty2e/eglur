@@ -95,6 +95,7 @@ impl<'hir> TupleProjection<'hir> {
             return;
         }
         let mut tests = alternatives.into_iter().map(|test| {
+            self.proof = self.proof.max(test.projection);
             let extent = test.projected_extent();
             (test.constructor, extent)
         });
@@ -110,10 +111,7 @@ impl<'hir> TupleProjection<'hir> {
 }
 
 pub(in super::super) enum ProjectedRow {
-    Complete {
-        used_inhabitance: bool,
-    },
-    NeedsInhabitance,
+    Proof(ProjectionProof),
     Column {
         slot: usize,
         ty: TypeId,
@@ -158,13 +156,11 @@ impl ValidatedMatchPattern<'_> {
         file: FileId,
     ) -> Result<ProjectedRow, BodyTypingError> {
         if self.head.projection.proven() {
-            return Ok(ProjectedRow::Complete {
-                used_inhabitance: self.head.projection == ProjectionProof::Inhabitance,
-            });
+            return Ok(ProjectedRow::Proof(self.head.projection));
         }
         let proof = self.projection.proof;
         if proof == ProjectionProof::MissingInhabitance {
-            return Ok(ProjectedRow::NeedsInhabitance);
+            return Ok(ProjectedRow::Proof(proof));
         }
         let ProjectedFields::One {
             slot,
