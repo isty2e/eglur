@@ -394,30 +394,32 @@ fn selected_overloads_materialize_direct_call_fact_shapes() {
 
 #[test]
 fn overload_no_match_reports_the_independent_argument_vector_and_candidates() {
-    let snapshot = diagnostics(concat!(
-        "overload fn width(value: i8) -> i64 = 8\n",
-        "overload fn width(value: i16) -> i64 = 16\n",
-        "fn invalid() -> i64 = width(1)\n",
-    ));
-    let diagnostics = snapshot.diagnostics();
+    for argument in ["1", "value=1"] {
+        let snapshot = diagnostics(&format!(
+            "overload fn width(first: i8) -> i64 = 8\n\
+             overload fn width(value: i16) -> i64 = 16\n\
+             fn invalid() -> i64 = width({argument})\n"
+        ));
+        let diagnostics = snapshot.diagnostics();
 
-    assert_eq!(diagnostics.len(), 1);
-    assert_eq!(diagnostics[0].code().as_str(), "CALL_ARG_TYPE_MISMATCH");
-    assert_eq!(
-        diagnostics[0].data().get("reason"),
-        Some(&DiagnosticDataValue::from("overload_no_match"))
-    );
-    assert_eq!(
-        diagnostics[0].data().get("actual_type"),
-        Some(&DiagnosticDataValue::from("(i64,)"))
-    );
-    assert_eq!(
-        diagnostics[0].data().get("candidates"),
-        Some(&DiagnosticDataValue::from(
-            "fn width(value: i8) -> i64; fn width(value: i16) -> i64"
-        ))
-    );
-    assert_eq!(diagnostics[0].related().len(), 2);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code().as_str(), "CALL_ARG_TYPE_MISMATCH");
+        assert_eq!(
+            diagnostics[0].data().get("reason"),
+            Some(&DiagnosticDataValue::from("overload_no_match"))
+        );
+        assert_eq!(
+            diagnostics[0].data().get("actual_type"),
+            Some(&DiagnosticDataValue::from("(i64,)"))
+        );
+        assert_eq!(
+            diagnostics[0].data().get("candidates"),
+            Some(&DiagnosticDataValue::from(
+                "fn width(first: i8) -> i64; fn width(value: i16) -> i64"
+            ))
+        );
+        assert_eq!(diagnostics[0].related().len(), 2);
+    }
 }
 
 #[test]

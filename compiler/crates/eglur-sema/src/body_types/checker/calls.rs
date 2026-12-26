@@ -5,6 +5,88 @@ use super::*;
 #[cfg(test)]
 mod inference_tests;
 
+#[derive(Clone)]
+pub(super) struct ArgumentBinding {
+    positional: usize,
+    named: Vec<usize>,
+}
+
+impl ArgumentBinding {
+    pub(super) fn bind(
+        parameters: &[CallableParameter],
+        arguments: &[CallArgument],
+    ) -> Result<Self, CallBindingFailure> {
+        // At most one argument beyond the arity can be reached before a failure.
+        let prefix = arguments.iter().take(parameters.len() + 1);
+        let positional = prefix.clone().take_while(|arg| arg.name.is_none()).count();
+        if positional > parameters.len() {
+            return Err(CallBindingFailure::TooMany {
+                argument_index: parameters.len(),
+            });
+        }
+        if positional == arguments.len() {
+            if positional < parameters.len() {
+                return Err(CallBindingFailure::Missing { slot: positional });
+            }
+            return Ok(Self {
+                positional,
+                named: Vec::new(),
+            });
+        }
+
+        // Index only requested names. Diagnose in written order, including
+        // names that refer back to an already bound positional parameter.
+        let mut names = BTreeMap::new();
+        for argument in prefix.skip(positional) {
+            let Some(name) = argument.name.as_ref().and_then(Name::text) else {
+                break;
+            };
+            names.insert(name, None);
+        }
+        for (slot, parameter) in parameters.iter().enumerate() {
+            if let Some(name) = parameter.name()
+                && let Some(found) = names.get_mut(name)
+            {
+                found.get_or_insert(slot);
+            }
+        }
+        let mut named = vec![None; parameters.len() - positional];
+        for (argument_index, argument) in arguments.iter().enumerate().skip(positional) {
+            let name = argument
+                .name
+                .as_ref()
+                .ok_or(CallBindingFailure::PositionalAfterNamed { argument_index })?
+                .text()
+                .ok_or(CallBindingFailure::InvalidName { argument_index })?;
+            let slot = names
+                .get(name)
+                .copied()
+                .flatten()
+                .ok_or(CallBindingFailure::UnknownNamed { argument_index })?;
+            if slot < positional || named[slot - positional].replace(argument_index).is_some() {
+                return Err(CallBindingFailure::Duplicate {
+                    argument_index,
+                    slot,
+                });
+            }
+        }
+        let named = named
+            .into_iter()
+            .enumerate()
+            .map(|(i, index)| {
+                index.ok_or(CallBindingFailure::Missing {
+                    slot: positional + i,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self { positional, named })
+    }
+
+    pub(super) fn indices(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.positional).chain(self.named.iter().copied())
+    }
+}
+
 impl QualifiedMethodOwner {
     pub(super) fn matches_subject(
         &self,
@@ -479,51 +561,6 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         }
     }
 
-    pub(super) fn bind_method_argument_indices(
-        callable: &CallableSignature,
-        arguments: &[CallArgument],
-    ) -> Result<Vec<usize>, CallBindingFailure> {
-        let Some(parameters) = callable.parameters().get(1..) else {
-            return Err(CallBindingFailure::Missing { slot: 0 });
-        };
-        let mut bindings = vec![None; parameters.len()];
-        let mut positional = 0;
-        let mut saw_named = false;
-        for (argument_index, argument) in arguments.iter().enumerate() {
-            let slot = if let Some(name) = &argument.name {
-                saw_named = true;
-                let name = name
-                    .text()
-                    .ok_or(CallBindingFailure::InvalidName { argument_index })?;
-                parameters
-                    .iter()
-                    .position(|parameter| parameter.name() == Some(name))
-                    .ok_or(CallBindingFailure::UnknownNamed { argument_index })?
-            } else {
-                if saw_named {
-                    return Err(CallBindingFailure::PositionalAfterNamed { argument_index });
-                }
-                if positional >= parameters.len() {
-                    return Err(CallBindingFailure::TooMany { argument_index });
-                }
-                let slot = positional;
-                positional += 1;
-                slot
-            };
-            if bindings[slot].replace(argument_index).is_some() {
-                return Err(CallBindingFailure::Duplicate {
-                    argument_index,
-                    slot,
-                });
-            }
-        }
-        bindings
-            .into_iter()
-            .enumerate()
-            .map(|(slot, binding)| binding.ok_or(CallBindingFailure::Missing { slot }))
-            .collect()
-    }
-
     pub(super) fn adjusted_method_receiver(
         &mut self,
         callable: &CallableSignature,
@@ -739,49 +776,6 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         ))
     }
 
-    pub(super) fn bind_call_argument_indices(
-        callable: &CallableSignature,
-        arguments: &[CallArgument],
-    ) -> Result<Vec<usize>, CallBindingFailure> {
-        let parameters = callable.parameters();
-        let mut bindings = vec![None; parameters.len()];
-        let mut positional = 0;
-        let mut saw_named = false;
-        for (argument_index, argument) in arguments.iter().enumerate() {
-            let slot = if let Some(name) = &argument.name {
-                saw_named = true;
-                let name = name
-                    .text()
-                    .ok_or(CallBindingFailure::InvalidName { argument_index })?;
-                parameters
-                    .iter()
-                    .position(|parameter| parameter.name() == Some(name))
-                    .ok_or(CallBindingFailure::UnknownNamed { argument_index })?
-            } else {
-                if saw_named {
-                    return Err(CallBindingFailure::PositionalAfterNamed { argument_index });
-                }
-                if positional >= parameters.len() {
-                    return Err(CallBindingFailure::TooMany { argument_index });
-                }
-                let slot = positional;
-                positional += 1;
-                slot
-            };
-            if bindings[slot].replace(argument_index).is_some() {
-                return Err(CallBindingFailure::Duplicate {
-                    argument_index,
-                    slot,
-                });
-            }
-        }
-        bindings
-            .into_iter()
-            .enumerate()
-            .map(|(slot, binding)| binding.ok_or(CallBindingFailure::Missing { slot }))
-            .collect()
-    }
-
     pub(super) fn overload_no_match(
         &mut self,
         source: &SemanticSource<'_>,
@@ -957,19 +951,18 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         )
     }
 
-    pub(super) fn bind_call_slots(
+    pub(super) fn call_binding_error(
         &mut self,
         source: &SemanticSource<'_>,
         call_origin: OriginId,
-        original: Option<ExpressionKey>,
         callable: &CallableSignature,
         call: &CallExpr,
-    ) -> Result<Outcome<Vec<ApplicationSlot>>, BodyFlow> {
+        failure: CallBindingFailure,
+    ) -> Result<Poison, BodyFlow> {
         let arguments = &call.arguments;
         let parameters = callable.parameters();
-        let bindings = match Self::bind_call_argument_indices(callable, arguments) {
-            Ok(bindings) => bindings,
-            Err(CallBindingFailure::InvalidName { argument_index }) => {
+        match failure {
+            CallBindingFailure::InvalidName { argument_index } => {
                 let name = arguments[argument_index]
                     .name
                     .as_ref()
@@ -980,9 +973,9 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                         origin: name.origin(),
                     },
                 )?;
-                return Ok(Outcome::Poisoned(poison));
+                Ok(poison)
             }
-            Err(CallBindingFailure::UnknownNamed { argument_index }) => {
+            CallBindingFailure::UnknownNamed { argument_index } => {
                 let argument = &arguments[argument_index];
                 let name = argument
                     .name
@@ -991,42 +984,32 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     .ok_or(BodyTypingError::InconsistentOverloadBinding)?;
                 let data =
                     BTreeMap::from([(Box::<str>::from("name"), DiagnosticDataValue::from(name))]);
-                return self
-                    .type_error(
-                        source,
-                        argument.origin,
-                        "CALL_UNKNOWN_NAMED_ARG",
-                        format!("call has unknown named argument `{name}`"),
-                        data,
-                    )
-                    .map(Outcome::Poisoned);
+                self.type_error(
+                    source,
+                    argument.origin,
+                    "CALL_UNKNOWN_NAMED_ARG",
+                    format!("call has unknown named argument `{name}`"),
+                    data,
+                )
             }
-            Err(CallBindingFailure::PositionalAfterNamed { argument_index }) => {
-                return self
-                    .type_error(
-                        source,
-                        arguments[argument_index].origin,
-                        "CALL_POSITIONAL_AFTER_NAMED",
-                        "call positional argument violates named-argument order",
-                        BTreeMap::new(),
-                    )
-                    .map(Outcome::Poisoned);
-            }
-            Err(CallBindingFailure::TooMany { argument_index }) => {
-                return self
-                    .type_error(
-                        source,
-                        arguments[argument_index].origin,
-                        "CALL_TOO_MANY_ARGS",
-                        "call has too many arguments for the selected callable",
-                        BTreeMap::new(),
-                    )
-                    .map(Outcome::Poisoned);
-            }
-            Err(CallBindingFailure::Duplicate {
+            CallBindingFailure::PositionalAfterNamed { argument_index } => self.type_error(
+                source,
+                arguments[argument_index].origin,
+                "CALL_POSITIONAL_AFTER_NAMED",
+                "call positional argument violates named-argument order",
+                BTreeMap::new(),
+            ),
+            CallBindingFailure::TooMany { argument_index } => self.type_error(
+                source,
+                arguments[argument_index].origin,
+                "CALL_TOO_MANY_ARGS",
+                "call has too many arguments for the selected callable",
+                BTreeMap::new(),
+            ),
+            CallBindingFailure::Duplicate {
                 argument_index,
                 slot,
-            }) => {
+            } => {
                 let name = parameters[slot]
                     .name()
                     .map_or_else(|| format!("#{slot}"), str::to_owned);
@@ -1034,17 +1017,15 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     Box::<str>::from("name"),
                     DiagnosticDataValue::from(name.as_str()),
                 )]);
-                return self
-                    .type_error(
-                        source,
-                        arguments[argument_index].origin,
-                        "CALL_DUPLICATE_NAMED_ARG",
-                        format!("call has duplicate named argument `{name}`"),
-                        data,
-                    )
-                    .map(Outcome::Poisoned);
+                self.type_error(
+                    source,
+                    arguments[argument_index].origin,
+                    "CALL_DUPLICATE_NAMED_ARG",
+                    format!("call has duplicate named argument `{name}`"),
+                    data,
+                )
             }
-            Err(CallBindingFailure::Missing { slot }) => {
+            CallBindingFailure::Missing { slot } => {
                 let parameter = parameters[slot]
                     .name()
                     .map_or_else(|| format!("#{slot}"), str::to_owned);
@@ -1052,22 +1033,40 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     Box::<str>::from("parameter"),
                     DiagnosticDataValue::from(parameter.as_str()),
                 )]);
-                return self
-                    .type_error(
-                        source,
-                        call_origin,
-                        "CALL_MISSING_ARG",
-                        format!("call argument is missing required parameter `{parameter}`"),
-                        data,
-                    )
-                    .map(Outcome::Poisoned);
+                self.type_error(
+                    source,
+                    call_origin,
+                    "CALL_MISSING_ARG",
+                    format!("call argument is missing required parameter `{parameter}`"),
+                    data,
+                )
             }
-        };
+        }
+    }
 
+    pub(super) fn call_slots(
+        &self,
+        original: Option<ExpressionKey>,
+        callable: &CallableSignature,
+        call: &CallExpr,
+        binding: ArgumentBinding,
+        receiver: Option<ApplicationSlot>,
+    ) -> Result<Vec<ApplicationSlot>, BodyFlow> {
+        let parameters = callable.parameters();
         let mut slots = Vec::with_capacity(parameters.len());
-        for (slot, parameter) in parameters.iter().enumerate() {
-            let argument_index = bindings[slot];
-            let argument = &arguments[argument_index];
+        slots.extend(receiver);
+        let offset = slots.len();
+        if offset + binding.positional + binding.named.len() != parameters.len() {
+            return Err(if offset == 0 {
+                BodyTypingError::InconsistentOverloadBinding
+            } else {
+                BodyTypingError::InconsistentMethodBinding
+            }
+            .into());
+        }
+        for (slot, argument_index) in (offset..).zip(binding.indices()) {
+            let parameter = &parameters[slot];
+            let argument = &call.arguments[argument_index];
             slots.push(ApplicationSlot {
                 name: parameter
                     .name()
@@ -1076,12 +1075,12 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 value: argument.value,
                 origin: argument.origin,
                 related: self.parameter_span(callable, parameter)?,
-                evaluation_order: argument_index,
+                evaluation_order: argument_index + offset,
                 custody: ExpectationCustody::call_argument(original, argument_index),
                 passing: ArgumentPassing::Value,
             });
         }
-        Ok(Outcome::Known(slots))
+        Ok(slots)
     }
 
     pub(super) fn parameter_span(

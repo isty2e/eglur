@@ -1,6 +1,78 @@
 use super::*;
 
 #[test]
+fn named_call_shapes_report_the_first_failure_at_its_source() {
+    let catalog = TrustedCatalog::first_slice().unwrap();
+    for (call, code, blame, data) in [
+        (
+            "pick(a=1, a=2)",
+            "CALL_DUPLICATE_NAMED_ARG",
+            "a=2",
+            Some(("name", "a")),
+        ),
+        (
+            "pick(1, a=2)",
+            "CALL_DUPLICATE_NAMED_ARG",
+            "a=2",
+            Some(("name", "a")),
+        ),
+        ("pick(b=1, 2)", "CALL_POSITIONAL_AFTER_NAMED", "2", None),
+        (
+            "pick(z=1, 2)",
+            "CALL_UNKNOWN_NAMED_ARG",
+            "z=1",
+            Some(("name", "z")),
+        ),
+        (
+            "pick(b=1)",
+            "CALL_MISSING_ARG",
+            "pick(b=1)",
+            Some(("parameter", "a")),
+        ),
+        ("pick(1, 2, 3, z=4)", "CALL_TOO_MANY_ARGS", "3", None),
+        ("value.pick(z=1)", "METHOD_NOT_FOUND", "pick", None),
+        (
+            "Boxed.pick(value, z=1)",
+            "CALL_UNKNOWN_NAMED_ARG",
+            "z=1",
+            Some(("name", "z")),
+        ),
+    ] {
+        let source = format!(
+            "overload fn pick(a: i64, b: i64) -> Unit = ()\n\
+             overload fn pick(x: Bool, y: Bool) -> Unit = ()\n\
+             struct Boxed {{ fn pick(self: &Self, a: i64) -> Unit = () }}\n\
+             fn inspect(value: &Boxed) -> Unit = {call}\n"
+        );
+        let mut session = session(&source);
+        session
+            .resolve(&SupportProfile::semantic_core_v1(), Some(&catalog))
+            .unwrap();
+        let snapshot = session.into_diagnostics(None);
+        assert_eq!(diagnostic_codes(&snapshot), [code], "{call}: {snapshot:?}");
+        let error = &snapshot.diagnostics()[0];
+        let range = error
+            .primary_span()
+            .as_source()
+            .unwrap()
+            .file_span()
+            .range();
+        assert_eq!(
+            source[range.start().as_usize()..range.end().as_usize()].trim(),
+            blame,
+            "{call}"
+        );
+        if let Some((key, expected)) = data {
+            assert_eq!(
+                error.data().get(key),
+                Some(&DiagnosticDataValue::from(expected)),
+                "{call}"
+            );
+        }
+    }
+}
+
+#[test]
 fn growing_dispatch_and_explicit_types_keep_late_failures_and_later_bodies() {
     for count in [8_usize, 32, 128] {
         for family in ["arguments", "method-types", "overload-types"] {
