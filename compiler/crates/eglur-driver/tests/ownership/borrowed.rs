@@ -302,6 +302,8 @@ fn implicit_receiver_borrows_last_until_invocation() {
     for (call, expected, roots) in [
         ("inspect(&c, own c)", consumed, &[][..]),
         ("c.take(own c)", consumed, &[][..]),
+        ("{ let p = &c\nyield (*p).take(own c) }", consumed, &[][..]),
+        ("{ let p = &c\nyield ({ yield *p }).take(own c) }", &[], &[]),
         ("((c.take))(own c)", consumed, &[][..]),
         (
             "((c.stop))({ let x = own c\nreturn move x })",
