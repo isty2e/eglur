@@ -687,7 +687,7 @@ fn actual_candidate_slots_and_normalized_requests_retrieve_original_tickets() {
         "type Int = i32\noverload fn pick(left: Int, right: Bool) -> Unit = ()\noverload fn pick(left: Bool, right: Int) -> Unit = ()\nfn inspect(x: Int, y: Bool) -> Unit = pick(right = y, left = x)",
         |checker, events| {
             let owner = declaration(checker, "inspect");
-            let (module, source, hir, item) = checker.source_item(owner).unwrap();
+            let (module, _, hir, item) = checker.source_item(owner).unwrap();
             let ItemKind::Function(function) = item.kind() else {
                 panic!("function expected")
             };
@@ -722,16 +722,14 @@ fn actual_candidate_slots_and_normalized_requests_retrieve_original_tickets() {
                         .unwrap()
                 })
                 .collect::<Vec<_>>();
-            let origin = body.expression(site.expression()).unwrap().origin();
-
             for _ in 0..3 {
                 for candidate in &candidates {
-                    let Outcome::Known(slots) = checker
-                        .bind_call_slots(source, origin, Some(site), candidate, &call)
-                        .unwrap()
-                    else {
-                        panic!("bound slots expected")
-                    };
+                    let binding =
+                        calls::ArgumentBinding::bind(candidate.parameters(), &call.arguments)
+                            .unwrap();
+                    let slots = checker
+                        .call_slots(Some(site), candidate, &call, binding, None)
+                        .unwrap();
                     for slot in slots {
                         let ExpectationCustody::CallArgument { call: found, index } = slot.custody
                         else {

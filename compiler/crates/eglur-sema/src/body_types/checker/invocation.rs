@@ -1,4 +1,5 @@
 use super::application::ApplicationPlan;
+use super::calls::ArgumentBinding;
 use super::dispatch::{DispatchContinuation, QualifiedMemberCallRequest};
 use super::tensor::TensorConstructorFrame;
 use super::*;
@@ -45,7 +46,7 @@ pub(super) struct InvocationFrame {
 }
 
 impl InvocationFrame {
-    pub(super) fn qualified_method(
+    pub(super) fn method(
         expression: ExprId,
         origin: OriginId,
         slots: Vec<ApplicationSlot>,
@@ -311,7 +312,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             .callable(callable_id)
             .cloned()
             .ok_or(BodyTypingError::UnknownCallable(callable_id))?;
-        self.prepare_callable_call(context, expression, origin, call, request, callable)
+        self.prepare_callable_call(context, expression, origin, call, request, (callable, None))
     }
 
     pub(super) fn prepare_callable_call(
@@ -321,7 +322,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         origin: OriginId,
         call: &CallExpr,
         request: CallTypingRequest,
-        callable: CallableSignature,
+        (callable, prebound): (CallableSignature, Option<ArgumentBinding>),
     ) -> Result<InvocationPlan, BodyFlow> {
         let source = context.source;
         if callable.is_extern() {
@@ -332,10 +333,18 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             )));
         }
 
-        let slots = match self.bind_call_slots(source, origin, request.original, &callable, call)? {
-            Outcome::Known(slots) => slots,
-            outcome => return Ok(InvocationPlan::Complete(outcome.map(|_| unreachable!()))),
+        let binding = prebound.map_or_else(
+            || ArgumentBinding::bind(callable.parameters(), &call.arguments),
+            Ok,
+        );
+        let binding = match binding {
+            Ok(binding) => binding,
+            Err(error) => {
+                let poison = self.call_binding_error(source, origin, &callable, call, error)?;
+                return Ok(InvocationPlan::Complete(Outcome::Poisoned(poison)));
+            }
         };
+        let slots = self.call_slots(request.original, &callable, call, binding, None)?;
 
         let plan = self.prepare_application(
             source,
@@ -635,82 +644,6 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     parameters: constructor.generic_parameters().into(),
                 },
                 work: request.selection,
-            }),
-        })
-    }
-
-    pub(super) fn prepare_selected_method(
-        &mut self,
-        context: BodyContext<'_, '_>,
-        request: MethodCallRequest<'_>,
-        candidate: MethodCandidate,
-        passing: ArgumentPassing,
-    ) -> Result<InvocationPlan, BodyFlow> {
-        let source = context.source;
-        let bindings =
-            Self::bind_method_argument_indices(&candidate.callable, &request.call.arguments)
-                .map_err(|_| BodyTypingError::InconsistentMethodBinding)?;
-        let receiver_parameter = candidate.callable.parameters().first().ok_or(
-            BodyTypingError::MissingMethodReceiver(candidate.callable.id()),
-        )?;
-        let mut slots = Vec::with_capacity(candidate.callable.parameters().len());
-        slots.push(ApplicationSlot {
-            name: receiver_parameter.name().unwrap_or("self").into(),
-            template: receiver_parameter.ty(),
-            value: request.receiver,
-            origin: self.expression_origin(source, request.receiver)?,
-            related: self.parameter_span(&candidate.callable, receiver_parameter)?,
-            evaluation_order: 0,
-            custody: ExpectationCustody::Caller,
-            passing,
-        });
-        for (parameter_index, parameter) in candidate.callable.parameters()[1..].iter().enumerate()
-        {
-            let argument_index = bindings[parameter_index];
-            let argument = &request.call.arguments[argument_index];
-            slots.push(ApplicationSlot {
-                name: parameter.name().map_or_else(
-                    || format!("#{}", parameter_index + 1).into_boxed_str(),
-                    Box::<str>::from,
-                ),
-                template: parameter.ty(),
-                value: argument.value,
-                origin: argument.origin,
-                related: self.parameter_span(&candidate.callable, parameter)?,
-                evaluation_order: argument_index + 1,
-                custody: ExpectationCustody::call_argument(request.ty.original, argument_index),
-                passing: ArgumentPassing::Value,
-            });
-        }
-        let plan = self.prepare_application(
-            source,
-            ApplicationRequest {
-                origin: request.origin,
-                custody: ExpectationCustody::selection(request.ty.original),
-                selection_work: request.ty.selection.as_ref(),
-                generic_parameters: candidate.callable.generic_parameters(),
-                slots: &slots,
-                result_template: candidate.callable.result(),
-                explicit_arguments: &request.call.type_arguments,
-                explicit_parameters: Some(&candidate.explicit_parameters),
-                preset_replacements: Some(&candidate.preset_replacements),
-                allowed_ownership_parameter: None,
-                ty: request.ty.expected,
-                defer_underconstrained: false,
-            },
-        )?;
-        Ok(InvocationPlan::Application {
-            plan,
-            continuation: Box::new(InvocationFrame {
-                expression: request.expression,
-                origin: request.origin,
-                slots,
-                contract: InvocationContract::Method {
-                    callee: request.call.callee,
-                    candidate: Box::new(candidate),
-                    member_origin: request.member.origin(),
-                },
-                work: request.ty.selection,
             }),
         })
     }

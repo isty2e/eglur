@@ -78,6 +78,46 @@ fn grouped_residual_constructors_keep_contextual_types() {
 }
 
 #[test]
+fn selected_calls_evaluate_in_written_order_and_pass_in_parameter_order() {
+    let named = "c=mark!(3), a=mark!(1), b=mark!(2)";
+    let positional_receiver = "&value, c=mark!(3), a=mark!(1), b=mark!(2)";
+    let named_receiver = "c=mark!(3), self=&value, a=mark!(1), b=mark!(2)";
+    for (callee, args) in [
+        ("(pack)", named),
+        ("(pick)", named),
+        ("(value.take)", named),
+        ("Boxed.take", positional_receiver),
+        ("Link.take_more", positional_receiver),
+        ("Boxed.take", named_receiver),
+        ("Link.take_more", named_receiver),
+    ] {
+        let source = format!(
+            "import std::test::emit!\n\
+             fn mark!(x: i64) -> i64 {{ emit!(to_str(x))\nyield x }}\n\
+             fn pack(a: i64, b: i64, c: i64) -> i64 = wrapping_add(wrapping_mul(a, 100), wrapping_add(wrapping_mul(b, 10), c))\n\
+             overload fn pick(x: Bool, y: Bool, z: Bool) -> i64 = 0\n\
+             overload fn pick(c: Str, b: Str, a: Str) -> i64 = 0\n\
+             overload fn pick(a: i64, b: i64, c: i64) -> i64 = pack(a, b, c)\n\
+             struct Boxed {{ fn take(self: &Self, a: i64, b: i64, c: i64) -> i64 = pack(a, b, c) }}\n\
+             trait Link {{ fn take_more(self: &Self, a: i64, b: i64, c: i64) -> i64 }}\n\
+             impl Link for Boxed {{ fn take_more(self: &Self, a: i64, b: i64, c: i64) -> i64 = pack(a, b, c) }}\n\
+             fn main!() -> Res[Str, Str] {{\n\
+               let value = Boxed {{}}\n\
+               yield Ok(to_str({callee}({args})))\n\
+             }}\n"
+        );
+        let (program, catalog, profile) = compile_single(&source);
+        let result = completed(&program, &catalog, &profile);
+        assert_eq!(ok_str(result.value()), "123", "{callee}({args})");
+        assert_eq!(
+            result.events(),
+            ["3", "1", "2"].map(|v| eglur_driver::RuntimeEvent::Emitted(v.into())),
+            "{callee}({args})"
+        );
+    }
+}
+
+#[test]
 fn grouped_calls_evaluate_receiver_and_named_arguments_once_in_source_order() {
     let (program, catalog, profile) = compile_single(concat!(
         "import std::test::emit!\n",

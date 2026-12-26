@@ -67,13 +67,15 @@ fn dispatch_frames_keep_late_roots_and_caller_specific_refusal_precedence() {
                         else {
                             panic!("callable expected")
                         };
-                        let callable = checker.signatures.callable(*id).unwrap().clone();
-                        let bindings =
-                            BodyChecker::bind_call_argument_indices(&callable, &call.arguments)
-                                .ok();
-                        OverloadCandidate { callable, bindings }
+                        checker.signatures.callable(*id).unwrap().clone()
                     })
                     .collect();
+                let Outcome::Known(candidates) = checker
+                    .bind_candidates(source, origin, &call, candidates, |c| c)
+                    .unwrap()
+                else {
+                    panic!("expected candidates");
+                };
                 let context = BodyContext {
                     work: None,
                     module,

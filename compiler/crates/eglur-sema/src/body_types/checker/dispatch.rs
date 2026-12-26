@@ -1,3 +1,4 @@
+use super::calls::ArgumentBinding;
 use super::inherent::InherentMethodTemplate;
 use super::invocation::{InvocationContinuation, InvocationFrame, InvocationPlan};
 use super::*;
@@ -57,16 +58,16 @@ pub(super) struct DispatchArgumentsFrame {
 
 enum DispatchSelection {
     Method(MethodSelection),
-    Overload(Vec<OverloadCandidate>),
+    Overload(DispatchCandidates<CallableSignature>),
     QualifiedTrait {
         owner: CanonicalTarget,
         member: Name,
-        candidates: Vec<OverloadCandidate>,
+        candidates: DispatchCandidates<CallableSignature>,
     },
     QualifiedConcrete {
         owner: QualifiedMethodOwner,
         member: Name,
-        candidates: Vec<QualifiedConcreteCandidate>,
+        candidates: DispatchCandidates<InherentMethodTemplate>,
     },
 }
 
@@ -78,14 +79,52 @@ struct MethodSelection {
     trait_tier: bool,
 }
 
-struct OverloadCandidate {
-    callable: CallableSignature,
-    bindings: Option<Vec<usize>>,
+struct DispatchCandidates<T> {
+    all: Vec<T>,
+    first: FirstBinding,
 }
 
-struct QualifiedConcreteCandidate {
-    template: InherentMethodTemplate,
-    bindings: Option<Vec<usize>>,
+struct FirstBinding {
+    index: usize,
+    binding: ArgumentBinding,
+}
+
+impl FirstBinding {
+    fn resume<'a, T: 'a>(
+        self,
+        candidates: impl Iterator<Item = T> + 'a,
+        arguments: &'a [CallArgument],
+        signature: fn(&T) -> &CallableSignature,
+    ) -> impl Iterator<Item = (T, ArgumentBinding)> + 'a {
+        let mut candidates = candidates.skip(self.index);
+        let first = candidates
+            .next()
+            .expect("the first bound candidate is present");
+        std::iter::once((first, self.binding)).chain(candidates.filter_map(move |candidate| {
+            let binding =
+                ArgumentBinding::for_candidate(signature(&candidate).parameters(), arguments)?;
+            Some((candidate, binding))
+        }))
+    }
+}
+
+enum Applicable<T, B> {
+    None,
+    One(T, B),
+    Ambiguous(Vec<T>),
+}
+
+impl<T, B> Applicable<T, B> {
+    fn include(self, candidate: T, binding: impl FnOnce() -> B) -> Self {
+        match self {
+            Self::None => Self::One(candidate, binding()),
+            Self::One(first, _) => Self::Ambiguous(vec![first, candidate]),
+            Self::Ambiguous(mut all) => {
+                all.push(candidate);
+                Self::Ambiguous(all)
+            }
+        }
+    }
 }
 
 impl DispatchArgumentsFrame {
@@ -107,6 +146,37 @@ impl DispatchArgumentsFrame {
 }
 
 impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
+    fn bind_candidates<T>(
+        &mut self,
+        source: &SemanticSource<'_>,
+        origin: OriginId,
+        call: &CallExpr,
+        all: Vec<T>,
+        signature: fn(&T) -> &CallableSignature,
+    ) -> Result<Outcome<DispatchCandidates<T>>, BodyFlow> {
+        // Shape errors precede argument typing. One successful binding is enough
+        // to start it; the rest can be checked as selection consumes them.
+        let mut candidates = all.iter().map(signature).enumerate();
+        let (_, callable) = candidates
+            .next()
+            .ok_or(BodyTypingError::EmptyDeclarationSet)?;
+        let first = match ArgumentBinding::bind(callable.parameters(), &call.arguments) {
+            Ok(binding) => FirstBinding { index: 0, binding },
+            Err(error) => {
+                let Some(first) = candidates.find_map(|(index, other)| {
+                    ArgumentBinding::for_candidate(other.parameters(), &call.arguments)
+                        .map(|binding| FirstBinding { index, binding })
+                }) else {
+                    return self
+                        .call_binding_error(source, origin, callable, call, error)
+                        .map(Outcome::Poisoned);
+                };
+                first
+            }
+        };
+        Ok(Outcome::Known(DispatchCandidates { all, first }))
+    }
+
     pub(super) fn prepare_qualified_member_call(
         &mut self,
         context: BodyContext<'_, '_>,
@@ -199,28 +269,13 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 }
                 _ => continue,
             };
-            let bindings =
-                Self::bind_call_argument_indices(&callable, &request.call.arguments).ok();
-            candidates.push(OverloadCandidate { callable, bindings });
+            candidates.push(callable);
         }
-        if candidates
-            .iter()
-            .all(|candidate| candidate.bindings.is_none())
-        {
-            let first = candidates
-                .first()
-                .ok_or(BodyTypingError::EmptyDeclarationSet)?;
-            return Ok(InvocationPlan::Complete(
-                self.bind_call_slots(
-                    source,
-                    request.origin,
-                    request.ty.original,
-                    &first.callable,
-                    request.call,
-                )?
-                .map(|_| unreachable!()),
-            ));
-        }
+        let candidates =
+            match self.bind_candidates(source, request.origin, request.call, candidates, |c| c)? {
+                Outcome::Known(candidates) => candidates,
+                outcome => return Ok(InvocationPlan::Complete(outcome.map(|_| unreachable!()))),
+            };
 
         self.advance_dispatch_arguments(
             context,
@@ -275,33 +330,16 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             Outcome::Known(templates) => templates,
             outcome => return Ok(InvocationPlan::Complete(outcome.map(|_| unreachable!()))),
         };
-        let candidates = templates
-            .into_iter()
-            .map(|template| {
-                let bindings =
-                    Self::bind_call_argument_indices(template.callable(), &request.call.arguments)
-                        .ok();
-                QualifiedConcreteCandidate { template, bindings }
-            })
-            .collect::<Vec<_>>();
-        if candidates
-            .iter()
-            .all(|candidate| candidate.bindings.is_none())
-        {
-            let first = candidates
-                .first()
-                .ok_or(BodyTypingError::EmptyDeclarationSet)?;
-            return Ok(InvocationPlan::Complete(
-                self.bind_call_slots(
-                    source,
-                    request.origin,
-                    request.ty.original,
-                    first.template.callable(),
-                    request.call,
-                )?
-                .map(|_| unreachable!()),
-            ));
-        }
+        let candidates = match self.bind_candidates(
+            source,
+            request.origin,
+            request.call,
+            templates,
+            InherentMethodTemplate::callable,
+        )? {
+            Outcome::Known(candidates) => candidates,
+            outcome => return Ok(InvocationPlan::Complete(outcome.map(|_| unreachable!()))),
+        };
         self.advance_dispatch_arguments(
             context,
             Box::new(DispatchArgumentsFrame::new(
@@ -514,37 +552,10 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             return Ok(InvocationPlan::Complete(Outcome::Unperformed));
         }
 
-        let candidates = candidates
-            .into_iter()
-            .map(|callable| {
-                let bindings = Self::bind_call_argument_indices(&callable, &call.arguments).ok();
-                OverloadCandidate { callable, bindings }
-            })
-            .collect::<Vec<_>>();
-        if candidates
-            .iter()
-            .all(|candidate| candidate.bindings.is_none())
-        {
-            let first = candidates
-                .first()
-                .ok_or(BodyTypingError::EmptyDeclarationSet)?;
-            return match self.bind_call_slots(
-                source,
-                origin,
-                request.original,
-                &first.callable,
-                call,
-            )? {
-                Outcome::Poisoned(poison) => {
-                    Ok(InvocationPlan::Complete(Outcome::Poisoned(poison)))
-                }
-                Outcome::Unperformed => Ok(InvocationPlan::Complete(Outcome::Unperformed)),
-                Outcome::Deferred => Ok(InvocationPlan::Complete(Outcome::Deferred)),
-                Outcome::Known(_) | Outcome::NotApplicable => Err(BodyFlow::Internal(
-                    BodyTypingError::InconsistentOverloadBinding,
-                )),
-            };
-        }
+        let candidates = match self.bind_candidates(source, origin, call, candidates, |c| c)? {
+            Outcome::Known(candidates) => candidates,
+            outcome => return Ok(InvocationPlan::Complete(outcome.map(|_| unreachable!()))),
+        };
 
         self.advance_dispatch_arguments(
             context,
@@ -679,11 +690,12 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 .type_argument_inference_failure(source, request.origin)
                 .map(InvocationPlan::Complete);
         }
-        let mut applicable = Vec::new();
-        for candidate in &selection.candidates {
-            let Ok(bindings) =
-                Self::bind_method_argument_indices(&candidate.callable, &call.arguments)
-            else {
+        let mut applicable = Applicable::None;
+        for candidate in selection.candidates {
+            let Some(parameters) = candidate.callable.parameters().get(1..) else {
+                continue;
+            };
+            let Some(bindings) = ArgumentBinding::for_candidate(parameters, &call.arguments) else {
                 continue;
             };
             if !explicit.is_empty() && explicit.len() != candidate.explicit_parameters.len() {
@@ -698,8 +710,8 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             actual.push(receiver_ty);
             actual.extend(
                 bindings
-                    .iter()
-                    .map(|&argument| typed_arguments[&call.arguments[argument].value].ty),
+                    .indices()
+                    .map(|argument| typed_arguments[&call.arguments[argument].value].ty),
             );
             let mut replacements = candidate.preset_replacements.clone();
             replacements.extend(
@@ -715,37 +727,24 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 &actual,
                 &mut replacements,
             )? {
-                applicable.push((candidate.clone(), passing));
+                applicable = applicable.include(candidate, || (bindings, passing));
             }
         }
 
-        match applicable.as_slice() {
-            [] => self
+        match applicable {
+            Applicable::None => self
                 .method_not_found(source, &selection.member)
                 .map(InvocationPlan::Complete),
-            [(candidate, passing)] => self.prepare_selected_method(
+            Applicable::One(candidate, (binding, passing)) => self.prepare_selected_method(
                 context,
-                MethodCallRequest {
-                    expression: request.expression,
-                    origin: request.origin,
-                    call,
-                    receiver: selection.receiver,
-                    member: &selection.member,
-                    ty: request.ty,
-                },
-                candidate.clone(),
-                *passing,
+                request,
+                &selection.member,
+                candidate,
+                binding,
+                Some((selection.receiver, passing)),
             ),
-            candidates => self
-                .method_ambiguous(
-                    source,
-                    &selection.member,
-                    &candidates
-                        .iter()
-                        .map(|(candidate, _)| candidate.clone())
-                        .collect::<Vec<_>>(),
-                    selection.trait_tier,
-                )
+            Applicable::Ambiguous(candidates) => self
+                .method_ambiguous(source, &selection.member, &candidates, selection.trait_tier)
                 .map(InvocationPlan::Complete),
         }
     }
@@ -756,7 +755,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         request: DispatchRequest,
         owner: &CanonicalTarget,
         member: &Name,
-        candidates: Vec<OverloadCandidate>,
+        candidates: DispatchCandidates<CallableSignature>,
         typed_arguments: BTreeMap<ExprId, TypedExpression>,
     ) -> Result<InvocationPlan, BodyFlow> {
         let source = context.source;
@@ -769,22 +768,28 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
 
         if !explicit.is_empty()
             && !candidates
+                .all
                 .iter()
-                .any(|candidate| candidate.callable.generic_parameters().len() == explicit.len())
+                .any(|candidate| candidate.generic_parameters().len() == explicit.len())
         {
             return self
                 .type_argument_inference_failure(source, request.origin)
                 .map(InvocationPlan::Complete);
         }
 
-        let mut applicable = Vec::new();
+        let mut applicable = Applicable::None;
         let mut missing_subject = None;
         let mut found_candidates = false;
-        for OverloadCandidate { callable, bindings } in candidates {
-            let Some(bindings) = bindings else {
-                continue;
-            };
-            let receiver_ty = typed_arguments[&request.call.arguments[bindings[0]].value].ty;
+        for (callable, bindings) in
+            candidates
+                .first
+                .resume(candidates.all.into_iter(), &request.call.arguments, |c| c)
+        {
+            let receiver = bindings
+                .indices()
+                .next()
+                .ok_or(BodyTypingError::MissingMethodReceiver(callable.id()))?;
+            let receiver_ty = typed_arguments[&request.call.arguments[receiver].value].ty;
             let Some(subject) = self.qualified_receiver_subject(owner, &callable, receiver_ty)?
             else {
                 continue;
@@ -809,8 +814,8 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     continue;
                 }
                 let actual = bindings
-                    .iter()
-                    .map(|&index| typed_arguments[&request.call.arguments[index].value].ty)
+                    .indices()
+                    .map(|index| typed_arguments[&request.call.arguments[index].value].ty)
                     .collect::<Vec<_>>();
                 let mut replacements = candidate.preset_replacements.clone();
                 replacements.extend(
@@ -826,13 +831,13 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     &actual,
                     &mut replacements,
                 )? {
-                    applicable.push(candidate);
+                    applicable = applicable.include(candidate, || bindings.clone());
                 }
             }
         }
 
-        match applicable.as_slice() {
-            [] if !found_candidates && missing_subject.is_some() => self
+        match applicable {
+            Applicable::None if !found_candidates && missing_subject.is_some() => self
                 .qualified_trait_impl_missing(
                     source,
                     member.origin(),
@@ -840,14 +845,14 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     missing_subject.expect("receiver determines Self"),
                 )
                 .map(InvocationPlan::Complete),
-            [] => self
+            Applicable::None => self
                 .method_not_found(source, member)
                 .map(InvocationPlan::Complete),
-            [candidate] => {
-                self.prepare_selected_qualified_method(context, request, member, candidate.clone())
+            Applicable::One(candidate, binding) => {
+                self.prepare_selected_method(context, request, member, candidate, binding, None)
             }
-            _ => self
-                .method_ambiguous(source, member, &applicable, true)
+            Applicable::Ambiguous(candidates) => self
+                .method_ambiguous(source, member, &candidates, true)
                 .map(InvocationPlan::Complete),
         }
     }
@@ -858,13 +863,14 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         request: DispatchRequest,
         qualified_owner: &QualifiedMethodOwner,
         member: &Name,
-        candidates: Vec<QualifiedConcreteCandidate>,
+        candidates: DispatchCandidates<InherentMethodTemplate>,
         typed_arguments: BTreeMap<ExprId, TypedExpression>,
     ) -> Result<InvocationPlan, BodyFlow> {
         let source = context.source;
         let presented = candidates
+            .all
             .iter()
-            .map(|candidate| candidate.template.callable().clone())
+            .map(|candidate| candidate.callable().clone())
             .collect::<Vec<_>>();
         let explicit =
             match self.resolve_explicit_method_arguments(source, &request.call.type_arguments)? {
@@ -874,21 +880,23 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
 
         if !explicit.is_empty()
             && !candidates
+                .all
                 .iter()
-                .any(|candidate| candidate.template.explicit_parameters().len() == explicit.len())
+                .any(|candidate| candidate.explicit_parameters().len() == explicit.len())
         {
             return self
                 .type_argument_inference_failure(source, request.origin)
                 .map(InvocationPlan::Complete);
         }
 
-        let mut applicable = Vec::new();
-        for QualifiedConcreteCandidate { template, bindings } in candidates {
-            let Some(bindings) = bindings else {
-                continue;
-            };
+        let mut applicable = Applicable::None;
+        for (template, bindings) in candidates.first.resume(
+            candidates.all.into_iter(),
+            &request.call.arguments,
+            InherentMethodTemplate::callable,
+        ) {
             let subject = if template.has_receiver() {
-                let Some(&receiver_index) = bindings.first() else {
+                let Some(receiver_index) = bindings.indices().next() else {
                     continue;
                 };
                 let subject = self.method_subject(
@@ -910,8 +918,8 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 continue;
             }
             let actual = bindings
-                .iter()
-                .map(|&index| typed_arguments[&request.call.arguments[index].value].ty)
+                .indices()
+                .map(|index| typed_arguments[&request.call.arguments[index].value].ty)
                 .collect::<Vec<_>>();
             let mut replacements = candidate.preset_replacements.clone();
             replacements.extend(
@@ -937,12 +945,12 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 {
                     continue;
                 }
-                applicable.push(candidate);
+                applicable = applicable.include(candidate, || bindings);
             }
         }
 
-        match applicable.as_slice() {
-            [] => self
+        match applicable {
+            Applicable::None => self
                 .overload_no_match(
                     source,
                     request.origin,
@@ -951,33 +959,49 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                     &typed_arguments,
                 )
                 .map(InvocationPlan::Complete),
-            [candidate] => {
-                self.prepare_selected_qualified_method(context, request, member, candidate.clone())
+            Applicable::One(candidate, binding) => {
+                self.prepare_selected_method(context, request, member, candidate, binding, None)
             }
-            _ => self
-                .method_ambiguous(source, member, &applicable, false)
+            Applicable::Ambiguous(candidates) => self
+                .method_ambiguous(source, member, &candidates, false)
                 .map(InvocationPlan::Complete),
         }
     }
 
-    fn prepare_selected_qualified_method(
+    fn prepare_selected_method(
         &mut self,
         context: BodyContext<'_, '_>,
         request: DispatchRequest,
         member: &Name,
         candidate: MethodCandidate,
+        binding: ArgumentBinding,
+        receiver: Option<(ExprId, ArgumentPassing)>,
     ) -> Result<InvocationPlan, BodyFlow> {
         let source = context.source;
-        let slots = match self.bind_call_slots(
-            source,
-            request.origin,
+        let receiver = if let Some((value, passing)) = receiver {
+            let parameter = candidate.callable.parameters().first().ok_or(
+                BodyTypingError::MissingMethodReceiver(candidate.callable.id()),
+            )?;
+            Some(ApplicationSlot {
+                name: parameter.name().unwrap_or("self").into(),
+                template: parameter.ty(),
+                value,
+                origin: self.expression_origin(source, value)?,
+                related: self.parameter_span(&candidate.callable, parameter)?,
+                evaluation_order: 0,
+                custody: ExpectationCustody::Caller,
+                passing,
+            })
+        } else {
+            None
+        };
+        let slots = self.call_slots(
             request.ty.original,
             &candidate.callable,
             &request.call,
-        )? {
-            Outcome::Known(slots) => slots,
-            outcome => return Ok(InvocationPlan::Complete(outcome.map(|_| unreachable!()))),
-        };
+            binding,
+            receiver,
+        )?;
         let plan = self.prepare_application(
             source,
             ApplicationRequest {
@@ -997,7 +1021,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         )?;
         Ok(InvocationPlan::Application {
             plan,
-            continuation: Box::new(InvocationFrame::qualified_method(
+            continuation: Box::new(InvocationFrame::method(
                 request.expression,
                 request.origin,
                 slots,
@@ -1013,7 +1037,7 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
         &mut self,
         context: BodyContext<'_, '_>,
         request: DispatchRequest,
-        candidates: Vec<OverloadCandidate>,
+        candidates: DispatchCandidates<CallableSignature>,
         typed_arguments: BTreeMap<ExprId, TypedExpression>,
     ) -> Result<InvocationPlan, BodyFlow> {
         let source = context.source;
@@ -1041,20 +1065,20 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
             return Ok(InvocationPlan::Complete(Outcome::Unperformed));
         }
 
-        let mut applicable = Vec::new();
+        let mut applicable = Applicable::None;
         let mut had_explicit_arity_candidate = explicit.is_empty();
-        for candidate in &candidates {
-            let Some(bindings) = &candidate.bindings else {
-                continue;
-            };
-            let callable = &candidate.callable;
+        for (callable, bindings) in
+            candidates
+                .first
+                .resume(candidates.all.iter(), &call.arguments, |c| c)
+        {
             if !explicit.is_empty() && explicit.len() != callable.generic_parameters().len() {
                 continue;
             }
             had_explicit_arity_candidate = true;
             let actual = bindings
-                .iter()
-                .map(|&argument| typed_arguments[&call.arguments[argument].value].ty)
+                .indices()
+                .map(|argument| typed_arguments[&call.arguments[argument].value].ty)
                 .collect::<Vec<_>>();
             let mut replacements = if explicit.is_empty() {
                 BTreeMap::new()
@@ -1072,32 +1096,33 @@ impl<'input, 'hir, 'support> BodyChecker<'input, 'hir, 'support> {
                 &actual,
                 &mut replacements,
             )? {
-                applicable.push(callable.clone());
+                applicable = applicable.include(callable.clone(), || bindings);
             }
         }
 
-        match applicable.as_slice() {
-            [] if !had_explicit_arity_candidate => self
+        match applicable {
+            Applicable::None if !had_explicit_arity_candidate => self
                 .type_argument_inference_failure(source, request.origin)
                 .map(InvocationPlan::Complete),
-            [] => {
-                let candidates = candidates
-                    .into_iter()
-                    .map(|candidate| candidate.callable)
-                    .collect::<Vec<_>>();
-                self.overload_no_match(source, request.origin, call, &candidates, &typed_arguments)
-                    .map(InvocationPlan::Complete)
-            }
-            [callable] => self.prepare_callable_call(
+            Applicable::None => self
+                .overload_no_match(
+                    source,
+                    request.origin,
+                    call,
+                    &candidates.all,
+                    &typed_arguments,
+                )
+                .map(InvocationPlan::Complete),
+            Applicable::One(callable, binding) => self.prepare_callable_call(
                 context,
                 request.expression,
                 request.origin,
                 call,
                 request.ty,
-                callable.clone(),
+                (callable, Some(binding)),
             ),
-            _ => self
-                .overload_ambiguous(source, request.origin, &applicable)
+            Applicable::Ambiguous(candidates) => self
+                .overload_ambiguous(source, request.origin, &candidates)
                 .map(InvocationPlan::Complete),
         }
     }
